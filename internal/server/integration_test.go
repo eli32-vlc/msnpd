@@ -77,6 +77,39 @@ func (c *testClient) expectAny() *msnp.Message {
 	return msg
 }
 
+func (c *testClient) expectClosed() {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err := msnp.ReadMessage(c.r)
+	if err == nil {
+		c.t.Fatal("expected connection to close")
+	}
+}
+
+func sendMSNP21UserPUT(t *testing.T, client *testClient, email, endpoint, trid, body string) {
+	t.Helper()
+	payload := []byte("Routing: 1.0\r\nTo: 1:" + email + "\r\nFrom: 1:" + email + ";epid=" + endpoint + "\r\n\r\nReliability: 1.0\r\nFlags: ACK\r\nStream: 1\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + body)
+	client.sendPayload("PUT", []string{trid}, payload)
+	client.expect("PUT")
+}
+
+func expectNFYFromContaining(t *testing.T, client *testClient, from, needle string) *msnp.Message {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		frame := client.expectAny()
+		if frame.Command == "NFY" && strings.Contains(string(frame.Payload), "From: "+from+"\r\n") && strings.Contains(string(frame.Payload), needle) {
+			return frame
+		}
+	}
+	t.Fatalf("timed out waiting for NFY from %s containing %s", from, needle)
+	return nil
+}
+
+func expectNFYFrom(t *testing.T, client *testClient, from string) *msnp.Message {
+	t.Helper()
+	return expectNFYFromContaining(t, client, from, "From: ")
+}
+
 func startTestServer(t *testing.T) (Config, *Store) {
 	t.Helper()
 	cfg := DefaultConfig()
@@ -1320,6 +1353,177 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	response := solveMSNP11Challenge("PROD0113H11T8$X_", "RG@XY*28Q5QHS%Q5", chl.Args[1])
 	notification.sendPayload("QRY", []string{"6", "PROD0113H11T8$X_"}, []byte(response))
 	notification.expect("QRY")
+}
+
+func TestMSNP21LoginAndUserPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP21", "MSNP20", "MSNP19", "MSNP18", "MSNP17", "CVR0")
+	ver := dispatch.expect("VER")
+	if len(ver.Args) != 2 || ver.Args[1] != "MSNP21" {
+		t.Fatalf("unexpected MSNP21 VER response %#v", ver.Args)
+	}
+	dispatch.send("CVR", "2", "0x0409", "winnt", "6.1.0", "i386", "MSNMSGR", "15.4.3538.0513", "MSNMSGR", "alice@example.com", xfrCountCookie(1))
+	dispatch.expect("CVR")
+	dispatch.send("USR", "3", "SSO", "I", "alice@example.com")
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) != 6 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected MSNP21 dispatch XFR %#v", xfr.Args)
+	}
+	count, ok := xfrCountFromCookie(xfr.Args[5])
+	if !ok || count != 2 {
+		t.Fatalf("unexpected MSNP21 XFR hop count %q", xfr.Args[5])
+	}
+	dispatch.conn.Close()
+	for _, version := range []string{"MSNP20", "MSNP19"} {
+		fallback := dialTestClient(t, cfg.DispatchAddr)
+		fallback.send("VER", "1", version, "MSNP18", "CVR0")
+		fallbackVER := fallback.expect("VER")
+		if len(fallbackVER.Args) != 2 || fallbackVER.Args[1] != version {
+			fallback.conn.Close()
+			t.Fatalf("unexpected %s fallback VER response %#v", version, fallbackVER.Args)
+		}
+		fallback.conn.Close()
+	}
+
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+	aliceInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "5", aliceInitialBody)
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer bob.conn.Close()
+	bobInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Bob</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Bob PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
+	sendMSNP21UserPUT(t, bob, "bob@example.com", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}", "5", bobInitialBody)
+	aliceSecond := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+	defer aliceSecond.conn.Close()
+
+	initial := expectNFYFrom(t, bob, "1:alice@example.com")
+	initialText := string(initial.Payload)
+	if len(initial.Args) != 1 || initial.Args[0] != "PUT" || !strings.Contains(initialText, "Content-Type: application/user+xml") || !strings.Contains(initialText, "NotifType: Full") || !strings.Contains(initialText, "From: 1:alice@example.com") || !strings.Contains(initialText, "<Status>NLN</Status>") || !strings.Contains(initialText, "<FriendlyName>Alice</FriendlyName>") || !strings.Contains(initialText, `epid="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"`) || !strings.Contains(initialText, `<sep n="PE"`) {
+		t.Fatalf("unexpected MSNP21 initial presence %#v %q", initial.Args, initialText)
+	}
+
+	putBody := `<user><s n="IM"><Status>BSY</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice Renamed</FriendlyName><PSM>msnp21 status</PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>BSY</State></sep></user>`
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "6", putBody)
+	update := expectNFYFrom(t, bob, "1:alice@example.com")
+	updateText := string(update.Payload)
+	if !strings.Contains(updateText, "<Status>BSY</Status>") || !strings.Contains(updateText, "<PSM>msnp21 status</PSM>") || !strings.Contains(updateText, "NotifType: Partial") {
+		t.Fatalf("unexpected MSNP21 presence update %q", updateText)
+	}
+
+	hiddenBody := strings.Replace(putBody, ">BSY<", ">HDN<", -1)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "60", hiddenBody)
+	expectNFYFromContaining(t, alice, "1:alice@example.com", "<Status>HDN</Status>")
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "61", putBody)
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
+	restoreBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice Laptop</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
+	sendMSNP21UserPUT(t, aliceSecond, "alice@example.com", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}", "5", restoreBody)
+	currentAlice, err := store.GetUser("alice@example.com")
+	if err != nil || currentAlice.DisplayName != "Alice" {
+		t.Fatalf("second endpoint did not restore display name: %#v %v", currentAlice, err)
+	}
+
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "62", `<user><sep n="IM"><Capabilities>42:8</Capabilities></sep></user>`)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "63", `<user><s n="IM"><Status>AWY</Status></s></user>`)
+	capabilityUpdate := expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>AWY</Status>")
+	if !strings.Contains(string(capabilityUpdate.Payload), "<Capabilities>42:8</Capabilities>") {
+		t.Fatalf("MSNP21 status-only update reset capabilities %q", capabilityUpdate.Payload)
+	}
+	restoreBusyBody := strings.Replace(putBody, "Alice Renamed", "Alice", 1)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "64", restoreBusyBody)
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
+
+	renameBody := `<user><s n="PE"><FriendlyName>Alice Renamed</FriendlyName></s></user>`
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "65", renameBody)
+	sendMSNP21UserPUT(t, aliceSecond, "alice@example.com", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}", "6", renameBody)
+
+	sdgBody := "hello over MSNP21"
+	sdgPayload := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nService-Channel: IM/Online\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + sdgBody)
+	secondOfflinePayload := bytes.Replace(sdgPayload, []byte("To: 1:bob@example.com"), []byte("To: 1:dave@example.com"), 1)
+	secondOfflinePayload = bytes.Replace(secondOfflinePayload, []byte("Service-Channel: IM/Online"), []byte("Service-Channel: IM/Offline"), 1)
+	secondOfflinePayload = bytes.Replace(secondOfflinePayload, []byte("epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("epid={CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"), 1)
+	aliceSecond.sendPayload("SDG", []string{"7"}, secondOfflinePayload)
+	aliceSecond.expect("MSG")
+	secondOfflineMessages, err := store.OfflineMessages("dave@example.com")
+	if err != nil || len(secondOfflineMessages) != 1 || secondOfflineMessages[0].SenderName != "Alice Renamed" {
+		t.Fatalf("MSNP21 offline message used stale sender name %#v: %v", secondOfflineMessages, err)
+	}
+
+	badSDG := bytes.Replace(sdgPayload, []byte("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)
+	alice.sendPayload("SDG", []string{"7"}, badSDG)
+	if denied := alice.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "7" {
+		t.Fatalf("unexpected spoofed MSNP21 SDG rejection %#v", denied.Args)
+	}
+	alice.sendPayload("SDG", []string{"8"}, sdgPayload)
+	directMessage := bob.expect("SDG")
+	if len(directMessage.Args) != 1 || directMessage.Args[0] != "0" || !bytes.Equal(directMessage.Payload, sdgPayload) {
+		t.Fatalf("unexpected MSNP21 direct SDG relay %#v %q", directMessage.Args, directMessage.Payload)
+	}
+
+	closeBody := "1:alice@example.com/1:bob@example.com"
+	closePayload := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nOptions: 0\r\nService-Channel: PD\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/CloseIMWindow\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: " + fmt.Sprint(len(closeBody)) + "\r\n\r\n" + closeBody)
+	alice.sendPayload("SDG", []string{"9"}, closePayload)
+	closeNotification := aliceSecond.expect("SDG")
+	if len(closeNotification.Args) != 1 || closeNotification.Args[0] != "0" || !bytes.Equal(closeNotification.Payload, closePayload) {
+		t.Fatalf("unexpected MSNP21 endpoint SDG sync %#v %q", closeNotification.Args, closeNotification.Payload)
+	}
+
+	deleteBody := `<user><sep n="IM" epid="{cccccccc-cccc-cccc-cccc-cccccccccccc}"/></user>`
+	deletePayload := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\n\r\nReliability: 1.0\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(deleteBody)) + "\r\n\r\n" + deleteBody)
+	alice.sendPayload("DEL", []string{"10"}, deletePayload)
+	alice.expect("DEL")
+	deleteNotification := aliceSecond.expect("NFY")
+	if len(deleteNotification.Args) != 1 || deleteNotification.Args[0] != "DEL" || !strings.Contains(string(deleteNotification.Payload), `epid="{cccccccc-cccc-cccc-cccc-cccccccccccc}"`) {
+		t.Fatalf("unexpected MSNP21 endpoint delete notification %#v %q", deleteNotification.Args, deleteNotification.Payload)
+	}
+	aliceSecond.expectClosed()
+
+	offlineBody := "stored while offline"
+	offlinePayload := bytes.Replace(sdgPayload, []byte("To: 1:bob@example.com"), []byte("To: 1:carol@example.com"), 1)
+	offlinePayload = bytes.Replace(offlinePayload, []byte("Service-Channel: IM/Online"), []byte("Service-Channel: IM/Offline"), 1)
+	offlinePayload = bytes.Replace(offlinePayload, []byte(sdgBody), []byte(offlineBody), 1)
+	offlinePayload = bytes.Replace(offlinePayload, []byte(fmt.Sprint(len(sdgBody))), []byte(fmt.Sprint(len(offlineBody))), 1)
+	alice.sendPayload("SDG", []string{"11"}, offlinePayload)
+	alice.expect("MSG")
+	offlineMessages, err := store.OfflineMessages("carol@example.com")
+	if err != nil || len(offlineMessages) != 1 || offlineMessages[0].Body != offlineBody {
+		t.Fatalf("unexpected stored MSNP21 offline messages %#v: %v", offlineMessages, err)
+	}
+	for i := len(offlineMessages); i < offlineMailboxMessageLimit; i++ {
+		if _, err := store.SaveOfflineMessage("alice@example.com", "Alice", "carol@example.com", "quota fill", randomUUID(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice.sendPayload("SDG", []string{"12"}, offlinePayload)
+	if full := alice.expect("217"); len(full.Args) == 0 || full.Args[0] != "12" {
+		t.Fatalf("unexpected full offline mailbox response %#v", full.Args)
+	}
+
+	alice.conn.Close()
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
 }
 
 func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {

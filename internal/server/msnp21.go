@@ -1,0 +1,537 @@
+package server
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const msnp21ZeroEndpoint = "{00000000-0000-0000-0000-000000000000}"
+
+func xfrCountCookie(count int) string {
+	if count < 1 {
+		count = 1
+	}
+	return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("Version: 1\r\nXfrCount: %d", count)))
+}
+
+func xfrCountFromCookie(value string) (int, bool) {
+	decoded, err := base64.StdEncoding.DecodeString(value)
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(decoded), "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "XfrCount") {
+			continue
+		}
+		count, err := strconv.Atoi(strings.TrimSpace(val))
+		if err == nil && count > 0 {
+			return count, true
+		}
+	}
+	return 0, false
+}
+
+func xfrCountFromCVRArgs(args []string) int {
+	if len(args) == 0 {
+		return 1
+	}
+	if count, ok := xfrCountFromCookie(args[len(args)-1]); ok {
+		return count
+	}
+	return 1
+}
+
+func msnp21NFYPayload(to, from, notifType, contentType, body string) []byte {
+	return []byte("Routing: 1.0\r\nTo: " + to + "\r\nFrom: " + from + "\r\n\r\nReliability: 1.0\r\n\r\nNotification: 1.0\r\nNotifNum: 0\r\nUri: /user\r\nNotifType: " + notifType + "\r\nContent-Type: " + contentType + "\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body)
+}
+
+func (n *notificationSession) sendMSNP21ProfileNotification() {
+	timestamp := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	body := `<user><s n="PF" ts="` + timestamp + `"></s></user>`
+	n.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(n.user.Email)+";epid="+msnp21ZeroEndpoint, "1:"+NormalizeEmail(n.user.Email), "Partial", "application/user+xml", body))
+}
+
+func userDataPayloadField(payload []byte, name string) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	root, err := parseXMLTree(payload)
+	if err != nil {
+		return ""
+	}
+	return xmlText(xmlChild(root, name))
+}
+
+func msnp21Capabilities(value string) string {
+	if value == "" {
+		return "0:0"
+	}
+	return capabilitiesForDialect(value, 21)
+}
+
+func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
+	sessions := h.notificationSessions(email)
+	type endpoint struct {
+		guid         string
+		capabilities string
+		snapshot     endpointDataSnapshot
+	}
+	endpoints := make([]endpoint, 0, len(sessions))
+	for _, session := range sessions {
+		snapshot := session.endpointSnapshot()
+		guid := snapshot.machineGUID
+		if guid == "" {
+			guid = msnp21ZeroEndpoint
+		}
+		endpoints = append(endpoints, endpoint{guid: guid, capabilities: msnp21Capabilities(snapshot.capabilities), snapshot: snapshot})
+	}
+	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].guid < endpoints[j].guid })
+	var out strings.Builder
+	for _, endpoint := range endpoints {
+		out.WriteString(`<sep n="IM" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
+		if endpoint.snapshot.peCapabilities != "" {
+			out.WriteString(`<sep n="PE" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(msnp21Capabilities(endpoint.snapshot.peCapabilities)) + `</Capabilities></sep>`)
+		}
+		if includePrivate {
+			privateData := ""
+			if endpoint.snapshot.nameSet {
+				privateData += `<EpName>` + xmlEscape(endpoint.snapshot.name) + `</EpName>`
+			}
+			if endpoint.snapshot.idleSet {
+				idle := "false"
+				if endpoint.snapshot.idle {
+					idle = "true"
+				}
+				privateData += `<Idle>` + idle + `</Idle>`
+			}
+			if endpoint.snapshot.clientTypeSet {
+				privateData += `<ClientType>` + xmlEscape(endpoint.snapshot.clientType) + `</ClientType>`
+			}
+			if endpoint.snapshot.stateSet {
+				privateData += `<State>` + xmlEscape(endpoint.snapshot.state) + `</State>`
+			}
+			if privateData != "" {
+				out.WriteString(`<sep n="PD" epid="` + xmlEscape(endpoint.guid) + `">` + privateData + `</sep>`)
+			}
+		}
+	}
+	return out.String()
+}
+
+func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bool, viewer *notificationSession) string {
+	selfViewer := viewer != nil && viewer.user != nil && NormalizeEmail(viewer.user.Email) == NormalizeEmail(changedUser.Email)
+	if !online || (!visibleStatus(status) && !selfViewer) {
+		return `<user><s n="IM"><Status>FLN</Status></s></user>`
+	}
+	uux := h.userUUXPayload(changedUser.Email)
+	currentMedia := userDataPayloadField(uux, "CurrentMedia")
+	imService := `<s n="IM"><Status>` + xmlEscape(status) + `</Status>`
+	if currentMedia != "" {
+		imService += `<CurrentMedia>` + xmlEscape(currentMedia) + `</CurrentMedia>`
+	}
+	imService += `</s>`
+	userTile := ""
+	_, observed, _ := h.presenceSession(changedUser.Email)
+	if observed != nil {
+		_, _, msnobj := observed.presenceDetails()
+		if msnobj != "" {
+			userTile = `<UserTileLocation>` + xmlEscape(msnobj) + `</UserTileLocation>`
+		}
+	}
+	peService := `<s n="PE">` + userTile + `<FriendlyName>` + xmlEscape(changedUser.DisplayName) + `</FriendlyName><PSM>` + xmlEscape(userDataPayloadField(uux, "PSM")) + `</PSM></s>`
+	return `<user>` + imService + peService + h.msnp21EndpointXML(changedUser.Email, selfViewer) + `</user>`
+}
+
+func (h *hub) sendMSNP21UserPresence(viewer *notificationSession, changedUser *User, status string, online bool, notifType string) {
+	if viewer == nil || viewer.user == nil || changedUser == nil {
+		return
+	}
+	body := h.msnp21UserPresenceBody(changedUser, status, online, viewer)
+	viewer.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body))
+}
+
+func parseMSNP21UserAddress(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if !strings.HasPrefix(strings.ToLower(value), "1:") {
+		return "", false
+	}
+	address := value[2:]
+	email, parameters, _ := strings.Cut(address, ";")
+	email = NormalizeEmail(email)
+	if !ValidEmail(email) {
+		return "", false
+	}
+	if parameters != "" {
+		for _, parameter := range strings.Split(parameters, ";") {
+			key, _, _ := strings.Cut(parameter, "=")
+			if strings.EqualFold(strings.TrimSpace(key), "via") {
+				return "", false
+			}
+		}
+	}
+	return email, true
+}
+
+func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
+	routing, _, inner, body, ok := splitCircleMIME(payload)
+	if !ok || inner["messaging"] == "" || inner["message-type"] == "" || !circleContentLength(inner, body) {
+		n.send("201", trid)
+		return
+	}
+	recipientEmail, ok := parseMSNP21UserAddress(routing["to"])
+	if !ok {
+		n.send("201", trid)
+		return
+	}
+	sender, senderEndpoint, ok := parseCircleSDGSender(routing["from"])
+	if !ok || sender != NormalizeEmail(n.user.Email) || senderEndpoint != n.machineGUID {
+		n.send("201", trid)
+		return
+	}
+	recipient, err := n.server.store.GetUser(recipientEmail)
+	if err != nil {
+		n.send("201", trid)
+		return
+	}
+	selfMessage := NormalizeEmail(recipient.Email) == NormalizeEmail(n.user.Email)
+	if !selfMessage {
+		allowed, err := n.server.store.AllowsContact(recipient.Email, n.user.Email)
+		if err != nil || !allowed {
+			n.send("201", trid)
+			return
+		}
+	}
+	delivered := false
+	recipientSessions := n.server.hub.notificationSessions(recipient.Email)
+	for _, viewer := range recipientSessions {
+		if viewer.dialect < 21 || (selfMessage && viewer == n) {
+			continue
+		}
+		viewer.sendPayload("SDG", []string{"0"}, payload)
+		delivered = true
+	}
+	if !delivered && !selfMessage && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
+		if err == nil {
+			n.sendOIMSentNotification(message)
+		} else if errors.Is(err, ErrOfflineMailboxFull) {
+			n.send("217", trid)
+		} else {
+			n.send("500", trid)
+		}
+	}
+}
+
+func (n *notificationSession) handleSDG(trid string, payload []byte) {
+	routing, _, _, _, ok := splitCircleMIME(payload)
+	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "9:") {
+		n.handleCircleSDG(trid, payload)
+		return
+	}
+	if n.dialect < 21 {
+		n.send("201", trid)
+		return
+	}
+	n.handleUserSDG(trid, payload)
+}
+
+func xmlRawText(node *xmlNode) string {
+	if node == nil {
+		return ""
+	}
+	return node.text.String()
+}
+
+func xmlChildrenNamed(node *xmlNode, name string) []*xmlNode {
+	if node == nil {
+		return nil
+	}
+	var out []*xmlNode
+	for _, child := range node.children {
+		if child.name == name {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
+	routing, _, inner, body, ok := splitCircleMIME(payload)
+	if !ok || inner["publication"] == "" || inner["uri"] != "/user" || !strings.EqualFold(inner["content-type"], "application/user+xml") || !circleContentLength(inner, body) {
+		n.send("201", trid)
+		return
+	}
+	recipientEmail, ok := parseMSNP21UserAddress(routing["to"])
+	if !ok || recipientEmail != NormalizeEmail(n.user.Email) {
+		n.send("201", trid)
+		return
+	}
+	sender, senderEndpoint, ok := parseCircleSDGSender(routing["from"])
+	if !ok || sender != NormalizeEmail(n.user.Email) || senderEndpoint != n.machineGUID {
+		n.send("201", trid)
+		return
+	}
+	document, err := parseXMLTree(body)
+	if err != nil || document.name != "user" {
+		n.send("201", trid)
+		return
+	}
+	first := n.currentStatus() == ""
+
+	status, _, msnobj := n.presenceDetails()
+	capabilities := n.endpointSnapshot().capabilities
+	newStatus := ""
+	msnobjSet := false
+	currentMediaSet := false
+	currentMedia := ""
+	psmSet := false
+	psm := ""
+	friendlyNameSet := false
+	friendlyName := ""
+	for _, service := range xmlChildrenNamed(document, "s") {
+		switch service.attrs["n"] {
+		case "IM":
+			if node := xmlChild(service, "Status"); node != nil {
+				newStatus = xmlText(node)
+				if !validStatuses[newStatus] || newStatus == "FLN" {
+					n.send("201", trid)
+					return
+				}
+			}
+			if node := xmlChild(service, "CurrentMedia"); node != nil {
+				currentMediaSet = true
+				currentMedia = xmlRawText(node)
+			}
+		case "PE":
+			if node := xmlChild(service, "UserTileLocation"); node != nil {
+				msnobjSet = true
+				msnobj = xmlRawText(node)
+			}
+			if node := xmlChild(service, "FriendlyName"); node != nil {
+				friendlyNameSet = true
+				friendlyName = xmlRawText(node)
+			}
+			if node := xmlChild(service, "PSM"); node != nil {
+				psmSet = true
+				psm = xmlRawText(node)
+			}
+		}
+	}
+
+	imCapabilities := ""
+	peCapabilities := ""
+	var privateNodes []*xmlNode
+	for _, endpoint := range xmlChildrenNamed(document, "sep") {
+		switch endpoint.attrs["n"] {
+		case "IM":
+			if node := xmlChild(endpoint, "Capabilities"); node != nil {
+				imCapabilities = normalizeCapabilities(xmlText(node))
+				if !validCapabilities(xmlText(node)) {
+					n.send("201", trid)
+					return
+				}
+			}
+		case "PE":
+			if node := xmlChild(endpoint, "Capabilities"); node != nil {
+				peCapabilities = normalizeCapabilities(xmlText(node))
+				if !validCapabilities(xmlText(node)) {
+					n.send("201", trid)
+					return
+				}
+			}
+		case "PD":
+			privateNodes = append(privateNodes, endpoint)
+		}
+	}
+	if imCapabilities != "" {
+		capabilities = imCapabilities
+	}
+	if capabilities == "" {
+		capabilities = "0:0"
+	}
+
+	type privateEndpointUpdate struct {
+		name          string
+		nameSet       bool
+		idle          bool
+		idleSet       bool
+		clientType    string
+		clientTypeSet bool
+		state         string
+		stateSet      bool
+	}
+	updates := make([]privateEndpointUpdate, 0, len(privateNodes))
+	for _, endpoint := range privateNodes {
+		snapshot := n.endpointSnapshot()
+		update := privateEndpointUpdate{
+			name:          snapshot.name,
+			nameSet:       snapshot.nameSet,
+			idle:          snapshot.idle,
+			idleSet:       snapshot.idleSet,
+			clientType:    snapshot.clientType,
+			clientTypeSet: snapshot.clientTypeSet,
+			state:         snapshot.state,
+			stateSet:      snapshot.stateSet,
+		}
+		if node := xmlChild(endpoint, "EpName"); node != nil {
+			update.name, update.nameSet = xmlRawText(node), true
+		}
+		if node := xmlChild(endpoint, "Idle"); node != nil {
+			switch xmlText(node) {
+			case "true":
+				update.idle, update.idleSet = true, true
+			case "false":
+				update.idle, update.idleSet = false, true
+			default:
+				n.send("201", trid)
+				return
+			}
+		}
+		if node := xmlChild(endpoint, "ClientType"); node != nil {
+			update.clientType, update.clientTypeSet = xmlText(node), true
+		}
+		if node := xmlChild(endpoint, "State"); node != nil {
+			update.state = xmlText(node)
+			if !validStatuses[update.state] || update.state == "FLN" {
+				n.send("201", trid)
+				return
+			}
+			update.stateSet = true
+		}
+		updates = append(updates, update)
+	}
+
+	if friendlyNameSet && friendlyName != "" {
+		currentUser, err := n.server.store.GetUser(n.user.Email)
+		if err != nil {
+			n.send("500", trid)
+			return
+		}
+		n.user.Revision = currentUser.Revision
+		if friendlyName != currentUser.DisplayName {
+			revision, err := n.server.store.RenameUser(n.user.Email, friendlyName)
+			if err != nil {
+				n.send("500", trid)
+				return
+			}
+			n.user.Revision = revision
+		}
+		n.user.DisplayName = friendlyName
+	}
+	if imCapabilities != "" {
+		n.setEndpointCapabilities(imCapabilities)
+	}
+	if peCapabilities != "" {
+		n.setEndpointPECapabilities(peCapabilities)
+	}
+	for _, update := range updates {
+		n.setPrivateEndpointData(update.name, update.nameSet, update.idle, update.idleSet, update.clientType, update.clientTypeSet, update.state, update.stateSet)
+	}
+
+	if newStatus != "" {
+		n.setPresence(newStatus, capabilities, msnobj)
+	} else if msnobjSet {
+		n.setPresence(status, capabilities, msnobj)
+	}
+	if psmSet || currentMediaSet {
+		oldUUX := n.server.hub.userUUXPayload(n.user.Email)
+		if !psmSet {
+			psm = userDataPayloadField(oldUUX, "PSM")
+		}
+		if !currentMediaSet {
+			currentMedia = userDataPayloadField(oldUUX, "CurrentMedia")
+		}
+		n.server.hub.setUserUUX(n.user.Email, []byte(`<Data><PSM>`+xmlEscape(psm)+`</PSM><CurrentMedia>`+xmlEscape(currentMedia)+`</CurrentMedia></Data>`))
+	}
+
+	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
+	if first {
+		n.server.hub.sendInitialPresence(n, trid)
+		n.sendInitialOIMMetadata()
+	}
+	n.server.hub.broadcastPresence(n.user.Email)
+}
+
+func (n *notificationSession) handlePUT(trid string, payload []byte) {
+	routing, _, _, _, ok := splitCircleMIME(payload)
+	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "9:") {
+		n.handleCirclePUT(trid, payload)
+		return
+	}
+	if n.dialect < 21 {
+		n.send("201", trid)
+		return
+	}
+	n.handleUserPUT(trid, payload)
+}
+
+func (n *notificationSession) handleUserDEL(trid string, payload []byte) {
+	routing, _, inner, body, ok := splitCircleMIME(payload)
+	if !ok || inner["publication"] == "" || inner["uri"] != "/user" || !strings.EqualFold(inner["content-type"], "application/user+xml") || !circleContentLength(inner, body) {
+		n.send("201", trid)
+		return
+	}
+	recipientEmail, ok := parseMSNP21UserAddress(routing["to"])
+	if !ok || recipientEmail != NormalizeEmail(n.user.Email) {
+		n.send("201", trid)
+		return
+	}
+	sender, senderEndpoint, ok := parseCircleSDGSender(routing["from"])
+	if !ok || sender != NormalizeEmail(n.user.Email) || senderEndpoint != n.machineGUID {
+		n.send("201", trid)
+		return
+	}
+	document, err := parseXMLTree(body)
+	if err != nil || document.name != "user" {
+		n.send("201", trid)
+		return
+	}
+	targets := make(map[string]bool)
+	for _, endpoint := range xmlChildrenNamed(document, "sep") {
+		if endpoint.attrs["n"] != "IM" {
+			continue
+		}
+		guid, ok := normalizeMachineGUID(endpoint.attrs["epid"])
+		if !ok || guid == "" {
+			n.send("201", trid)
+			return
+		}
+		targets[guid] = true
+	}
+	if len(targets) == 0 {
+		n.send("201", trid)
+		return
+	}
+	var sessions []*notificationSession
+	for _, session := range n.server.hub.notificationSessions(n.user.Email) {
+		if targets[session.machineGUID] {
+			sessions = append(sessions, session)
+		}
+	}
+	if len(sessions) == 0 {
+		n.send("201", trid)
+		return
+	}
+	n.sendPayload("DEL", []string{trid, "OK"}, []byte{})
+	notification := msnp21NFYPayload("1:"+NormalizeEmail(n.user.Email), "1:"+NormalizeEmail(n.user.Email), "Partial", "application/user+xml", string(body))
+	for _, session := range n.server.hub.notificationSessions(n.user.Email) {
+		session.sendPayload("NFY", []string{"DEL"}, notification)
+	}
+	for _, session := range sessions {
+		session.conn.close()
+	}
+}
+
+func (n *notificationSession) handleDEL(trid string, payload []byte) {
+	if n.dialect < 21 {
+		n.send("201", trid)
+		return
+	}
+	n.handleUserDEL(trid, payload)
+}
