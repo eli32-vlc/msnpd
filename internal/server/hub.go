@@ -562,6 +562,14 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	}
 	for _, viewer := range h.onlineSessions() {
 		if NormalizeEmail(viewer.user.Email) == changedEmail {
+			if viewer.dialect < 21 {
+				continue
+			}
+			changedUser, err := h.store.GetUser(changedEmail)
+			if err != nil {
+				continue
+			}
+			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
 			continue
 		}
 		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
@@ -574,6 +582,10 @@ func (h *hub) broadcastPresence(changedEmail string) {
 		}
 		changedUser, err := h.store.GetUser(changedEmail)
 		if err != nil {
+			continue
+		}
+		if viewer.dialect >= 21 {
+			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
 			continue
 		}
 		if allowed && visibleStatus(status) {
@@ -746,7 +758,7 @@ func (h *hub) broadcastUUX(changedEmail string) {
 			observed = session
 		}
 	}
-	_, _, online := h.presenceSession(changedEmail)
+	status, _, online := h.presenceSession(changedEmail)
 	for _, viewer := range h.onlineSessions() {
 		if viewer.dialect < 11 {
 			continue
@@ -767,6 +779,14 @@ func (h *hub) broadcastUUX(changedEmail string) {
 			if err != nil || !allowed {
 				continue
 			}
+		}
+		if viewer.dialect >= 21 {
+			changedUser, err := h.store.GetUser(changedEmail)
+			if err != nil {
+				continue
+			}
+			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			continue
 		}
 		payload := h.composedUUXPayload(observed, viewer)
 		if len(payload) == 0 {
@@ -819,7 +839,9 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 		if err != nil || !flags.Forward {
 			continue
 		}
-		if allowed {
+		if viewer.dialect >= 21 {
+			h.sendMSNP21UserPresence(viewer, observedUser, status, online && allowed, "Partial")
+		} else if allowed {
 			args := append([]string{status}, presenceUserArgs(observedUser.Email, observedUser.DisplayName, viewer.dialect)...)
 			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
@@ -849,6 +871,10 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	}
 	contactUser, err := h.store.GetUser(email)
 	if err != nil {
+		return
+	}
+	if ns.dialect >= 21 {
+		h.sendMSNP21UserPresence(ns, contactUser, status, online, "Full")
 		return
 	}
 	if ns.dialect >= 18 {

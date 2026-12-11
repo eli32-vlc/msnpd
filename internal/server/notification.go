@@ -38,19 +38,20 @@ type notificationSession struct {
 	circleAuthenticated bool
 	notificationOrder   uint64
 
-	statusMu              sync.RWMutex
-	status                string
-	capabilities          string
-	msnobj                string
-	endpointCapabilities  string
-	endpointName          string
-	endpointNameSet       bool
-	endpointIdle          bool
-	endpointIdleSet       bool
-	endpointClientType    string
-	endpointClientTypeSet bool
-	endpointState         string
-	endpointStateSet      bool
+	statusMu               sync.RWMutex
+	status                 string
+	capabilities           string
+	msnobj                 string
+	endpointCapabilities   string
+	endpointPECapabilities string
+	endpointName           string
+	endpointNameSet        bool
+	endpointIdle           bool
+	endpointIdleSet        bool
+	endpointClientType     string
+	endpointClientTypeSet  bool
+	endpointState          string
+	endpointStateSet       bool
 }
 
 func (n *notificationSession) setStatus(status string) {
@@ -418,13 +419,19 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
-		n.handleCirclePUT(trid, payload)
+		n.handlePUT(trid, payload)
 
 	case "SDG":
 		if n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
-		n.handleCircleSDG(trid, payload)
+		n.handleSDG(trid, payload)
+
+	case "DEL":
+		if len(payload) == 0 {
+			return false
+		}
+		n.handleDEL(trid, payload)
 
 	case "RFS":
 		return false
@@ -610,11 +617,14 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 		response = append(response, "0")
 	}
 	n.send("USR", response...)
-	if n.dialect >= 11 {
+	if n.dialect >= 21 {
+		n.sendChallenge()
+		n.sendMSNP21ProfileNotification()
+	} else if n.dialect >= 11 {
 		n.send("SBS", "0", "null")
 	}
 	n.sendProfile()
-	if n.dialect >= 16 {
+	if n.dialect >= 16 && n.dialect < 21 {
 		n.sendPayload("UBX", ubxArgs(user.Email, n.dialect), []byte{})
 	}
 	return true
@@ -642,6 +652,8 @@ func (n *notificationSession) sendProfile() {
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {
 	switch {
+	case dialect >= 19:
+		return "15.4.3538.0513", "15.4.3538.0513", "http://msgruser.dlservice.microsoft.com/download/0/9/7/0974F7CD-D082-46FE-922D-806670345793/en/wlsetup-cvr.exe", "http://download.live.com/?sku=messenger"
 	case dialect >= 18:
 		return "14.0.8089", "14.0.8089", "http://msgruser.dlservice.microsoft.com/download/0/9/7/0974F7CD-D082-46FE-922D-806670345793/en/wlsetup-cvr.exe", "http://download.live.com/?sku=messenger"
 	case dialect >= 16:

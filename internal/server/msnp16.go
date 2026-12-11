@@ -74,21 +74,28 @@ func capabilitiesForDialect(value string, dialect int) string {
 }
 
 type endpointDataSnapshot struct {
-	machineGUID   string
-	capabilities  string
-	name          string
-	nameSet       bool
-	idle          bool
-	idleSet       bool
-	clientType    string
-	clientTypeSet bool
-	state         string
-	stateSet      bool
+	machineGUID    string
+	capabilities   string
+	peCapabilities string
+	name           string
+	nameSet        bool
+	idle           bool
+	idleSet        bool
+	clientType     string
+	clientTypeSet  bool
+	state          string
+	stateSet       bool
 }
 
 func (n *notificationSession) setEndpointCapabilities(capabilities string) {
 	n.statusMu.Lock()
 	n.endpointCapabilities = normalizeCapabilities(capabilities)
+	n.statusMu.Unlock()
+}
+
+func (n *notificationSession) setEndpointPECapabilities(capabilities string) {
+	n.statusMu.Lock()
+	n.endpointPECapabilities = normalizeCapabilities(capabilities)
 	n.statusMu.Unlock()
 }
 
@@ -113,16 +120,17 @@ func (n *notificationSession) endpointSnapshot() endpointDataSnapshot {
 		capabilities = n.capabilities
 	}
 	return endpointDataSnapshot{
-		machineGUID:   n.machineGUID,
-		capabilities:  capabilities,
-		name:          n.endpointName,
-		nameSet:       n.endpointNameSet,
-		idle:          n.endpointIdle,
-		idleSet:       n.endpointIdleSet,
-		clientType:    n.endpointClientType,
-		clientTypeSet: n.endpointClientTypeSet,
-		state:         n.endpointState,
-		stateSet:      n.endpointStateSet,
+		machineGUID:    n.machineGUID,
+		capabilities:   capabilities,
+		peCapabilities: n.endpointPECapabilities,
+		name:           n.endpointName,
+		nameSet:        n.endpointNameSet,
+		idle:           n.endpointIdle,
+		idleSet:        n.endpointIdleSet,
+		clientType:     n.endpointClientType,
+		clientTypeSet:  n.endpointClientTypeSet,
+		state:          n.endpointState,
+		stateSet:       n.endpointStateSet,
 	}
 }
 

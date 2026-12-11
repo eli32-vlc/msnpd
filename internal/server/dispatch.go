@@ -8,6 +8,7 @@ import (
 func (s *Server) serveDispatch(c *wireConn) {
 	defer c.close()
 	dialect := 0
+	xfrCount := 1
 	for {
 		msg, err := c.read()
 		if err != nil {
@@ -31,6 +32,7 @@ func (s *Server) serveDispatch(c *wireConn) {
 			}
 			c.send("INF", trid, "MD5")
 		case "CVR":
+			xfrCount = xfrCountFromCVRArgs(msg.Args[1:])
 			latest, minimum, downloadURL, infoURL := clientVersionInfo(dialect)
 			c.send("CVR", trid, latest, latest, minimum, downloadURL, infoURL)
 		case "USR":
@@ -50,7 +52,9 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			address := s.publicServiceAddr("notification", s.cfg.NotificationAddr)
-			if dialect >= 13 {
+			if dialect >= 21 {
+				c.send("XFR", trid, "NS", address, "U", "D", xfrCountCookie(xfrCount+1))
+			} else if dialect >= 13 {
 				c.send("XFR", trid, "NS", address, "U", "D")
 			} else if dialect >= 7 {
 				c.send("XFR", trid, "NS", address, "0", s.publicServiceAddr("dispatch", s.cfg.DispatchAddr))
