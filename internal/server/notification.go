@@ -605,6 +605,8 @@ func (n *notificationSession) sendProfile() {
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {
 	switch {
+	case dialect >= 18:
+		return "14.0.8089", "14.0.8089", "http://msgruser.dlservice.microsoft.com/download/0/9/7/0974F7CD-D082-46FE-922D-806670345793/en/wlsetup-cvr.exe", "http://download.live.com/?sku=messenger"
 	case dialect >= 16:
 		return "8.5.1302", "8.1.0178", "http://msgr.dlservice.microsoft.com/download/5/6/4/5646481F-33EF-4B08-AF00-4904F7677B89/EN/Install_WLMessenger.exe", "http://get.live.com"
 	case dialect >= 15:
@@ -674,6 +676,7 @@ var msnp6ChallengeKeys = map[string]string{
 	"PROD0116PE?TSI1_":    "EXFK#_48PJR82_3G",
 	"PROD0118R6%2WYOS":    "YIXPX@5I2P0UT*LK",
 	"PROD0119GSJUC$18":    "ILTXC!4IXB5FB*PX",
+	"PROD0120PW!CCV9@":    "C1BX{V4W}Q3*10SM",
 }
 
 func (n *notificationSession) handleQRY(trid, publicKey string, payload []byte) bool {

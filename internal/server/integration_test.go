@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -993,6 +994,9 @@ func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret,
 	if version == "MSNP16" && (len(cvr.Args) != 6 || cvr.Args[1] != "8.5.1302" || cvr.Args[3] != "8.1.0178" || cvr.Args[5] != "http://get.live.com") {
 		t.Fatalf("unexpected MSNP16 CVR response %#v", cvr.Args)
 	}
+	if version == "MSNP18" && (len(cvr.Args) != 6 || cvr.Args[1] != "14.0.8089" || cvr.Args[3] != "14.0.8089" || cvr.Args[5] != "http://download.live.com/?sku=messenger") {
+		t.Fatalf("unexpected MSNP18 CVR response %#v", cvr.Args)
+	}
 	dispatch.send("USR", "3", "SSO", "I", email)
 	xfr := dispatch.expect("XFR")
 	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
@@ -1088,6 +1092,100 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	response := solveMSNP11Challenge("PROD0113H11T8$X_", "RG@XY*28Q5QHS%Q5", chl.Args[1])
 	notification.sendPayload("QRY", []string{"6", "PROD0113H11T8$X_"}, []byte(response))
 	notification.expect("QRY")
+}
+
+func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+
+	alice := loginMSNPSSO(t, cfg, "MSNP17", "alice@example.com", aliceToken, aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+	alice.expect("MSG")
+	aliceUBX := alice.expect("UBX")
+	if len(aliceUBX.Args) != 2 || aliceUBX.Args[0] != "alice@example.com" || aliceUBX.Args[1] != "1" {
+		t.Fatalf("unexpected MSNP17 UBX args %#v", aliceUBX.Args)
+	}
+	alice.send("CHG", "5", "NLN", "2522660900:0")
+	alice.expect("CHG")
+
+	bob := loginMSNPSSO(t, cfg, "MSNP17", "bob@example.com", bobToken, bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "1879048192:32")
+	bob.expect("CHG")
+	iln := bob.expect("ILN")
+	if len(iln.Args) != 7 || iln.Args[2] != "alice@example.com" || iln.Args[3] != "1" || iln.Args[5] != "2522660900:0" {
+		t.Fatalf("unexpected MSNP17 ILN args %#v", iln.Args)
+	}
+}
+
+func TestMSNP18PrefixedPresenceAndNoILN(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+
+	alice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", aliceToken, aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	alice.expect("MSG")
+	aliceUBX := alice.expect("UBX")
+	if len(aliceUBX.Args) != 1 || aliceUBX.Args[0] != "1:alice@example.com" {
+		t.Fatalf("unexpected MSNP18 UBX args %#v", aliceUBX.Args)
+	}
+	alice.send("CHG", "5", "NLN", "2788999228:48")
+	alice.expect("CHG")
+
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobToken, bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+	nln := bob.expect("NLN")
+	if len(nln.Args) != 5 || nln.Args[0] != "NLN" || nln.Args[1] != "1:alice@example.com" || nln.Args[2] != "Alice" || nln.Args[3] != "2788999228:48" {
+		t.Fatalf("unexpected MSNP18 initial NLN args %#v", nln.Args)
+	}
+
+	challenge := bob.expect("CHL")
+	response := solveMSNP11Challenge("PROD0120PW!CCV9@", "C1BX{V4W}Q3*10SM", challenge.Args[1])
+	bob.sendPayload("QRY", []string{"6", "PROD0120PW!CCV9@", "32"}, []byte(response))
+	bob.expect("QRY")
+
+	alice.conn.Close()
+	fln := bob.expect("FLN")
+	if len(fln.Args) != 2 || fln.Args[0] != "1:alice@example.com" || fln.Args[1] != "0:0" {
+		t.Fatalf("unexpected MSNP18 FLN args %#v", fln.Args)
+	}
+
+	offlinePayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nDest-Agent: client\r\n\r\nhello")
+	bob.sendPayload("UUM", []string{"7", "alice@example.com", "1", "1", strconv.Itoa(len(offlinePayload))}, offlinePayload)
+	if nak := bob.expectAny(); nak.Command != "217" {
+		t.Fatalf("unexpected unsupported offline-message acknowledgement %#v", nak)
+	}
 }
 
 func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {

@@ -52,6 +52,10 @@ func (n *notificationSession) handleUUM(trid, networkIDValue, notificationType s
 	}
 	switch networkID {
 	case 1:
+		if n.dialect >= 18 {
+			n.send("217", trid)
+			return true
+		}
 		return false
 	case 2, 4, 8, 9, 16, 32:
 		n.send("217", trid)
