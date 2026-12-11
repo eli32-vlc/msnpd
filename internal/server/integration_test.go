@@ -1321,3 +1321,37 @@ func TestMSNP13CombinedRMLPreservesReverseRevision(t *testing.T) {
 		t.Fatalf("unexpected reverse REM args %#v", removal.Args)
 	}
 }
+
+func TestPrivacyPresenceIncludesModernPresenceDetails(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.send("CHG", "4", "NLN", "42", "<msnobj/>")
+	alice.expect("CHG")
+	alice.sendPayload("RML", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="4" t="1"/></d></ml>`))
+	alice.expect("RML")
+
+	nln := bob.expect("NLN")
+	if len(nln.Args) != 5 || nln.Args[0] != "NLN" || nln.Args[1] != "alice@example.com" || nln.Args[3] != "42" || nln.Args[4] != "<msnobj/>" {
+		t.Fatalf("unexpected privacy NLN args %#v", nln.Args)
+	}
+}

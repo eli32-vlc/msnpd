@@ -279,7 +279,7 @@ func (h *hub) broadcastUUX(changedEmail string) {
 }
 
 func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {
-	status, online := h.presence(observedEmail)
+	status, observed, online := h.presenceSession(observedEmail)
 	if !online {
 		return
 	}
@@ -293,7 +293,8 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 			continue
 		}
 		if allowed {
-			viewer.send("NLN", status, observedUser.Email, observedUser.DisplayName)
+			args := []string{status, observedUser.Email, observedUser.DisplayName}
+			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
 			viewer.send("FLN", observedUser.Email)
 		}
