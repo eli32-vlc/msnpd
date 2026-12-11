@@ -269,6 +269,27 @@ func (s *Store) CreateAuthToken(email string, lifetime time.Duration) (string, e
 	return token, err
 }
 
+func (s *Store) AuthenticateTokenIdentity(token string) (*User, error) {
+	if token == "" {
+		return nil, errors.New("invalid credentials")
+	}
+	now := time.Now().Unix()
+	_, _ = s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, now)
+	u, err := scanUser(s.db.QueryRow(
+		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp
+		 FROM users u JOIN auth_tokens t ON t.user_id = u.id
+		 WHERE t.token = ? AND t.expires_at > ?`,
+		token, now,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("invalid credentials")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
 func (s *Store) AuthenticateToken(email, token string) (*User, error) {
 	if token == "" {
 		return nil, errors.New("invalid credentials")

@@ -1355,3 +1355,145 @@ func TestPrivacyPresenceIncludesModernPresenceDetails(t *testing.T) {
 		t.Fatalf("unexpected privacy NLN args %#v", nln.Args)
 	}
 }
+
+func assertSOAPXMLWellFormed(t *testing.T, data []byte) {
+	t.Helper()
+	decoder := xml.NewDecoder(strings.NewReader(string(data)))
+	for {
+		_, err := decoder.Token()
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			t.Fatalf("malformed SOAP XML: %v\n%s", err, data)
+		}
+	}
+}
+
+func soapServiceRequest(t *testing.T, cfg Config, path, action, token, bodyXML string) *http.Response {
+	t.Helper()
+	body := `<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><ABApplicationHeader xmlns="http://www.msn.com/webservices/AddressBook"><ApplicationID>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationID><IsMigration>false</IsMigration><PartnerScenario>Initial</PartnerScenario></ABApplicationHeader><ABAuthHeader xmlns="http://www.msn.com/webservices/AddressBook"><ManagedGroupRequest>false</ManagedGroupRequest><TicketToken>t=` + token + `&amp;p=</TicketToken></ABAuthHeader></soap:Header><soap:Body><` + action + ` xmlns="http://www.msn.com/webservices/AddressBook">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+path, "text/xml", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, `<abId>00000000-0000-0000-0000-000000000000</abId><abView>Full</abView><deltasOnly>false</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("ABFindAll status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	text := string(data)
+	for _, want := range []string{
+		"ABFindAllResponse",
+		"<name>Friends</name>",
+		"<contactId>" + userUUID("bob@example.com") + "</contactId>",
+		"<guid>" + groupUUID("alice@example.com", group.ID) + "</guid>",
+		"<contactType>Me</contactType>",
+		"<ownerEmail>alice@example.com</ownerEmail>",
+		"<Name>MSN.IM.BLP</Name><Value>1</Value>",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("ABFindAll response missing %q:\n%s", want, text)
+		}
+	}
+
+	bad := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "bad-token", `<abId>00000000-0000-0000-0000-000000000000</abId>`)
+	defer bad.Body.Close()
+	if bad.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated ABFindAll status %d", bad.StatusCode)
+	}
+}
+
+func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "FindMembership", token, `<serviceFilter><Types><ServiceType>Messenger</ServiceType></Types></serviceFilter><View>Full</View><deltasOnly>false</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("FindMembership status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	text := string(data)
+	checks := []struct{ role, email string }{
+		{"Allow", "bob@example.com"},
+		{"Block", "carol@example.com"},
+		{"Reverse", "dave@example.com"},
+	}
+	for _, check := range checks {
+		roleIndex := strings.Index(text, "<MemberRole>"+check.role+"</MemberRole>")
+		emailIndex := strings.Index(text, "<PassportName>"+check.email+"</PassportName>")
+		if roleIndex < 0 || emailIndex < roleIndex {
+			t.Fatalf("FindMembership missing %s member %s:\n%s", check.role, check.email, text)
+		}
+	}
+	if !strings.Contains(text, "<MemberRole>Pending</MemberRole><Members></Members>") {
+		t.Fatalf("FindMembership missing empty Pending membership:\n%s", text)
+	}
+	if !strings.Contains(text, "<CreatorPassportName>alice@example.com</CreatorPassportName>") {
+		t.Fatalf("FindMembership missing owner namespace:\n%s", text)
+	}
+}

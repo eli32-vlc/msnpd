@@ -33,6 +33,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/login", s.handlePassportLogin)
 	mux.HandleFunc("/NotRST.srf", s.handleNotRST)
 	mux.HandleFunc("/RST.srf", s.handleRST)
+	mux.HandleFunc("/abservice/abservice.asmx", s.handleABService)
+	mux.HandleFunc("/abservice/SharingService.asmx", s.handleSharingService)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/" {
 			w.WriteHeader(http.StatusOK)
@@ -246,8 +248,8 @@ func renderRSTResponse(user *User, token, binarySecret, cipherValue string, doma
 		tokenResponses.WriteString(`</wst:RequestSecurityTokenResponse>`)
 		compactIndex++
 	}
-	puid := fmt.Sprintf("%016X", user.ID)
-	cid := fmt.Sprintf("%d", user.ID)
+	puid := puidFromUUID(userUUID(user.Email))
+	cid := deterministicCID(user.Email)
 	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Header><psf:pp xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><psf:serverVersion>1</psf:serverVersion><psf:PUID>%s</psf:PUID><psf:configVersion>16.000.26889.00</psf:configVersion><psf:uiVersion>3.100.2179.0</psf:uiVersion><psf:mobileConfigVersion>16.000.26208.0</psf:mobileConfigVersion><psf:authstate>0x48803</psf:authstate><psf:reqstatus>0x0</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">msnpd</psf:serverInfo><psf:cookies/><psf:credProperties><psf:credProperty Name="CID">%s</psf:credProperty><psf:credProperty Name="AuthMembername">%s</psf:credProperty><psf:credProperty Name="Country">US</psf:credProperty><psf:credProperty Name="Language">1033</psf:credProperty></psf:credProperties><psf:response/></psf:pp></S:Header><S:Body><wst:RequestSecurityTokenResponseCollection xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy"><wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:legacy</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:LifeTime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:LifeTime><wst:RequestedSecurityToken><EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Id="BinaryDAToken0" Type="http://www.w3.org/2001/04/xmlenc#Element"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"></EncryptionMethod><CipherData><CipherValue>%s</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken><wst:RequestedTokenReference><wsse:KeyIdentifier ValueType="urn:passport"></wsse:KeyIdentifier><wsse:Reference URI="#BinaryDAToken0"></wsse:Reference></wst:RequestedTokenReference><wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken></wst:RequestSecurityTokenResponse>%s</wst:RequestSecurityTokenResponseCollection></S:Body></S:Envelope>`, puid, xmlEscape(created), xmlEscape(cid), xmlEscape(user.Email), xmlEscape(created), xmlEscape(expires), xmlEscape(cipherValue), xmlEscape(binarySecret), tokenResponses.String())
 }
