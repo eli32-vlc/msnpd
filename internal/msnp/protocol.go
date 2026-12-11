@@ -190,11 +190,13 @@ func Decode(s string) (string, error) {
 			continue
 		}
 		if i+2 >= len(s) {
-			return "", errors.New("truncated percent escape")
+			out = append(out, s[i])
+			continue
 		}
 		v, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
 		if err != nil {
-			return "", errors.New("invalid percent escape")
+			out = append(out, s[i])
+			continue
 		}
 		out = append(out, byte(v))
 		i += 2

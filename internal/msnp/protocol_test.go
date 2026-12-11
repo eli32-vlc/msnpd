@@ -131,11 +131,11 @@ func TestQRYPayloadOnlyWhenLengthPresent(t *testing.T) {
 	}
 
 	challengeResponse := strings.Repeat("a", 32)
-	request, err := ReadMessage(bufio.NewReader(strings.NewReader("QRY 6 PROD01065C%25ZFN6F 32\r\n" + challengeResponse)))
+	request, err := ReadMessage(bufio.NewReader(strings.NewReader("QRY 6 PROD01065C%ZFN6F 32\r\n" + challengeResponse)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(request.Args) != 2 || string(request.Payload) != challengeResponse {
+	if len(request.Args) != 2 || request.Args[1] != "PROD01065C%ZFN6F" || string(request.Payload) != challengeResponse {
 		t.Fatalf("unexpected QRY request %#v payload %q", request.Args, request.Payload)
 	}
 }
