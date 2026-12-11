@@ -153,19 +153,30 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 		writeRSTAuthFailure(w, now)
 		return
 	}
+	includeBinarySecret := false
+	for _, domain := range domains {
+		if domain == "messengerclear.live.com" {
+			includeBinarySecret = true
+			break
+		}
+	}
 	secretBytes := make([]byte, 24)
 	if _, err := rand.Read(secretBytes); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
+	}
+	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
+	storedBinarySecret := ""
+	if includeBinarySecret {
+		storedBinarySecret = binarySecret
 	}
 	cipherBytes := make([]byte, 384)
 	if _, err := rand.Read(cipherBytes); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
 	cipherValue := base64.StdEncoding.EncodeToString(cipherBytes)
-	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, binarySecret)
+	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, storedBinarySecret)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return

@@ -325,7 +325,10 @@ func (s *Store) AuthenticateTokenIdentity(token string) (*User, error) {
 }
 
 func (s *Store) AuthenticateToken(email, token string) (*User, error) {
-	user, _, err := s.AuthenticateTokenWithSecret(email, token)
+	user, binarySecret, err := s.AuthenticateTokenWithSecret(email, token)
+	if err == nil && binarySecret != "" {
+		return nil, errors.New("invalid credentials")
+	}
 	return user, err
 }
 

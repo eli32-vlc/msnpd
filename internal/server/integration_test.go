@@ -905,7 +905,7 @@ func TestRSTAuthenticatesMSNP11User(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := `<?xml version="1.0" encoding="utf-8"?>
-<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>alice@example.com</wsse:Username><wsse:Password>secret</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>alice@example.com</wsse:Username><wsse:Password>secret</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messenger.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`
 	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -918,7 +918,7 @@ func TestRSTAuthenticatesMSNP11User(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "messengerclear.live.com") || !strings.Contains(string(data), "wst:BinarySecret") {
+	if !strings.Contains(string(data), "messenger.msn.com") || !strings.Contains(string(data), "wst:BinarySecret") {
 		t.Fatalf("unexpected RST response %s", data)
 	}
 	start := strings.Index(string(data), "BinarySecurityToken Id=\"Compact1\">t=")
@@ -988,6 +988,18 @@ func TestMSNP15SSOLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	token, binarySecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	legacy := dialTestClient(t, cfg.NotificationAddr)
+	legacy.send("VER", "1", "MSNP14", "CVR0")
+	legacy.expect("VER")
+	legacy.send("USR", "2", "TWN", "I", "alice@example.com")
+	legacy.expect("USR")
+	legacy.send("USR", "3", "TWN", "S", "t="+token+"&p=")
+	denied := legacy.expect("911")
+	if len(denied.Args) == 0 || denied.Args[0] != "3" {
+		t.Fatalf("unexpected proof-token TWN rejection %#v", denied.Args)
+	}
+	legacy.conn.Close()
 
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
 	dispatch.send("VER", "1", "MSNP15", "CVR0")
