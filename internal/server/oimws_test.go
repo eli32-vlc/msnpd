@@ -22,6 +22,27 @@ func testOIMMIME(t *testing.T, content string) (string, bool) {
 	return runID, true
 }
 
+func TestOIMWSChallengesAreIndependentPerDevice(t *testing.T) {
+	server := New(DefaultConfig(), openTestStore(t))
+	appid := "PROD0112J1LW7%NB"
+	firstChallenge, err := server.oimLockKeyChallenge("bob@example.com", appid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondChallenge, err := server.oimLockKeyChallenge("bob@example.com", appid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstResponse := solveMSNP11Challenge(appid, msnp6ChallengeKeys[appid], firstChallenge)
+	secondResponse := solveMSNP11Challenge(appid, msnp6ChallengeKeys[appid], secondChallenge)
+	if !server.validateOIMLockKey("bob@example.com", appid, firstResponse) {
+		t.Fatal("first ticket challenge did not validate")
+	}
+	if !server.validateOIMLockKey("bob@example.com", appid, secondResponse) {
+		t.Fatal("second ticket challenge was invalidated by the first ticket")
+	}
+}
+
 func TestOIMWSMIMEValidation(t *testing.T) {
 	valid := "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\nX-OIM-Message-Type: OfflineMessage\nX-OIM-Run-Id: {62554900-7F16-489B-8484-B2C49DA78FD6}\nX-OIM-Sequence-Num: 1\n\n" + base64.StdEncoding.EncodeToString([]byte("hello"))
 	if runID, ok := testOIMMIME(t, valid); !ok || runID != "{62554900-7f16-489b-8484-b2c49da78fd6}" {

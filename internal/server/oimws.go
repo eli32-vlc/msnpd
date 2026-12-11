@@ -16,38 +16,50 @@ import (
 )
 
 const (
-	oimNamespace2004     = "http://messenger.msn.com/ws/2004/09/oim/"
-	oimNamespace2006     = "http://messenger.live.com/ws/2006/09/oim/"
-	oimChallengeLifetime = 5 * time.Minute
-	oimChallengeLimit    = 4096
+	oimNamespace2004         = "http://messenger.msn.com/ws/2004/09/oim/"
+	oimNamespace2006         = "http://messenger.live.com/ws/2006/09/oim/"
+	oimChallengeLifetime     = 5 * time.Minute
+	oimChallengeLimit        = 4096
+	oimAccountChallengeLimit = 16
 )
 
 type oimLockKeyChallenge struct {
-	challenge string
-	appid     string
-	expires   time.Time
+	account string
+	appid   string
+	expires time.Time
 }
 
 func (s *Server) oimLockKeyChallenge(userEmail, appid string) (string, error) {
 	now := time.Now()
 	s.oimChallengeMu.Lock()
 	defer s.oimChallengeMu.Unlock()
+	accountChallenges := 0
 	for key, challenge := range s.oimChallenges {
 		if now.After(challenge.expires) {
 			delete(s.oimChallenges, key)
+			continue
+		}
+		if challenge.account == userEmail {
+			accountChallenges++
 		}
 	}
-	if existing, ok := s.oimChallenges[userEmail]; ok && existing.appid == appid {
-		return existing.challenge, nil
-	}
-	if len(s.oimChallenges) >= oimChallengeLimit {
+	if len(s.oimChallenges) >= oimChallengeLimit || accountChallenges >= oimAccountChallengeLimit {
 		return "", errors.New("too many offline-message challenges")
 	}
 	challenge, err := randomChallenge()
 	if err != nil {
 		return "", err
 	}
-	s.oimChallenges[userEmail] = oimLockKeyChallenge{challenge: challenge, appid: appid, expires: now.Add(oimChallengeLifetime)}
+	for {
+		if _, exists := s.oimChallenges[challenge]; !exists {
+			break
+		}
+		challenge, err = randomChallenge()
+		if err != nil {
+			return "", err
+		}
+	}
+	s.oimChallenges[challenge] = oimLockKeyChallenge{account: userEmail, appid: appid, expires: now.Add(oimChallengeLifetime)}
 	return challenge, nil
 }
 
@@ -56,21 +68,24 @@ func (s *Server) validateOIMLockKey(userEmail, appid, response string) bool {
 	if !keyOK || response == "" {
 		return false
 	}
+	provided := strings.ToLower(response)
 	s.oimChallengeMu.Lock()
-	entry, ok := s.oimChallenges[userEmail]
-	if ok && (entry.appid != appid || time.Now().After(entry.expires)) {
-		delete(s.oimChallenges, userEmail)
-		ok = false
-	}
-	if ok {
-		expected := solveMSNP11Challenge(appid, privateKey, entry.challenge)
-		if subtle.ConstantTimeCompare([]byte(strings.ToLower(response)), []byte(expected)) == 1 {
-			delete(s.oimChallenges, userEmail)
-			s.oimChallengeMu.Unlock()
+	defer s.oimChallengeMu.Unlock()
+	now := time.Now()
+	for challenge, entry := range s.oimChallenges {
+		if now.After(entry.expires) {
+			delete(s.oimChallenges, challenge)
+			continue
+		}
+		if entry.account != userEmail || entry.appid != appid {
+			continue
+		}
+		expected := solveMSNP11Challenge(appid, privateKey, challenge)
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1 {
+			delete(s.oimChallenges, challenge)
 			return true
 		}
 	}
-	s.oimChallengeMu.Unlock()
 	return false
 }
 
