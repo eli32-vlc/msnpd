@@ -34,9 +34,9 @@ The default listeners are:
 
 | Component | Address |
 | --- | --- |
-| Dispatch server | `:1863` |
-| Notification server | `:1864` |
-| Switchboard server | `:1865` |
+| Dispatch server | `127.0.0.1:1863` |
+| Notification server | `127.0.0.1:1864` |
+| Switchboard server | `127.0.0.1:1865` |
 
 Set `public_host` in `config.yaml` to the address clients use to reach the server. The dispatch server refers clients to the notification and switchboard addresses through MSNP `XFR` responses.
 
@@ -47,6 +47,8 @@ Run the capture proxy between a client and a server:
 ```sh
 ./msnp-capture -listen 127.0.0.1:18630 -upstream 127.0.0.1:1863 -out capture.jsonl
 ```
+
+The generated configuration binds these services to loopback. Edit `config.yaml` and set `public_host` plus the listener addresses explicitly before exposing the server to other machines.
 
 Point the client or a client redirector at `127.0.0.1:18630`. Each protocol frame is appended to `capture.jsonl` with its direction, command line, payload length, and printable payload text. Captures can contain credentials, display names, and messages, so the output file is created with owner-only permissions.
 

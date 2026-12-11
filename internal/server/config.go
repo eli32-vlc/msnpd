@@ -19,9 +19,9 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		PublicHost:       "127.0.0.1",
-		DispatchAddr:     ":1863",
-		NotificationAddr: ":1864",
-		SwitchboardAddr:  ":1865",
+		DispatchAddr:     "127.0.0.1:1863",
+		NotificationAddr: "127.0.0.1:1864",
+		SwitchboardAddr:  "127.0.0.1:1865",
 		DatabasePath:     "msnpd.db",
 	}
 }
