@@ -413,6 +413,40 @@ func (h *hub) leaveCircle(circleID string, ns *notificationSession) {
 	h.broadcastCircleRoster(circleID)
 }
 
+func (h *hub) leaveCircleForUser(circleID, email string) {
+	circleID = normalizeCircleID(circleID)
+	email = NormalizeEmail(email)
+	removed := false
+	h.mu.Lock()
+	if sessions := h.circleSessions[circleID]; sessions != nil {
+		for session := range sessions {
+			if session.user != nil && NormalizeEmail(session.user.Email) == email {
+				delete(sessions, session)
+				removed = true
+			}
+		}
+		if len(sessions) == 0 {
+			delete(h.circleSessions, circleID)
+		}
+	}
+	h.mu.Unlock()
+	if !removed {
+		return
+	}
+	h.broadcastCirclePresence(circleID, email)
+	h.broadcastCircleUserDeleted(circleID, email)
+	h.broadcastCircleRoster(circleID)
+}
+
+func (h *hub) broadcastCircleUserDeleted(circleID, email string) {
+	for _, viewer := range h.circleSessionsCopy(circleID) {
+		if viewer.user == nil {
+			continue
+		}
+		viewer.sendPayload("NFY", []string{"DEL"}, circleDeletionNFYPayload(circleID, viewer.user.Email, email))
+	}
+}
+
 func circlePresenceAddress(circleID, email string) string {
 	return "1:" + NormalizeEmail(email) + ";via=9:" + circleGUID(circleID) + "@live.com"
 }

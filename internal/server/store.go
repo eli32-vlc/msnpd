@@ -1225,6 +1225,7 @@ var (
 	ErrCircleMemberExists     = errors.New("circle member already exists")
 	ErrCircleInviteInvalid    = errors.New("circle invite is not valid")
 	ErrCirclePermissionDenied = errors.New("circle permission denied")
+	ErrCircleCantLeave        = errors.New("circle owner cannot leave")
 )
 
 const (
@@ -1782,6 +1783,76 @@ func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking boo
 	result, err := s.db.Exec(
 		`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
 		boolInt(blocking), time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberMissing
+	}
+	return nil
+}
+
+func (s *Store) UpdateCirclePresence(circleID, psm, currentMedia string, updatePSM, updateCurrentMedia bool) error {
+	if !updatePSM && !updateCurrentMedia {
+		return nil
+	}
+	query := `UPDATE circles SET `
+	args := make([]any, 0, 3)
+	if updatePSM {
+		query += `psm = ?`
+		args = append(args, psm)
+	}
+	if updateCurrentMedia {
+		if len(args) > 0 {
+			query += `, `
+		}
+		query += `current_media = ?`
+		args = append(args, currentMedia)
+	}
+	query += ` WHERE id = ?`
+	args = append(args, normalizeCircleID(circleID))
+	result, err := s.db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleNotFound
+	}
+	return nil
+}
+
+func (s *Store) LeaveCircle(circleID, email string) error {
+	membership, err := s.CircleMembership(circleID, email)
+	if err != nil {
+		return err
+	}
+	if membership.State == circleStateEmpty {
+		return ErrCircleMemberMissing
+	}
+	if membership.Role == circleRoleAdmin {
+		var admins int
+		if err := s.db.QueryRow(
+			`SELECT COUNT(*) FROM circle_memberships WHERE circle_id = ? AND role = ? AND state != ?`,
+			normalizeCircleID(circleID), circleRoleAdmin, circleStateEmpty,
+		).Scan(&admins); err != nil {
+			return err
+		}
+		if admins < 2 {
+			return ErrCircleCantLeave
+		}
+	}
+	result, err := s.db.Exec(
+		`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+		circleRoleMember, circleStateEmpty, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
 	)
 	if err != nil {
 		return err

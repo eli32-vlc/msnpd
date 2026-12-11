@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -3219,6 +3220,27 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle UBX payload %q", circleUBX.Payload)
 	}
 
+	putBody := `<circle><props><presence dtype="xml"><Data><UTL></UTL><MFN>Circle One</MFN><PSM>circle status</PSM><CurrentMedia>circle media</CurrentMedia></Data></presence></props></circle>`
+	putPayload := []byte("Routing: 1.0\r\nTo: 9:" + guid + "@live.com\r\nFrom: 1:alice@example.com\r\n\r\nReliability: 1.0\r\nStream: 1\r\nSegment: 0\r\n\r\nPublication: 1.0\r\nUri: /circle\r\nNotifType: Partial\r\nContent-Type: application/circles+xml\r\nContent-Length: " + fmt.Sprint(len(putBody)) + "\r\n\r\n" + putBody)
+	alice.sendPayload("PUT", []string{"10"}, putPayload)
+	alice.expect("PUT")
+	propsUpdate := bob.expect("NFY")
+	if !strings.Contains(string(propsUpdate.Payload), "<PSM>circle status</PSM>") || !strings.Contains(string(propsUpdate.Payload), "<CurrentMedia>circle media</CurrentMedia>") {
+		t.Fatalf("unexpected circle props update %q", propsUpdate.Payload)
+	}
+	updatedCircle, err := store.Circle(circleID)
+	if err != nil || updatedCircle.PSM != "circle status" || updatedCircle.CurrentMedia != "circle media" {
+		t.Fatalf("circle properties were not persisted: %#v %v", updatedCircle, err)
+	}
+
+	sdgBody := "hello circle"
+	sdgPayload := []byte("Routing: 1.0\r\nTo: 9:" + guid + "@live.com;path=IM\r\nFrom: 1:bob@example.com;epid={BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\r\n\r\nReliability: 1.0\r\nStream: 0\r\nSegment: 0\r\n\r\nMessaging: 1.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nMIME-Version: 1.0\r\n\r\n" + sdgBody)
+	bob.sendPayload("SDG", []string{"10"}, sdgPayload)
+	circleMessage := alice.expect("SDG")
+	if len(circleMessage.Args) != 1 || circleMessage.Args[0] != "0" || !bytes.Equal(circleMessage.Payload, sdgPayload) {
+		t.Fatalf("unexpected circle SDG relay %#v %q", circleMessage.Args, circleMessage.Payload)
+	}
+
 	bobSecond := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
 	defer bobSecond.conn.Close()
 	bobSecond.expect("MSG")
@@ -3253,6 +3275,29 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	unblocked := alice.expect("NLN")
 	if len(unblocked.Args) < 3 || unblocked.Args[0] != "BSY" || unblocked.Args[1] != circleAddress {
 		t.Fatalf("unexpected circle unblock NLN %#v", unblocked.Args)
+	}
+
+	breakBody := `<abHandle><abId>` + guid + `</abId><Puid>0</Puid><Cid>0</Cid></abHandle><contactId>` + userUUID("bob@example.com") + `</contactId><deleteContact>true</deleteContact><blockContact>false</blockContact>`
+	breakResponse := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "BreakConnection", bobTokens[tokenDomainContacts], breakBody)
+	breakData, err := io.ReadAll(breakResponse.Body)
+	breakResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if breakResponse.StatusCode != http.StatusOK || !strings.Contains(string(breakData), "<BreakConnectionResponse") {
+		t.Fatalf("circle BreakConnection status %d: %s", breakResponse.StatusCode, breakData)
+	}
+	leftOffline := alice.expect("FLN")
+	if len(leftOffline.Args) != 2 || leftOffline.Args[0] != circleAddress {
+		t.Fatalf("unexpected circle leave FLN %#v", leftOffline.Args)
+	}
+	leftNotification := alice.expect("NFY")
+	if len(leftNotification.Args) != 1 || leftNotification.Args[0] != "DEL" || !strings.Contains(string(leftNotification.Payload), "Uri: /circle/roster(IM)/user(1:bob@example.com)") {
+		t.Fatalf("unexpected circle leave NFY %#v %q", leftNotification.Args, leftNotification.Payload)
+	}
+	leftRoster := alice.expect("NFY")
+	if strings.Contains(string(leftRoster.Payload), "<id>1:bob@example.com</id>") {
+		t.Fatalf("circle leave roster still contains bob: %q", leftRoster.Payload)
 	}
 	bob.conn.Close()
 }
