@@ -47,6 +47,8 @@ type membershipOperation struct {
 	email     string
 	bits      int
 	telephone bool
+	networkID int
+	circleID  string
 }
 
 func parseMembershipPayload(payload []byte) ([]membershipOperation, string, error) {
@@ -70,11 +72,22 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 			if err != nil || !validMSNP13NetworkID(networkID) {
 				return nil, "", errors.New("204")
 			}
+			if networkID == 9 {
+				circleID, ok := circleIDFromGUID(contact.Name)
+				if !ok && validCircleID(normalizeCircleID(contact.Name)) {
+					circleID, ok = normalizeCircleID(contact.Name), true
+				}
+				if !strings.EqualFold(domain.Name, "live.com") || !ok {
+					return nil, "", errors.New("933")
+				}
+				operations = append(operations, membershipOperation{bits: contact.Lists, networkID: networkID, circleID: circleID})
+				continue
+			}
 			email := NormalizeEmail(contact.Name + "@" + domain.Name)
 			if !ValidEmail(email) {
 				return nil, "", errors.New("241")
 			}
-			operations = append(operations, membershipOperation{email: email, bits: contact.Lists})
+			operations = append(operations, membershipOperation{email: email, bits: contact.Lists, networkID: networkID})
 		}
 	}
 	for _, contact := range document.Telephone.Contacts {
@@ -112,6 +125,10 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 		n.send(err.Error(), trid)
 		return
 	}
+	if hasCircleMembershipOperation(operations) {
+		n.handleCircleMembershipPayload(trid, command, operations)
+		return
+	}
 	if command == "ADL" && initial == "1" {
 		n.send("ADL", trid, "OK")
 		return
@@ -135,6 +152,125 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 		return
 	}
 	n.send(command, trid, "OK")
+}
+
+func hasCircleMembershipOperation(operations []membershipOperation) bool {
+	for _, operation := range operations {
+		if operation.networkID == 9 {
+			return true
+		}
+	}
+	return false
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (n *notificationSession) handleCircleMembershipPayload(trid, command string, operations []membershipOperation) {
+	if len(operations) == 0 {
+		n.send("240", trid)
+		return
+	}
+	if !n.circleAuthenticated {
+		n.send("933", trid)
+		return
+	}
+	for _, operation := range operations {
+		if operation.networkID != 9 || operation.circleID == "" {
+			n.send("933", trid)
+			return
+		}
+		if operation.bits&(mlAllow|mlBlock) == mlAllow|mlBlock {
+			n.send("219", trid)
+			return
+		}
+		membership, err := n.server.store.CircleMembership(operation.circleID, n.user.Email)
+		if err != nil || membership.State != circleStateAccepted {
+			n.send("933", trid)
+			return
+		}
+	}
+	failed := false
+	joins := make([]string, 0, len(operations))
+	leaves := make([]string, 0, len(operations))
+	blocks := make([]string, 0, len(operations))
+	unblocks := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		membership, err := n.server.store.CircleMembership(operation.circleID, n.user.Email)
+		if err != nil {
+			failed = true
+			continue
+		}
+		if command == "ADL" {
+			if operation.bits&(mlForward|mlAllow) != 0 && operation.bits&mlBlock == 0 {
+				if membership.Blocking {
+					if err := n.server.store.SetCircleMembershipBlocking(operation.circleID, n.user.Email, false); err != nil {
+						failed = true
+						continue
+					}
+					unblocks = append(unblocks, operation.circleID)
+				}
+				joins = append(joins, operation.circleID)
+			}
+			if operation.bits&mlBlock != 0 {
+				if err := n.server.store.SetCircleMembershipBlocking(operation.circleID, n.user.Email, true); err != nil {
+					failed = true
+					continue
+				}
+				if !membership.Blocking {
+					blocks = append(blocks, operation.circleID)
+				}
+			}
+			continue
+		}
+		if operation.bits&(mlForward|mlAllow) != 0 {
+			leaves = append(leaves, operation.circleID)
+		}
+		if operation.bits&mlBlock != 0 && membership.Blocking {
+			if err := n.server.store.SetCircleMembershipBlocking(operation.circleID, n.user.Email, false); err != nil {
+				failed = true
+				continue
+			}
+			unblocks = append(unblocks, operation.circleID)
+		}
+	}
+	if failed {
+		n.send("500", trid)
+		return
+	}
+	n.send(command, trid, "OK")
+	syncedUnblocks := make(map[string]bool)
+	for _, circleID := range joins {
+		hadUser := n.server.hub.circleHasUser(circleID, n.user.Email)
+		n.server.hub.joinCircle(circleID, n)
+		if containsString(unblocks, circleID) {
+			if hadUser {
+				n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
+				n.server.hub.broadcastCircleRoster(circleID)
+			}
+			syncedUnblocks[circleID] = true
+		}
+	}
+	for _, circleID := range leaves {
+		n.server.hub.leaveCircle(circleID, n)
+	}
+	for _, circleID := range unblocks {
+		if syncedUnblocks[circleID] || !n.server.hub.circleHasUser(circleID, n.user.Email) {
+			continue
+		}
+		n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
+		n.server.hub.broadcastCircleRoster(circleID)
+	}
+	for _, circleID := range blocks {
+		n.server.hub.broadcastCircleBlocked(circleID, n.user.Email)
+		n.server.hub.broadcastCircleRoster(circleID)
+	}
 }
 
 func (n *notificationSession) validateMembershipOperations(operations []membershipOperation, adding bool) string {

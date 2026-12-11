@@ -213,6 +213,8 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		switch info.action {
 		case "FindMembership":
 			response, err = s.renderFindMembership(user)
+		case "CreateCircle":
+			response, err = s.handleCreateCircle(user, info)
 		case "AddMember":
 			response, err = s.handleSharingMemberMutation(user, info, true)
 		case "DeleteMember":
@@ -230,11 +232,19 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			}
 			response, err = s.renderABFindAll(user)
 		case "ABFindContactsPaged":
-			if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
-				writeSOAPFault(w, "Address book does not exist")
-				return
+			if circleID, ok := circleIDFromGUID(info.abID); ok {
+				response, err = s.renderCircleABFindContactsPaged(user, circleID, info.extendedContent)
+			} else {
+				if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
+					writeSOAPFault(w, "Address book does not exist")
+					return
+				}
+				response, err = s.renderABFindContactsPaged(user, info.extendedContent)
 			}
-			response, err = s.renderABFindContactsPaged(user, info.extendedContent)
+		case "CreateContact":
+			response, err = s.handleCircleCreateContact(user, info)
+		case "ManageWLConnection":
+			response, err = s.handleManageWLConnection(user, info)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":
@@ -418,6 +428,10 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 	includeGroups := includeAll || extendedItems["AllGroups"]
 	includeCircleResult := includeAll || extendedItems["CircleResult"]
 	includeAB := includeAll || extendedItems["AB"]
+	userCircles, err := s.store.CirclesForUser(user.Email)
+	if err != nil {
+		return "", err
+	}
 
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
@@ -440,6 +454,11 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 		}
 		renderABContact(&out, user.Email, contact, contactGroups, now)
 	}
+	for _, userCircle := range userCircles {
+		if userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse {
+			renderCirclePseudoContact(&out, userCircle, now)
+		}
+	}
 	renderABMeContact(&out, user, now)
 	out.WriteString(`</Contacts>`)
 	if includeCircleResult {
@@ -447,7 +466,17 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 		if err != nil {
 			return "", err
 		}
-		out.WriteString(`<CircleResult><CircleTicket>`)
+		out.WriteString(`<CircleResult>`)
+		if len(userCircles) != 0 {
+			out.WriteString(`<Circles>`)
+			for _, userCircle := range userCircles {
+				if userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse {
+					renderCircleInverseInfo(&out, userCircle, now)
+				}
+			}
+			out.WriteString(`</Circles>`)
+		}
+		out.WriteString(`<CircleTicket>`)
 		out.WriteString(xmlEscape(ticket))
 		out.WriteString(`</CircleTicket></CircleResult>`)
 	}

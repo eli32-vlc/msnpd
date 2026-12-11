@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -405,5 +406,59 @@ func TestStoreMigratesAuthTokenBinarySecret(t *testing.T) {
 	}
 	if tokenCount != 0 {
 		t.Fatalf("legacy unscoped tokens survived migration: %d", tokenCount)
+	}
+}
+
+func TestStoreCircleInvitations(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	circle, err := store.CreateCircle("alice@example.com", "Circle", "Alice", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !validCircleID(circle.ID) {
+		t.Fatalf("invalid generated circle id %q", circle.ID)
+	}
+	owner, err := store.CircleMembership(circle.ID, "alice@example.com")
+	if err != nil || owner.Role != circleRoleAdmin || owner.State != circleStateAccepted {
+		t.Fatalf("unexpected owner membership %#v: %v", owner, err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "alice@example.com", "bob@example.com", "join"); !errors.Is(err, ErrCircleMemberMissing) {
+		t.Fatalf("invite without CreateContact membership error %v", err)
+	}
+	if err := store.AddCircleMember(circle.ID, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddCircleMember(circle.ID, "bob@example.com"); !errors.Is(err, ErrCircleMemberExists) {
+		t.Fatalf("duplicate circle member error %v", err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "bob@example.com", "alice@example.com", "join"); !errors.Is(err, ErrCirclePermissionDenied) {
+		t.Fatalf("non-admin invite error %v", err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "alice@example.com", "bob@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	invited, err := store.CircleMembership(circle.ID, "bob@example.com")
+	if err != nil || invited.Role != circleRoleStatePendingOutbound || invited.State != circleStateWaitingResponse || invited.InviterEmail != "alice@example.com" || invited.InviteMessage != "join" {
+		t.Fatalf("unexpected invited membership %#v: %v", invited, err)
+	}
+	if err := store.AcceptCircleInvite(circle.ID, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := store.CircleMembership(circle.ID, "bob@example.com")
+	if err != nil || accepted.Role != circleRoleMember || accepted.State != circleStateAccepted {
+		t.Fatalf("unexpected accepted membership %#v: %v", accepted, err)
+	}
+	if err := store.AcceptCircleInvite(circle.ID, "bob@example.com"); !errors.Is(err, ErrCircleInviteInvalid) {
+		t.Fatalf("duplicate accept error %v", err)
+	}
+	circles, err := store.CirclesForUser("bob@example.com")
+	if err != nil || len(circles) != 1 || circles[0].Circle.ID != circle.ID {
+		t.Fatalf("unexpected user circles %#v: %v", circles, err)
 	}
 }
