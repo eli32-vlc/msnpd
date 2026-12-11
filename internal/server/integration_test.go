@@ -1177,6 +1177,12 @@ func TestMSNP14PresenceNetworkIDsFQYAndXFR(t *testing.T) {
 		t.Fatalf("unexpected MSNP14 XFR args %#v", xfr.Args)
 	}
 
+	alice.sendPayload("UUM", []string{"8", "friend@yahoo.com", "32", "1"}, []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello"))
+	uumError := alice.expect("217")
+	if len(uumError.Args) != 1 || uumError.Args[0] != "8" {
+		t.Fatalf("unexpected MSNP14 UUM error args %#v", uumError.Args)
+	}
+
 	bob.conn.Close()
 	fln := alice.expect("FLN")
 	if len(fln.Args) != 3 || fln.Args[0] != "bob@example.com" || fln.Args[1] != "1" || fln.Args[2] != "0" {

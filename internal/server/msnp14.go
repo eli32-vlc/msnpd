@@ -41,7 +41,7 @@ func (n *notificationSession) handleFQY(trid string, payload []byte) bool {
 	return true
 }
 
-func (n *notificationSession) handleUUM(networkIDValue, notificationType string) bool {
+func (n *notificationSession) handleUUM(trid, networkIDValue, notificationType string) bool {
 	networkID, err := strconv.Atoi(networkIDValue)
 	if err != nil {
 		return false
@@ -54,6 +54,7 @@ func (n *notificationSession) handleUUM(networkIDValue, notificationType string)
 	case 1:
 		return false
 	case 2, 4, 8, 9, 16, 32:
+		n.send("217", trid)
 		return true
 	default:
 		return false

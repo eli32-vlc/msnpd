@@ -385,7 +385,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || n.dialect < 14 || len(args) < 4 {
 			return false
 		}
-		return n.handleUUM(args[2], args[3])
+		return n.handleUUM(trid, args[2], args[3])
 
 	case "RFS":
 		return false
