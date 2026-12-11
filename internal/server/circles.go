@@ -89,6 +89,10 @@ func circlePublicationNFYPayload(circleID, toEmail, stream, notifType, content s
 	return circleNFYPayload(circleID, toEmail, stream, "", "Publication: 1.0\r\nUri: /circle\r\nNotifType: "+notifType+"\r\n", content)
 }
 
+func circleDeletionNFYPayload(circleID, toEmail, fromEmail string) []byte {
+	return circleNFYPayload(circleID, toEmail, "0", "", "Notification: 1.0\r\nNotifNum: 2\r\nUri: /circle/roster(IM)/user(1:"+NormalizeEmail(fromEmail)+")\r\nNotifType: Partial\r\n", "")
+}
+
 func (n *notificationSession) sendCircleBootstraps() {
 	circles, err := n.server.store.CirclesForUser(n.user.Email)
 	if err != nil {
@@ -103,7 +107,7 @@ func (n *notificationSession) sendCircleBootstraps() {
 }
 
 func (h *hub) sendCircleRoster(circleID string, viewer *notificationSession) {
-	if viewer.user == nil {
+	if !h.circleViewerAccepted(circleID, viewer) {
 		return
 	}
 	viewerEmail := NormalizeEmail(viewer.user.Email)
@@ -140,7 +144,7 @@ func (h *hub) sendCircleRoster(circleID string, viewer *notificationSession) {
 }
 
 func (h *hub) sendCircleProps(circleID string, viewer *notificationSession) {
-	if viewer.user == nil {
+	if !h.circleViewerAccepted(circleID, viewer) {
 		return
 	}
 	circle, err := h.store.Circle(circleID)
@@ -377,6 +381,28 @@ func renderManageWLConnectionResponse(host, contactID, email, circleName string,
 	out.WriteString(`</lastChange><CreatedBy>96</CreatedBy></ManageWLConnectionResult></ManageWLConnectionResponse>`)
 	finishSOAP(&out)
 	return out.String()
+}
+
+func (s *Server) handleBreakConnection(user *User, info soapRequestInfo) (string, error) {
+	circleID, ok := circleIDFromGUID(info.abID)
+	if !ok {
+		return "", errors.New("invalid circle address book")
+	}
+	if !strings.EqualFold(xmlText(xmlFind(info.actionXML, "contactId")), userUUID(user.Email)) ||
+		!strings.EqualFold(xmlText(xmlFind(info.actionXML, "deleteContact")), "true") ||
+		strings.EqualFold(xmlText(xmlFind(info.actionXML, "blockContact")), "true") {
+		return "", errors.New("invalid circle break connection")
+	}
+	if err := s.store.LeaveCircle(circleID, user.Email); err != nil {
+		return "", err
+	}
+	s.hub.leaveCircleForUser(circleID, user.Email)
+	s.notifyCircleAddressBook(user.Email, circleID)
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<BreakConnectionResponse xmlns="http://www.msn.com/webservices/AddressBook"/>`)
+	finishSOAP(&out)
+	return out.String(), nil
 }
 
 func circleGUIDFromContactID(contactID string) string {

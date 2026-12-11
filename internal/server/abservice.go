@@ -245,6 +245,8 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleCircleCreateContact(user, info)
 		case "ManageWLConnection":
 			response, err = s.handleManageWLConnection(user, info)
+		case "BreakConnection":
+			response, err = s.handleBreakConnection(user, info)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":
