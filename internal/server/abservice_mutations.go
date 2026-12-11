@@ -405,6 +405,82 @@ func (s *Server) handleABGroupDelete(user *User, info soapRequestInfo) (string, 
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupDelete", ""), nil
 }
 
+type soapGroupContact struct {
+	email       string
+	displayName string
+}
+
+func soapContactInfoAddress(contactInfo *xmlNode) string {
+	email := NormalizeEmail(xmlText(xmlChild(contactInfo, "passportName")))
+	if email == "" {
+		email = NormalizeEmail(xmlText(xmlChild(contactInfo, "email")))
+	}
+	if email == "" {
+		if number := xmlText(xmlFind(contactInfo, "number")); number != "" {
+			email = NormalizeEmail("tel:" + number)
+		}
+	}
+	return email
+}
+
+func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupContact, error) {
+	var contacts []soapGroupContact
+	seen := make(map[string]bool)
+	addContact := func(email, displayName string) error {
+		email = NormalizeEmail(email)
+		if !ValidEmail(email) && !ValidTelephoneAddress(email) {
+			return errors.New("invalid contact email")
+		}
+		if !ValidTelephoneAddress(email) {
+			if _, err := s.store.GetUser(email); err != nil {
+				return err
+			}
+		}
+		if seen[email] {
+			return nil
+		}
+		seen[email] = true
+		contacts = append(contacts, soapGroupContact{email: email, displayName: displayName})
+		return nil
+	}
+	if contactsXML := xmlChild(action, "contacts"); contactsXML != nil {
+		for _, contactXML := range xmlChildren(contactsXML, "Contact") {
+			if contactInfo := xmlChild(contactXML, "contactInfo"); contactInfo != nil {
+				if err := addContact(soapContactInfoAddress(contactInfo), xmlText(xmlChild(contactInfo, "quickName"))); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			email, err := s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+			if err != nil {
+				return nil, err
+			}
+			if err := addContact(email, ""); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(contacts) == 0 {
+		email, err := s.contactEmailForUUID(user, xmlText(xmlFind(action, "contactId")), true)
+		if err != nil {
+			return nil, err
+		}
+		if err := addContact(email, ""); err != nil {
+			return nil, err
+		}
+	}
+	return contacts, nil
+}
+
+func groupMembershipContains(groups []int, groupID int) bool {
+	for _, group := range groups {
+		if group == groupID {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (string, error) {
 	if !validSOAPABID(info) {
 		return "", errors.New("invalid address book")
@@ -413,45 +489,34 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 	if err != nil {
 		return "", err
 	}
-	var email string
-	displayName := ""
-	if contactInfo := xmlFind(info.actionXML, "contactInfo"); contactInfo != nil {
-		email = NormalizeEmail(xmlText(xmlChild(contactInfo, "passportName")))
-		if email == "" {
-			email = NormalizeEmail(xmlText(xmlChild(contactInfo, "email")))
-		}
-		displayName = xmlText(xmlChild(contactInfo, "quickName"))
-	} else {
-		email, err = s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
-		if err != nil {
-			return "", err
-		}
-	}
-	if !ValidEmail(email) && !ValidTelephoneAddress(email) {
-		return "", errors.New("invalid contact email")
-	}
-	existingGroups, err := s.store.ContactGroups(user.Email, email)
+	contacts, err := s.soapGroupContacts(user, info.actionXML)
 	if err != nil {
 		return "", err
 	}
-	for _, groupID := range groupIDs {
-		for _, existingGroup := range existingGroups {
-			if existingGroup == groupID {
+	for _, contact := range contacts {
+		existingGroups, err := s.store.ContactGroups(user.Email, contact.email)
+		if err != nil {
+			return "", err
+		}
+		for _, groupID := range groupIDs {
+			if groupMembershipContains(existingGroups, groupID) {
 				return "", ErrContactExists
 			}
 		}
 	}
-	for _, groupID := range groupIDs {
-		mutation, err := s.store.AddContactToGroup(user.Email, email, displayName, groupID)
-		if err != nil {
-			return "", err
-		}
-		if mutation.ForwardAdded {
-			s.notifyReverseMembership(email, user, mutation.ReverseRevision, true)
-			s.hub.broadcastPresence(email)
+	for _, contact := range contacts {
+		for _, groupID := range groupIDs {
+			mutation, err := s.store.AddContactToGroup(user.Email, contact.email, contact.displayName, groupID)
+			if err != nil {
+				return "", err
+			}
+			if mutation.ForwardAdded {
+				s.notifyReverseMembership(contact.email, user, mutation.ReverseRevision, true)
+				s.hub.broadcastPresence(contact.email)
+			}
 		}
 	}
-	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupContactAdd", `<guid>`+userUUID(email)+`</guid>`), nil
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupContactAdd", `<guid>`+userUUID(contacts[0].email)+`</guid>`), nil
 }
 
 func (s *Server) handleABGroupContactDelete(user *User, info soapRequestInfo) (string, error) {
@@ -462,26 +527,26 @@ func (s *Server) handleABGroupContactDelete(user *User, info soapRequestInfo) (s
 	if err != nil {
 		return "", err
 	}
-	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+	contacts, err := s.soapGroupContacts(user, info.actionXML)
 	if err != nil {
 		return "", err
 	}
-	existingGroups, err := s.store.ContactGroups(user.Email, email)
-	if err != nil {
-		return "", err
-	}
-	for _, groupID := range groupIDs {
-		inGroup := false
-		for _, existingGroup := range existingGroups {
-			inGroup = inGroup || existingGroup == groupID
-		}
-		if !inGroup {
-			return "", ErrContactNotInGroup
-		}
-	}
-	for _, groupID := range groupIDs {
-		if _, err := s.store.RemoveContactFromGroup(user.Email, email, groupID); err != nil {
+	for _, contact := range contacts {
+		existingGroups, err := s.store.ContactGroups(user.Email, contact.email)
+		if err != nil {
 			return "", err
+		}
+		for _, groupID := range groupIDs {
+			if !groupMembershipContains(existingGroups, groupID) {
+				return "", ErrContactNotInGroup
+			}
+		}
+	}
+	for _, contact := range contacts {
+		for _, groupID := range groupIDs {
+			if _, err := s.store.RemoveContactFromGroup(user.Email, contact.email, groupID); err != nil {
+				return "", err
+			}
 		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupContactDelete", ""), nil

@@ -1540,6 +1540,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	for _, user := range []struct{ email, name string }{
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -1589,15 +1590,17 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("ABGroupAdd status %d response %s", addGroup.StatusCode, addGroupBody)
 	}
 
-	groupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact></contacts>`)
+	groupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactInfo><passportName>carol@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts>`)
 	defer groupContactAdd.Body.Close()
 	if groupContactAdd.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(groupContactAdd.Body)
 		t.Fatalf("ABGroupContactAdd status %d response %s", groupContactAdd.StatusCode, body)
 	}
-	contactGroups, err := store.ContactGroups("alice@example.com", "bob@example.com")
-	if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
-		t.Fatalf("contact groups after add: %#v %v", contactGroups, err)
+	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+		contactGroups, err := store.ContactGroups("alice@example.com", email)
+		if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
+			t.Fatalf("contact groups after add for %s: %#v %v", email, contactGroups, err)
+		}
 	}
 
 	updateContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId><contactInfo><quickName>Bobby</quickName></contactInfo><propertiesChanged>ContactQuickName</propertiesChanged></Contact></contacts>`)
@@ -1629,15 +1632,21 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("group after rename: %#v", groups)
 	}
 
-	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact></contacts>`)
+	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("carol@example.com")+`</contactId></Contact></contacts>`)
 	defer groupContactDelete.Body.Close()
 	if groupContactDelete.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(groupContactDelete.Body)
 		t.Fatalf("ABGroupContactDelete status %d response %s", groupContactDelete.StatusCode, body)
 	}
-	contactGroups, err = store.ContactGroups("alice@example.com", "bob@example.com")
-	if err != nil || len(contactGroups) != 0 {
-		t.Fatalf("contact groups after delete: %#v %v", contactGroups, err)
+	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+		contactGroups, err := store.ContactGroups("alice@example.com", email)
+		if err != nil || len(contactGroups) != 0 {
+			t.Fatalf("contact groups after delete for %s: %#v %v", email, contactGroups, err)
+		}
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("ungrouped contact lost forward membership: %#v %v", flags, err)
 	}
 
 	deleteContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactDelete", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact></contacts>`)
