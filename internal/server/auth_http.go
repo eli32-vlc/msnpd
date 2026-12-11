@@ -206,6 +206,22 @@ func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstToke
 	return material, nil
 }
 
+const maxRSTServiceDomains = 16
+
+func uniqueRSTDomains(domains []string) []string {
+	seen := make(map[string]bool, len(domains))
+	unique := domains[:0]
+	for _, domain := range domains {
+		key := strings.ToLower(domain)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		unique = append(unique, domain)
+	}
+	return unique
+}
+
 func parseRSTRequest(body []byte) (email, password string, domains []string, ok bool) {
 	decoder := xml.NewDecoder(bytes.NewReader(body))
 	capturing := ""
@@ -254,7 +270,14 @@ func parseRSTRequest(body []byte) (email, password string, domains []string, ok 
 			capturing = ""
 		}
 	}
-	return email, password, domains, ValidEmail(email) && password != ""
+	domains = uniqueRSTDomains(domains)
+	serviceDomains := 0
+	for _, domain := range domains {
+		if !strings.EqualFold(domain, tokenDomainPassportTB) {
+			serviceDomains++
+		}
+	}
+	return email, password, domains, ValidEmail(email) && password != "" && serviceDomains <= maxRSTServiceDomains
 }
 
 func writeRSTAuthFailure(w http.ResponseWriter, serverTime string) {

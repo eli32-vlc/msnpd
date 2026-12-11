@@ -1015,10 +1015,71 @@ func extractCompactTokenForDomain(t *testing.T, text, domain string) string {
 	return rest[:end]
 }
 
+func rstRequestBodyForDomains(email, password string, domains ...string) string {
+	var tokenRequests strings.Builder
+	for _, domain := range domains {
+		fmt.Fprintf(&tokenRequests, `<wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>%s</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken>`, domain)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens>%s</wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`, email, password, tokenRequests.String())
+}
+
+func TestRSTLimitsServiceTokenWrites(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	duplicates := make([]string, 0, maxRSTServiceDomains+1)
+	for range maxRSTServiceDomains + 1 {
+		duplicates = append(duplicates, tokenDomainContacts)
+	}
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains("alice@example.com", "secret", duplicates...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || strings.Contains(string(data), "FailedAuthentication") {
+		t.Fatalf("deduplicated repeated-domain RST failed: status %d body %s", response.StatusCode, data)
+	}
+	var tokenCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if tokenCount != 1 {
+		t.Fatalf("repeated domains created %d token rows, want 1", tokenCount)
+	}
+
+	excessive := make([]string, 0, maxRSTServiceDomains+1)
+	for i := range maxRSTServiceDomains + 1 {
+		excessive = append(excessive, fmt.Sprintf("service%d.example.com", i))
+	}
+	response, err = http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains("alice@example.com", "secret", excessive...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "FailedAuthentication") {
+		t.Fatalf("excessive service domains were not rejected: status %d body %s", response.StatusCode, data)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if tokenCount != 1 {
+		t.Fatalf("rejected RST created token rows: %d", tokenCount)
+	}
+}
+
 func rstTokensAndSecret(t *testing.T, cfg Config, email, password string) (map[string]string, string) {
 	t.Helper()
-	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messenger.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>contacts.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`, email, password)
+	body := rstRequestBodyForDomains(email, password, "http://Passport.NET/tb", tokenDomainMessengerClear, tokenDomainMessenger, tokenDomainContacts)
 	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
