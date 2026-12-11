@@ -156,7 +156,7 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
-		if err != nil {
+		if err != nil || !allowed {
 			continue
 		}
 		changedUser, err := h.store.GetUser(changedEmail)
@@ -167,6 +167,28 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			viewer.send("NLN", status, changedUser.Email, changedUser.DisplayName)
 		} else {
 			viewer.send("FLN", changedUser.Email)
+		}
+	}
+}
+
+func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {
+	status, online := h.presence(observedEmail)
+	if !online {
+		return
+	}
+	observedUser, err := h.store.GetUser(observedEmail)
+	if err != nil {
+		return
+	}
+	for _, viewer := range h.notificationSessions(viewerEmail) {
+		flags, err := h.store.ContactFlags(viewer.user.Email, observedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		if allowed {
+			viewer.send("NLN", status, observedUser.Email, observedUser.DisplayName)
+		} else {
+			viewer.send("FLN", observedUser.Email)
 		}
 	}
 }

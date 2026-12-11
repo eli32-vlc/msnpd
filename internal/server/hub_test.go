@@ -1,6 +1,9 @@
 package server
 
 import (
+	"bytes"
+	"io"
+	"net"
 	"testing"
 	"time"
 )
@@ -64,5 +67,48 @@ func TestReplaceNotificationAtomicallyKeepsLatestSession(t *testing.T) {
 	sessions := h.notificationSessions("alice@example.com")
 	if len(sessions) != 1 || sessions[0] != second {
 		t.Fatalf("registered sessions %#v", sessions)
+	}
+}
+
+type memoryConn struct {
+	buf bytes.Buffer
+}
+
+func (c *memoryConn) Read([]byte) (int, error)         { return 0, io.EOF }
+func (c *memoryConn) Write(p []byte) (int, error)      { return c.buf.Write(p) }
+func (c *memoryConn) Close() error                     { return nil }
+func (c *memoryConn) LocalAddr() net.Addr              { return nil }
+func (c *memoryConn) RemoteAddr() net.Addr             { return nil }
+func (c *memoryConn) SetDeadline(time.Time) error      { return nil }
+func (c *memoryConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *memoryConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestBroadcastPresenceSkipsBlockedViewer(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := newHub(store)
+	aliceConn := &memoryConn{}
+	alice := &notificationSession{conn: newWireConn(aliceConn), user: &User{Email: "alice@example.com", DisplayName: "Alice"}}
+	alice.setStatus("NLN")
+	h.replaceNotification(alice)
+	bobConn := &memoryConn{}
+	bob := &notificationSession{conn: newWireConn(bobConn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}}
+	h.replaceNotification(bob)
+
+	h.broadcastPresence("alice@example.com")
+	if bobConn.buf.Len() != 0 {
+		t.Fatalf("blocked viewer received presence %q", bobConn.buf.String())
 	}
 }

@@ -120,6 +120,19 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		if n.user == nil || len(args) < 2 {
 			return false
 		}
+		allowedBefore := make(map[string]bool)
+		if command == "BLP" {
+			for _, viewer := range n.server.hub.onlineSessions() {
+				viewerEmail := NormalizeEmail(viewer.user.Email)
+				if viewerEmail == NormalizeEmail(n.user.Email) {
+					continue
+				}
+				allowed, err := n.server.store.AllowsContact(n.user.Email, viewerEmail)
+				if err == nil {
+					allowedBefore[viewerEmail] = allowed
+				}
+			}
+		}
 		revision, err := n.server.store.SetPrivacy(n.user.Email, command, strings.ToUpper(args[1]))
 		if err != nil {
 			n.send("715", trid)
@@ -127,8 +140,11 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		}
 		n.user.Revision = revision
 		n.send(command, trid, fmt.Sprint(revision), strings.ToUpper(args[1]))
-		if command == "BLP" {
-			n.server.hub.broadcastPresence(n.user.Email)
+		for viewerEmail, wasAllowed := range allowedBefore {
+			allowed, err := n.server.store.AllowsContact(n.user.Email, viewerEmail)
+			if err == nil && allowed != wasAllowed {
+				n.server.hub.notifyPrivacyPresence(n.user.Email, viewerEmail, allowed)
+			}
 		}
 
 	case "LST":
@@ -283,6 +299,7 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 	if list == "RL" {
 		return
 	}
+	wasAllowed, beforeErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
 	mutation, err := n.server.store.AddContact(n.user.Email, list, targetEmail, displayName)
 	if err != nil {
 		switch err {
@@ -305,7 +322,10 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 			reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
 		}
 	} else {
-		n.server.hub.broadcastPresence(n.user.Email)
+		allowed, afterErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
+		if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+			n.server.hub.notifyPrivacyPresence(n.user.Email, targetEmail, allowed)
+		}
 	}
 }
 
@@ -313,6 +333,7 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string) {
 	if list == "RL" {
 		return
 	}
+	wasAllowed, beforeErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
 	mutation, err := n.server.store.RemoveContact(n.user.Email, list, targetEmail)
 	if err != nil {
 		if err == ErrContactMissing {
@@ -329,7 +350,10 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string) {
 			reverse.send("REM", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email)
 		}
 	} else {
-		n.server.hub.broadcastPresence(n.user.Email)
+		allowed, afterErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
+		if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+			n.server.hub.notifyPrivacyPresence(n.user.Email, targetEmail, allowed)
+		}
 	}
 }
 
