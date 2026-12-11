@@ -657,11 +657,11 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 		t.Fatalf("unexpected MSNP8 BPR args %#v", bpr.Args)
 	}
 	carolEntry := alice.expect("LST")
-	if len(carolEntry.Args) < 4 || carolEntry.Args[0] != "carol@example.com" || carolEntry.Args[2] != "8" || carolEntry.Args[3] != "0" {
+	if len(carolEntry.Args) != 3 || carolEntry.Args[0] != "carol@example.com" || carolEntry.Args[2] != "8" {
 		t.Fatalf("unexpected MSNP8 reverse LST args %#v", carolEntry.Args)
 	}
 	daveEntry := alice.expect("LST")
-	if len(daveEntry.Args) < 4 || daveEntry.Args[0] != "dave@example.com" || daveEntry.Args[2] != "2" {
+	if len(daveEntry.Args) != 3 || daveEntry.Args[0] != "dave@example.com" || daveEntry.Args[2] != "2" {
 		t.Fatalf("unexpected MSNP8 allow-only LST args %#v", daveEntry.Args)
 	}
 	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
