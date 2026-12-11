@@ -70,7 +70,7 @@ func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header()["PassportURLs"] = []string{"DALogin=http://" + publicAddress(s.cfg.PublicHost, s.cfg.HTTPAuthAddr) + "/login"}
+	w.Header()["PassportURLs"] = []string{"DALogin=" + publicAddress(s.cfg.PublicHost, s.cfg.HTTPAuthAddr) + "/login"}
 	w.WriteHeader(http.StatusOK)
 }
 
