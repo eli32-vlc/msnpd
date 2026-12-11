@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -46,6 +47,7 @@ type Contact struct {
 	Forward     bool
 	Allow       bool
 	Block       bool
+	Reverse     bool
 }
 
 type Store struct {
@@ -989,6 +991,56 @@ func (s *Store) serverSetting(key string, randomBytes int) (string, error) {
 	return value, nil
 }
 
+func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT contact_email, display_name, forward, allow, block FROM contacts WHERE user_id = ? ORDER BY contact_email`,
+		owner.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	combined := make(map[string]Contact)
+	for rows.Next() {
+		contact, err := scanContact(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		combined[contact.Email] = contact
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	reverse, err := s.reverseContacts(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	for _, reverseContact := range reverse {
+		contact := combined[reverseContact.Email]
+		if contact.Email == "" {
+			contact = Contact{Email: reverseContact.Email, DisplayName: reverseContact.DisplayName}
+		}
+		contact.Reverse = true
+		combined[reverseContact.Email] = contact
+	}
+	emails := make([]string, 0, len(combined))
+	for email := range combined {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+	contacts := make([]Contact, 0, len(emails))
+	for _, email := range emails {
+		contacts = append(contacts, combined[email])
+	}
+	return contacts, nil
+}
+
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 	rows, err := s.db.Query(
 		`SELECT u.email, u.display_name, c.forward, c.allow, c.block
@@ -1006,6 +1058,7 @@ func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 		if err != nil {
 			return nil, err
 		}
+		c.Reverse = true
 		contacts = append(contacts, c)
 	}
 	return contacts, rows.Err()

@@ -501,6 +501,10 @@ func (n *notificationSession) handleSYN(trid string) {
 		return
 	}
 	n.user = user
+	if n.dialect >= 8 {
+		n.sendMSNP8Sync(trid, user)
+		return
+	}
 	n.send("SYN", trid, fmt.Sprint(user.Revision))
 	n.send("GTC", trid, fmt.Sprint(user.Revision), user.GTC)
 	n.send("BLP", trid, fmt.Sprint(user.Revision), user.BLP)
@@ -512,6 +516,72 @@ func (n *notificationSession) handleSYN(trid string) {
 	}
 	for _, list := range []string{"FL", "AL", "BL", "RL"} {
 		n.sendList(trid, list)
+	}
+}
+
+func contactListMask(contact Contact) int {
+	mask := 0
+	if contact.Forward {
+		mask |= 1
+	}
+	if contact.Allow {
+		mask |= 2
+	}
+	if contact.Block {
+		mask |= 4
+	}
+	if contact.Reverse {
+		mask |= 8
+	}
+	return mask
+}
+
+func (n *notificationSession) sendMSNP8Sync(trid string, user *User) {
+	contacts, err := n.server.store.CombinedContacts(user.Email)
+	if err != nil {
+		return
+	}
+	groups, err := n.server.store.Groups(user.Email)
+	if err != nil {
+		return
+	}
+	n.send("SYN", trid, fmt.Sprint(user.Revision), fmt.Sprint(len(contacts)), fmt.Sprint(len(groups)))
+	n.send("GTC", user.GTC)
+	n.send("BLP", user.BLP)
+	properties, err := n.server.store.UserProperties(user.Email)
+	if err == nil {
+		for _, key := range []string{"PHH", "PHW", "PHM", "MOB", "MBE"} {
+			if value := properties[key]; value != "" {
+				n.send("PRP", key, value)
+			}
+		}
+	}
+	for _, group := range groups {
+		n.send("LSG", fmt.Sprint(group.ID), group.Name, fmt.Sprint(group.Order))
+	}
+	for _, contact := range contacts {
+		displayName := contact.DisplayName
+		if displayName == "" {
+			displayName = contact.Email
+		}
+		n.send("LST", contact.Email, displayName, fmt.Sprint(contactListMask(contact)), n.contactGroupList(contact.Email))
+		n.sendMSNP8ContactProperties(contact.Email)
+	}
+}
+
+func (n *notificationSession) sendMSNP8ContactProperties(email string) {
+	allowed, err := n.server.store.AllowsContact(email, n.user.Email)
+	if err != nil || !allowed {
+		return
+	}
+	properties, err := n.server.store.UserProperties(email)
+	if err != nil {
+		return
+	}
+	for _, key := range []string{"PHH", "PHM", "PHW", "MOB"} {
+		if value := properties[key]; value != "" {
+			n.send("BPR", key, value)
+		}
 	}
 }
 

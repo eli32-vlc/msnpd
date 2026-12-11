@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -594,5 +595,58 @@ func TestMSNP9PresenceIncludesMSNObject(t *testing.T) {
 	iln := alice.expect("ILN")
 	if len(iln.Args) < 6 || iln.Args[4] != "42" || iln.Args[5] != object {
 		t.Fatalf("unexpected MSNP9 ILN args %#v", iln.Args)
+	}
+}
+
+func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserProperty("bob@example.com", "PHH", "1 (222) 3333"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP8", "alice@example.com", "secret")
+	alice.send("SYN", "4", "0")
+	syn := alice.expect("SYN")
+	if len(syn.Args) < 4 || syn.Args[2] != "2" || syn.Args[3] != "2" {
+		t.Fatalf("unexpected MSNP8 SYN args %#v", syn.Args)
+	}
+	gtc := alice.expect("GTC")
+	if len(gtc.Args) != 1 || gtc.Args[0] != "A" {
+		t.Fatalf("unexpected MSNP8 GTC args %#v", gtc.Args)
+	}
+	defaultGroup := alice.expect("LSG")
+	if len(defaultGroup.Args) < 3 || defaultGroup.Args[0] != "0" || defaultGroup.Args[1] != "Other Contacts" {
+		t.Fatalf("unexpected MSNP8 LSG args %#v", defaultGroup.Args)
+	}
+	bobEntry := alice.expect("LST")
+	if len(bobEntry.Args) < 4 || bobEntry.Args[0] != "bob@example.com" || bobEntry.Args[2] != "1" || bobEntry.Args[3] != fmt.Sprint(group.ID) {
+		t.Fatalf("unexpected MSNP8 forward LST args %#v", bobEntry.Args)
+	}
+	bpr := alice.expect("BPR")
+	if len(bpr.Args) < 2 || bpr.Args[0] != "PHH" || bpr.Args[1] != "1 (222) 3333" {
+		t.Fatalf("unexpected MSNP8 BPR args %#v", bpr.Args)
+	}
+	carolEntry := alice.expect("LST")
+	if len(carolEntry.Args) < 4 || carolEntry.Args[0] != "carol@example.com" || carolEntry.Args[2] != "8" || carolEntry.Args[3] != "0" {
+		t.Fatalf("unexpected MSNP8 reverse LST args %#v", carolEntry.Args)
 	}
 }
