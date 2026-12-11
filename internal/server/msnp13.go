@@ -186,6 +186,7 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 	failed := false
 	joins := make([]string, 0, len(operations))
 	leaves := make([]string, 0, len(operations))
+	blocks := make([]string, 0, len(operations))
 	for _, operation := range operations {
 		membership, err := n.server.store.CircleMembership(operation.circleID, n.user.Email)
 		if err != nil {
@@ -193,7 +194,7 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 			continue
 		}
 		if command == "ADL" {
-			if operation.bits&(mlForward|mlAllow) != 0 {
+			if operation.bits&(mlForward|mlAllow) != 0 && operation.bits&mlBlock == 0 {
 				if membership.Blocking {
 					if err := n.server.store.SetCircleMembershipBlocking(operation.circleID, n.user.Email, false); err != nil {
 						failed = true
@@ -207,7 +208,7 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 					failed = true
 					continue
 				}
-				leaves = append(leaves, operation.circleID)
+				blocks = append(blocks, operation.circleID)
 			}
 			continue
 		}
@@ -230,6 +231,9 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 	}
 	for _, circleID := range leaves {
 		n.server.hub.leaveCircle(circleID, n)
+	}
+	for _, circleID := range blocks {
+		n.server.hub.leaveCircleForUser(circleID, n.user.Email)
 	}
 }
 

@@ -3201,11 +3201,18 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle presence update %#v", presence.Args)
 	}
 
-	bob.conn.Close()
+	blockPayload := []byte(`<ml><d n="live.com"><c n="` + circleID + `" l="4" t="9"/></d></ml>`)
+	bob.sendPayload("ADL", []string{"10"}, blockPayload)
+	bob.expect("ADL")
 	offline := alice.expect("FLN")
 	if len(offline.Args) != 2 || offline.Args[0] != circleAddress || offline.Args[1] != "0:0" {
-		t.Fatalf("unexpected circle offline FLN %#v", offline.Args)
+		t.Fatalf("unexpected circle block FLN %#v", offline.Args)
 	}
+	blockedRoster := alice.expect("NFY")
+	if strings.Contains(string(blockedRoster.Payload), "<id>1:bob@example.com</id>") || !strings.Contains(string(blockedRoster.Payload), "<id>1:alice@example.com</id>") {
+		t.Fatalf("unexpected blocked circle roster %q", blockedRoster.Payload)
+	}
+	bob.conn.Close()
 }
 
 func TestCircleRosterRejectsDeclinedInvitee(t *testing.T) {

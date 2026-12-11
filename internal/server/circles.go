@@ -117,6 +117,10 @@ func (h *hub) sendCircleRoster(circleID string, viewer *notificationSession) {
 		if seen[email] {
 			continue
 		}
+		membership, err := h.store.CircleMembership(circleID, email)
+		if err != nil || membership.Blocking {
+			continue
+		}
 		status, _, online := h.presenceSession(email)
 		if !online || !visibleStatus(status) {
 			continue
