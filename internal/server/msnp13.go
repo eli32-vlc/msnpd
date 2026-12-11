@@ -229,7 +229,9 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 			failed = true
 			return
 		}
-		reverseRevision = mutation.ReverseRevision
+		if list == "FL" {
+			reverseRevision = mutation.ReverseRevision
+		}
 	}
 	apply(mlForward, "FL", flags.Forward)
 	apply(mlAllow, "AL", flags.Allow)

@@ -1296,3 +1296,28 @@ func TestMSNP13UUNRejectsOlderOnlyRecipient(t *testing.T) {
 		t.Fatalf("unexpected older-recipient UUN response %#v", response.Args)
 	}
 }
+
+func TestMSNP13CombinedRMLPreservesReverseRevision(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+
+	alice.sendPayload("ADL", []string{"4"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
+	alice.expect("ADL")
+	bob.expect("ADD")
+	alice.sendPayload("RML", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
+	alice.expect("RML")
+	removal := bob.expect("REM")
+	if len(removal.Args) != 4 || removal.Args[1] != "RL" || removal.Args[2] == "0" || removal.Args[3] != "alice@example.com" {
+		t.Fatalf("unexpected reverse REM args %#v", removal.Args)
+	}
+}
