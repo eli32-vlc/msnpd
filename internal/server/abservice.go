@@ -22,11 +22,12 @@ const zeroABID = "00000000-0000-0000-0000-000000000000"
 const authTokenLength = authTokenBytes * 2
 
 type soapRequestInfo struct {
-	action      string
-	actionXML   *xmlNode
-	ticketToken string
-	abID        string
-	deltasOnly  bool
+	action          string
+	actionXML       *xmlNode
+	ticketToken     string
+	abID            string
+	extendedContent string
+	deltasOnly      bool
 }
 
 type xmlNode struct {
@@ -146,6 +147,10 @@ func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
 		ticketToken: xmlText(xmlFind(root, "TicketToken")),
 		abID:        xmlText(xmlFind(actionXML, "abId")),
 	}
+	if info.abID == "" {
+		info.abID = xmlText(xmlFind(actionXML, "ABId"))
+	}
+	info.extendedContent = xmlText(xmlFind(actionXML, "extendedContent"))
 	deltas := strings.ToLower(xmlText(xmlFind(actionXML, "deltasOnly")))
 	info.deltasOnly = deltas == "true" || deltas == "1"
 	return info, nil
@@ -225,6 +230,12 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 				return
 			}
 			response, err = s.renderABFindAll(user)
+		case "ABFindContactsPaged":
+			if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
+				writeSOAPFault(w, "Address book does not exist")
+				return
+			}
+			response, err = s.renderABFindContactsPaged(user, info.extendedContent)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":
@@ -386,6 +397,73 @@ func (s *Server) renderABFindAll(user *User) (string, error) {
 	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
 	out.WriteString(now)
 	out.WriteString(`</createDate><propertiesChanged /></ab></ABFindAllResult></ABFindAllResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (string, error) {
+	now := soapNow()
+	contacts, err := s.store.Contacts(user.Email, "FL")
+	if err != nil {
+		return "", err
+	}
+	groups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return "", err
+	}
+	includeAll := extendedContent == ""
+	extendedItems := make(map[string]bool)
+	for _, item := range strings.Fields(extendedContent) {
+		extendedItems[item] = true
+	}
+	includeGroups := includeAll || extendedItems["AllGroups"]
+	includeCircleResult := includeAll || extendedItems["CircleResult"]
+	includeAB := includeAll || extendedItems["AB"]
+
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<ABFindContactsPagedResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindContactsPagedResult>`)
+	if includeGroups {
+		out.WriteString(`<Groups>`)
+		for _, group := range groups {
+			if group.ID == 0 {
+				continue
+			}
+			renderABGroup(&out, user.Email, group, now)
+		}
+		out.WriteString(`</Groups>`)
+	}
+	out.WriteString(`<Contacts>`)
+	for _, contact := range contacts {
+		contactGroups, err := s.store.ContactGroups(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		renderABContact(&out, user.Email, contact, contactGroups, now)
+	}
+	renderABMeContact(&out, user, now)
+	out.WriteString(`</Contacts>`)
+	if includeCircleResult {
+		ticket, err := s.signedCircleTicket(user.Email)
+		if err != nil {
+			return "", err
+		}
+		out.WriteString(`<CircleResult><CircleTicket>`)
+		out.WriteString(xmlEscape(ticket))
+		out.WriteString(`</CircleTicket></CircleResult>`)
+	}
+	if includeAB {
+		out.WriteString(`<Ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
+		out.WriteString(deterministicCID(user.Email))
+		out.WriteString(`</OwnerCID><ownerEmail>`)
+		out.WriteString(xmlEscape(user.Email))
+		out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><AccountTierLastChanged>0001-01-01T00:00:00</AccountTierLastChanged><ProfileVersion>0</ProfileVersion><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
+		out.WriteString(now)
+		out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+		out.WriteString(now)
+		out.WriteString(`</createDate><propertiesChanged /></Ab>`)
+	}
+	out.WriteString(`</ABFindContactsPagedResult></ABFindContactsPagedResponse>`)
 	finishSOAP(&out)
 	return out.String(), nil
 }
