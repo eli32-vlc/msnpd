@@ -1,0 +1,380 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+var switchboardTokenTTL = 2 * time.Minute
+var switchboardSweepInterval = 30 * time.Second
+
+type hub struct {
+	store *Store
+
+	mu            sync.RWMutex
+	notifications map[string]map[*notificationSession]struct{}
+	chats         map[uint64]*chat
+	tokens        map[string]chatToken
+	nextChatID    atomic.Uint64
+}
+
+type chatToken struct {
+	chat      *chat
+	email     string
+	createdAt time.Time
+}
+
+type chat struct {
+	id uint64
+
+	mu           sync.Mutex
+	participants map[*switchboardSession]struct{}
+	pendingJoins int
+	emptySince   time.Time
+}
+
+func newHub(store *Store) *hub {
+	h := &hub{
+		store:         store,
+		notifications: make(map[string]map[*notificationSession]struct{}),
+		chats:         make(map[uint64]*chat),
+		tokens:        make(map[string]chatToken),
+	}
+	h.nextChatID.Store(100000000)
+	return h
+}
+
+func (h *hub) addNotification(ns *notificationSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	email := NormalizeEmail(ns.user.Email)
+	if h.notifications[email] == nil {
+		h.notifications[email] = make(map[*notificationSession]struct{})
+	}
+	h.notifications[email][ns] = struct{}{}
+}
+
+func (h *hub) removeNotification(ns *notificationSession) {
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	stillOnline := false
+	if sessions := h.notifications[email]; sessions != nil {
+		delete(sessions, ns)
+		for remaining := range sessions {
+			if visibleStatus(remaining.currentStatus()) {
+				stillOnline = true
+				break
+			}
+		}
+		if len(sessions) == 0 {
+			delete(h.notifications, email)
+		}
+	}
+	h.mu.Unlock()
+	if !stillOnline {
+		h.broadcastPresence(email)
+	}
+}
+
+func (h *hub) notificationSessions(email string) []*notificationSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []*notificationSession
+	for ns := range h.notifications[NormalizeEmail(email)] {
+		out = append(out, ns)
+	}
+	return out
+}
+
+func (h *hub) replaceNotification(ns *notificationSession) []*notificationSession {
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	oldSessions := make([]*notificationSession, 0, len(h.notifications[email]))
+	for session := range h.notifications[email] {
+		if session != ns {
+			oldSessions = append(oldSessions, session)
+		}
+	}
+	h.notifications[email] = map[*notificationSession]struct{}{ns: {}}
+	h.mu.Unlock()
+	return oldSessions
+}
+
+func closeSupersededNotifications(sessions []*notificationSession) {
+	for _, session := range sessions {
+		session.send("OUT", "OTH")
+		session.conn.close()
+	}
+}
+
+func (h *hub) onlineSessions() []*notificationSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []*notificationSession
+	for _, sessions := range h.notifications {
+		for ns := range sessions {
+			out = append(out, ns)
+		}
+	}
+	return out
+}
+
+func visibleStatus(status string) bool {
+	return status != "" && status != "FLN" && status != "HDN"
+}
+
+func (h *hub) presence(email string) (string, bool) {
+	sessions := h.notificationSessions(email)
+	for _, ns := range sessions {
+		if status := ns.currentStatus(); visibleStatus(status) {
+			return status, true
+		}
+	}
+	return "FLN", false
+}
+
+func (h *hub) broadcastPresence(changedEmail string) {
+	changedEmail = NormalizeEmail(changedEmail)
+	status, online := h.presence(changedEmail)
+	if !online {
+		status = "FLN"
+	}
+	for _, viewer := range h.onlineSessions() {
+		if NormalizeEmail(viewer.user.Email) == changedEmail {
+			continue
+		}
+		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
+		if err != nil || !allowed {
+			continue
+		}
+		changedUser, err := h.store.GetUser(changedEmail)
+		if err != nil {
+			continue
+		}
+		if allowed && visibleStatus(status) {
+			viewer.send("NLN", status, changedUser.Email, changedUser.DisplayName)
+		} else {
+			viewer.send("FLN", changedUser.Email)
+		}
+	}
+}
+
+func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {
+	status, online := h.presence(observedEmail)
+	if !online {
+		return
+	}
+	observedUser, err := h.store.GetUser(observedEmail)
+	if err != nil {
+		return
+	}
+	for _, viewer := range h.notificationSessions(viewerEmail) {
+		flags, err := h.store.ContactFlags(viewer.user.Email, observedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		if allowed {
+			viewer.send("NLN", status, observedUser.Email, observedUser.DisplayName)
+		} else {
+			viewer.send("FLN", observedUser.Email)
+		}
+	}
+}
+
+func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
+	contacts, err := h.store.Contacts(ns.user.Email, "FL")
+	if err != nil {
+		return
+	}
+	for _, contact := range contacts {
+		h.sendContactPresence(ns, trid, contact.Email)
+	}
+}
+
+func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
+	allowed, err := h.store.AllowsContact(email, ns.user.Email)
+	if err != nil || !allowed {
+		return
+	}
+	status, online := h.presence(email)
+	if !online {
+		return
+	}
+	contactUser, err := h.store.GetUser(email)
+	if err != nil {
+		return
+	}
+	ns.send("ILN", trid, status, contactUser.Email, contactUser.DisplayName)
+}
+
+func randomToken() (string, error) {
+	buf := make([]byte, 18)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (h *hub) createChat(email string) (*chat, string, error) {
+	secret, err := randomToken()
+	if err != nil {
+		return nil, "", err
+	}
+	id := h.nextChatID.Add(1)
+	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	token := fmt.Sprintf("%d.%s", id, secret)
+	h.mu.Lock()
+	h.chats[id] = c
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
+	h.mu.Unlock()
+	return c, token, nil
+}
+
+func (h *hub) createInvite(c *chat, email string) (string, error) {
+	secret, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	token := fmt.Sprintf("%d.%s", c.id, secret)
+	h.mu.Lock()
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
+	h.mu.Unlock()
+	return token, nil
+}
+
+func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.tokens[token]
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || entry.chat.id != sessionID {
+		return nil, errors.New("invalid switchboard token")
+	}
+	delete(h.tokens, token)
+	entry.chat.mu.Lock()
+	entry.chat.pendingJoins++
+	entry.chat.mu.Unlock()
+	return entry.chat, nil
+}
+
+func (h *hub) peekToken(token, email string) (*chat, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, ok := h.tokens[token]
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) {
+		return nil, errors.New("invalid switchboard token")
+	}
+	return entry.chat, nil
+}
+
+func (c *chat) cancelJoin() {
+	c.mu.Lock()
+	if c.pendingJoins > 0 {
+		c.pendingJoins--
+	}
+	c.noteEmptyLocked()
+	c.mu.Unlock()
+}
+
+func (c *chat) join(ss *switchboardSession) {
+	c.mu.Lock()
+	if c.pendingJoins > 0 {
+		c.pendingJoins--
+	}
+	c.participants[ss] = struct{}{}
+	c.emptySince = time.Time{}
+	c.mu.Unlock()
+}
+
+func (c *chat) leave(ss *switchboardSession) {
+	c.mu.Lock()
+	_, existed := c.participants[ss]
+	delete(c.participants, ss)
+	c.noteEmptyLocked()
+	remaining := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		remaining = append(remaining, participant)
+	}
+	c.mu.Unlock()
+	if !existed {
+		return
+	}
+	for _, participant := range remaining {
+		participant.send("BYE", ss.user.Email)
+	}
+}
+
+func (c *chat) noteEmptyLocked() {
+	if len(c.participants) == 0 && c.pendingJoins == 0 && c.emptySince.IsZero() {
+		c.emptySince = time.Now()
+	}
+}
+
+func (h *hub) expireLoop(ctx context.Context) {
+	ticker := time.NewTicker(switchboardSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			h.expireSwitchboardState(now)
+		}
+	}
+}
+
+func (h *hub) expireSwitchboardState(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for token, entry := range h.tokens {
+		if now.Sub(entry.createdAt) >= switchboardTokenTTL {
+			delete(h.tokens, token)
+		}
+	}
+	for id, c := range h.chats {
+		c.mu.Lock()
+		emptySince := c.emptySince
+		expired := len(c.participants) == 0 && c.pendingJoins == 0 && !emptySince.IsZero() && now.Sub(emptySince) >= switchboardTokenTTL
+		c.mu.Unlock()
+		if !expired {
+			continue
+		}
+		delete(h.chats, id)
+		for token, entry := range h.tokens {
+			if entry.chat == c {
+				delete(h.tokens, token)
+			}
+		}
+	}
+}
+
+func (c *chat) roster(except *switchboardSession) []*switchboardSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		if participant != except {
+			out = append(out, participant)
+		}
+	}
+	return out
+}
+
+func publicAddress(publicHost, listenAddr string) string {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		return publicHost
+	}
+	return net.JoinHostPort(publicHost, port)
+}

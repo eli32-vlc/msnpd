@@ -1,0 +1,147 @@
+package server
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eli32-vlc/msnpd/internal/msnp"
+)
+
+type Server struct {
+	cfg   Config
+	store *Store
+	hub   *hub
+}
+
+func New(cfg Config, store *Store) *Server {
+	return &Server{cfg: cfg, store: store, hub: newHub(store)}
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	listeners := []struct {
+		name    string
+		addr    string
+		handler func(*wireConn)
+	}{
+		{"dispatch", s.cfg.DispatchAddr, s.serveDispatch},
+		{"notification", s.cfg.NotificationAddr, s.serveNotification},
+		{"switchboard", s.cfg.SwitchboardAddr, s.serveSwitchboard},
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errCh := make(chan error, len(listeners))
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.hub.expireLoop(ctx)
+	}()
+	for _, listener := range listeners {
+		listener := listener
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.listen(ctx, listener.addr, listener.handler); err != nil {
+				errCh <- fmt.Errorf("%s listener %s: %w", listener.name, listener.addr, err)
+				cancel()
+			}
+		}()
+	}
+
+	select {
+	case <-ctx.Done():
+		wg.Wait()
+		if len(errCh) > 0 {
+			return <-errCh
+		}
+		return nil
+	case err := <-errCh:
+		cancel()
+		wg.Wait()
+		return err
+	}
+}
+
+func (s *Server) listen(ctx context.Context, addr string, handler func(*wireConn)) error {
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		wc := newWireConn(nc)
+		go handler(wc)
+	}
+}
+
+var writeTimeout = 10 * time.Second
+
+type wireConn struct {
+	conn   net.Conn
+	reader *bufio.Reader
+
+	writeMu sync.Mutex
+	closeMu sync.Once
+}
+
+func newWireConn(nc net.Conn) *wireConn {
+	return &wireConn{conn: nc, reader: bufio.NewReader(nc)}
+}
+
+func (c *wireConn) read() (*msnp.Message, error) {
+	return msnp.ReadMessage(c.reader)
+}
+
+func (c *wireConn) send(command string, args ...string) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return msnp.WriteMessage(bufio.NewWriter(c.conn), command, args...)
+}
+
+func (c *wireConn) sendPayload(command string, args []string, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return msnp.WritePayload(bufio.NewWriter(c.conn), command, args, payload)
+}
+
+func (c *wireConn) close() {
+	c.closeMu.Do(func() {
+		c.conn.Close()
+	})
+}
+
+func negotiateDialect(args []string) int {
+	best := 0
+	for _, arg := range args {
+		if !strings.HasPrefix(arg, "MSNP") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(arg, "MSNP"))
+		if err == nil && n >= 2 && n <= 3 && n > best {
+			best = n
+		}
+	}
+	return best
+}
