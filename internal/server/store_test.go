@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -31,6 +32,37 @@ func TestStoreUsersAndLegacyAuth(t *testing.T) {
 	}
 	if _, err := store.Authenticate(user.Email, LegacyMD5(user.Salt, "wrong")); err == nil {
 		t.Fatal("expected wrong password to fail")
+	}
+}
+
+func TestAuthTokenDomains(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	messengerToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainMessenger, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AuthenticateTokenIdentity(messengerToken, tokenDomainMessenger); err != nil {
+		t.Fatalf("messenger token rejected for messenger service: %v", err)
+	}
+	if _, err := store.AuthenticateTokenIdentity(messengerToken, tokenDomainContacts); err == nil {
+		t.Fatal("messenger token accepted for contacts service")
+	}
+	clearToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainMessengerClear, "proof-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, secret, err := store.AuthenticateTokenWithSecret("alice@example.com", clearToken, tokenDomainMessengerClear)
+	if err != nil || secret != "proof-secret" {
+		t.Fatalf("clear token rejected for SSO: secret %q err %v", secret, err)
+	}
+	if _, _, err := store.AuthenticateTokenWithSecret("alice@example.com", clearToken, tokenDomainMessenger); err == nil {
+		t.Fatal("clear token accepted for messenger service")
+	}
+	if _, err := store.AuthenticateToken("alice@example.com", clearToken); err == nil {
+		t.Fatal("proof-bearing clear token accepted for TWN")
 	}
 }
 
@@ -347,6 +379,9 @@ func TestStoreMigratesAuthTokenBinarySecret(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.Exec(`INSERT INTO auth_tokens (token, user_id, expires_at) VALUES ('legacy-token', 1, 9999999999)`); err != nil {
+		t.Fatal(err)
+	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -360,5 +395,15 @@ func TestStoreMigratesAuthTokenBinarySecret(t *testing.T) {
 	err = store.db.QueryRow(`SELECT name FROM pragma_table_info('auth_tokens') WHERE name = 'binary_secret'`).Scan(&columnName)
 	if err != nil {
 		t.Fatalf("binary_secret column missing: %v", err)
+	}
+	if err := store.db.QueryRow(`SELECT name FROM pragma_table_info('auth_tokens') WHERE name = 'domain'`).Scan(&columnName); err != nil {
+		t.Fatalf("domain column missing: %v", err)
+	}
+	var tokenCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if tokenCount != 0 {
+		t.Fatalf("legacy unscoped tokens survived migration: %d", tokenCount)
 	}
 }

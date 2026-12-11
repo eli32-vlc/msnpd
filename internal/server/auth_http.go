@@ -101,7 +101,7 @@ func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
 		passportAuthFailed(w)
 		return
 	}
-	token, err := s.store.CreateAuthToken(user.Email, 5*time.Minute)
+	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 5*time.Minute, tokenDomainMessenger, "")
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -126,7 +126,7 @@ func (s *Server) handleNotRST(w http.ResponseWriter, r *http.Request) {
 	}
 	user, authErr := s.store.AuthenticatePassword(r.Header.Get("X-User"), r.Header.Get("X-Password"))
 	if authErr == nil {
-		token, err := s.store.CreateAuthToken(user.Email, 24*time.Hour)
+		token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainMessenger, "")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
@@ -162,49 +162,48 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	token, binarySecret, cipherValue := material.token, material.binarySecret, material.cipherValue
 	expiry := time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderRSTResponse(user, token, binarySecret, cipherValue, domains, now, expiry)))
+	_, _ = w.Write([]byte(renderRSTResponse(user, material, domains, now, expiry)))
 }
 
 type rstTokenMaterial struct {
-	token        string
+	tokens       map[string]string
 	binarySecret string
 	cipherValue  string
 }
 
 func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstTokenMaterial, error) {
-	includeBinarySecret := false
-	for _, domain := range domains {
-		if domain == "messengerclear.live.com" {
-			includeBinarySecret = true
-			break
-		}
-	}
 	secretBytes := make([]byte, 24)
 	if _, err := rand.Read(secretBytes); err != nil {
 		return rstTokenMaterial{}, err
 	}
 	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
-	storedBinarySecret := ""
-	if includeBinarySecret {
-		storedBinarySecret = binarySecret
-	}
 	cipherBytes := make([]byte, 384)
 	if _, err := rand.Read(cipherBytes); err != nil {
 		return rstTokenMaterial{}, err
 	}
-	token, err := s.store.CreateAuthTokenWithSecret(email, 24*time.Hour, storedBinarySecret)
-	if err != nil {
-		return rstTokenMaterial{}, err
-	}
-	return rstTokenMaterial{
-		token:        token,
+	material := rstTokenMaterial{
+		tokens:       make(map[string]string),
 		binarySecret: binarySecret,
 		cipherValue:  base64.StdEncoding.EncodeToString(cipherBytes),
-	}, nil
+	}
+	for _, domain := range domains {
+		if domain == "" || strings.EqualFold(domain, tokenDomainPassportTB) {
+			continue
+		}
+		storedBinarySecret := ""
+		if strings.EqualFold(domain, tokenDomainMessengerClear) {
+			storedBinarySecret = binarySecret
+		}
+		token, err := s.store.CreateAuthTokenWithSecret(email, 24*time.Hour, domain, storedBinarySecret)
+		if err != nil {
+			return rstTokenMaterial{}, err
+		}
+		material.tokens[domain] = token
+	}
+	return material, nil
 }
 
 func parseRSTRequest(body []byte) (email, password string, domains []string, ok bool) {
@@ -265,16 +264,20 @@ func writeRSTAuthFailure(w http.ResponseWriter, serverTime string) {
 <S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><S:Header><psf:pp><psf:serverVersion>1</psf:serverVersion><psf:authstate>0x80048800</psf:authstate><psf:reqstatus>0x80048823</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">msnpd</psf:serverInfo><psf:cookies/><psf:response/></psf:pp></S:Header><S:Body><S:Fault><faultcode>wsse:FailedAuthentication</faultcode><faultstring>Authentication Failure</faultstring></S:Fault></S:Body></S:Envelope>`, xmlEscape(serverTime))
 }
 
-func renderRSTResponse(user *User, token, binarySecret, cipherValue string, domains []string, created, expires string) string {
+func renderRSTResponse(user *User, material rstTokenMaterial, domains []string, created, expires string) string {
 	var tokenResponses strings.Builder
 	compactIndex := 1
 	for _, domain := range domains {
-		if domain == "http://Passport.NET/tb" {
+		if strings.EqualFold(domain, tokenDomainPassportTB) {
+			continue
+		}
+		token := material.tokens[domain]
+		if token == "" {
 			continue
 		}
 		fmt.Fprintf(&tokenResponses, `<wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:compact</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><wsa:EndpointReference><wsa:Address>%s</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:LifeTime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:LifeTime><wst:RequestedSecurityToken><wsse:BinarySecurityToken Id="Compact%d">t=%s&amp;p=</wsse:BinarySecurityToken></wst:RequestedSecurityToken><wst:RequestedTokenReference><wsse:KeyIdentifier ValueType="urn:passport:compact"></wsse:KeyIdentifier><wsse:Reference URI="#Compact%d"></wsse:Reference></wst:RequestedTokenReference>`, xmlEscape(domain), created, expires, compactIndex, xmlEscape(token), compactIndex)
-		if domain == "messengerclear.live.com" {
-			fmt.Fprintf(&tokenResponses, `<wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken>`, xmlEscape(binarySecret))
+		if strings.EqualFold(domain, tokenDomainMessengerClear) {
+			fmt.Fprintf(&tokenResponses, `<wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken>`, xmlEscape(material.binarySecret))
 		}
 		tokenResponses.WriteString(`</wst:RequestSecurityTokenResponse>`)
 		compactIndex++
@@ -282,7 +285,7 @@ func renderRSTResponse(user *User, token, binarySecret, cipherValue string, doma
 	puid := puidFromUUID(userUUID(user.Email))
 	cid := deterministicCID(user.Email)
 	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Header><psf:pp xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><psf:serverVersion>1</psf:serverVersion><psf:PUID>%s</psf:PUID><psf:configVersion>16.000.26889.00</psf:configVersion><psf:uiVersion>3.100.2179.0</psf:uiVersion><psf:mobileConfigVersion>16.000.26208.0</psf:mobileConfigVersion><psf:authstate>0x48803</psf:authstate><psf:reqstatus>0x0</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">msnpd</psf:serverInfo><psf:cookies/><psf:credProperties><psf:credProperty Name="CID">%s</psf:credProperty><psf:credProperty Name="AuthMembername">%s</psf:credProperty><psf:credProperty Name="Country">US</psf:credProperty><psf:credProperty Name="Language">1033</psf:credProperty></psf:credProperties><psf:response/></psf:pp></S:Header><S:Body><wst:RequestSecurityTokenResponseCollection xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy"><wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:legacy</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:LifeTime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:LifeTime><wst:RequestedSecurityToken><EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Id="BinaryDAToken0" Type="http://www.w3.org/2001/04/xmlenc#Element"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"></EncryptionMethod><CipherData><CipherValue>%s</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken><wst:RequestedTokenReference><wsse:KeyIdentifier ValueType="urn:passport"></wsse:KeyIdentifier><wsse:Reference URI="#BinaryDAToken0"></wsse:Reference></wst:RequestedTokenReference><wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken></wst:RequestSecurityTokenResponse>%s</wst:RequestSecurityTokenResponseCollection></S:Body></S:Envelope>`, puid, xmlEscape(created), xmlEscape(cid), xmlEscape(user.Email), xmlEscape(created), xmlEscape(expires), xmlEscape(cipherValue), xmlEscape(binarySecret), tokenResponses.String())
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Header><psf:pp xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><psf:serverVersion>1</psf:serverVersion><psf:PUID>%s</psf:PUID><psf:configVersion>16.000.26889.00</psf:configVersion><psf:uiVersion>3.100.2179.0</psf:uiVersion><psf:mobileConfigVersion>16.000.26208.0</psf:mobileConfigVersion><psf:authstate>0x48803</psf:authstate><psf:reqstatus>0x0</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">msnpd</psf:serverInfo><psf:cookies/><psf:credProperties><psf:credProperty Name="CID">%s</psf:credProperty><psf:credProperty Name="AuthMembername">%s</psf:credProperty><psf:credProperty Name="Country">US</psf:credProperty><psf:credProperty Name="Language">1033</psf:credProperty></psf:credProperties><psf:response/></psf:pp></S:Header><S:Body><wst:RequestSecurityTokenResponseCollection xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy"><wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:legacy</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:LifeTime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:LifeTime><wst:RequestedSecurityToken><EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Id="BinaryDAToken0" Type="http://www.w3.org/2001/04/xmlenc#Element"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"></EncryptionMethod><CipherData><CipherValue>%s</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken><wst:RequestedTokenReference><wsse:KeyIdentifier ValueType="urn:passport"></wsse:KeyIdentifier><wsse:Reference URI="#BinaryDAToken0"></wsse:Reference></wst:RequestedTokenReference><wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken></wst:RequestSecurityTokenResponse>%s</wst:RequestSecurityTokenResponseCollection></S:Body></S:Envelope>`, puid, xmlEscape(created), xmlEscape(cid), xmlEscape(user.Email), xmlEscape(created), xmlEscape(expires), xmlEscape(material.cipherValue), xmlEscape(material.binarySecret), tokenResponses.String())
 }
 
 func xmlEscape(value string) string {

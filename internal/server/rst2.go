@@ -61,7 +61,7 @@ func renderRST2TokenResponse(token, domain, created, expires, binarySecret strin
 	}
 	var out strings.Builder
 	fmt.Fprintf(&out, `<wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:%s</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:EndpointReference><wsa:Address>%s</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:Lifetime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:Lifetime><wst:RequestedSecurityToken>%s</wst:RequestedSecurityToken><wst:RequestedAttachedReference><wsse:SecurityTokenReference><wsse:Reference URI="%s"></wsse:Reference></wsse:SecurityTokenReference></wst:RequestedAttachedReference><wst:RequestedUnattachedReference><wsse:SecurityTokenReference><wsse:Reference URI="%s"></wsse:Reference></wsse:SecurityTokenReference></wst:RequestedUnattachedReference>`, tokenType, xmlEscape(domain), xmlEscape(created), xmlEscape(expires), securityToken.String(), reference, reference)
-	if legacy || domain == "messengerclear.live.com" {
+	if legacy || strings.EqualFold(domain, tokenDomainMessengerClear) {
 		fmt.Fprintf(&out, `<wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken>`, xmlEscape(binarySecret))
 	}
 	out.WriteString(`</wst:RequestSecurityTokenResponse>`)
@@ -72,11 +72,15 @@ func renderRST2Response(user *User, material rstTokenMaterial, domains []string,
 	var responses strings.Builder
 	compactIndex := 1
 	for _, domain := range domains {
-		if domain == "http://Passport.NET/tb" {
+		if strings.EqualFold(domain, tokenDomainPassportTB) {
 			responses.WriteString(renderRST2TokenResponse(material.cipherValue, domain, created, expires, material.binarySecret, 0, true))
 			continue
 		}
-		responses.WriteString(renderRST2TokenResponse(material.token, domain, created, expires, material.binarySecret, compactIndex, false))
+		token := material.tokens[domain]
+		if token == "" {
+			continue
+		}
+		responses.WriteString(renderRST2TokenResponse(token, domain, created, expires, material.binarySecret, compactIndex, false))
 		compactIndex++
 	}
 	puid := puidFromUUID(userUUID(user.Email))
