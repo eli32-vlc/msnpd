@@ -60,9 +60,7 @@ func (n *notificationSession) setPresence(status, capabilities, msnobj string) {
 	n.statusMu.Lock()
 	n.status = status
 	n.capabilities = capabilities
-	if strings.Contains(capabilities, ":") {
-		n.endpointCapabilities = capabilities
-	}
+	n.endpointCapabilities = capabilities
 	n.msnobj = msnobj
 	n.statusMu.Unlock()
 }

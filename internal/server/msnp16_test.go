@@ -28,3 +28,12 @@ func TestCapabilitiesForDialect(t *testing.T) {
 		t.Fatal("unexpected extended capability validation")
 	}
 }
+
+func TestBaseOnlyPresenceReplacesEndpointCapabilities(t *testing.T) {
+	n := &notificationSession{}
+	n.setEndpointCapabilities("2522660900:16")
+	n.setPresence("NLN", "42", "")
+	if got := n.endpointSnapshot().capabilities; got != "42" {
+		t.Fatalf("stale endpoint capabilities %q", got)
+	}
+}
