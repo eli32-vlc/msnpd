@@ -1415,6 +1415,8 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	defer bob.conn.Close()
 	bobInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Bob</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Bob PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
 	sendMSNP21UserPUT(t, bob, "bob@example.com", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}", "5", bobInitialBody)
+	aliceSecond := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+	defer aliceSecond.conn.Close()
 
 	initial := expectNFYFrom(t, bob, "1:alice@example.com")
 	initialText := string(initial.Payload)
@@ -1422,7 +1424,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("unexpected MSNP21 initial presence %#v %q", initial.Args, initialText)
 	}
 
-	putBody := `<user><s n="IM"><Status>BSY</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM>msnp21 status</PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>BSY</State></sep></user>`
+	putBody := `<user><s n="IM"><Status>BSY</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice Renamed</FriendlyName><PSM>msnp21 status</PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>BSY</State></sep></user>`
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "6", putBody)
 	update := expectNFYFrom(t, bob, "1:alice@example.com")
 	updateText := string(update.Payload)
@@ -1436,6 +1438,12 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "61", putBody)
 	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
+	restoreBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice Laptop</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
+	sendMSNP21UserPUT(t, aliceSecond, "alice@example.com", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}", "5", restoreBody)
+	currentAlice, err := store.GetUser("alice@example.com")
+	if err != nil || currentAlice.DisplayName != "Alice" {
+		t.Fatalf("second endpoint did not restore display name: %#v %v", currentAlice, err)
+	}
 
 	sdgBody := "hello over MSNP21"
 	sdgPayload := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nService-Channel: IM/Online\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + sdgBody)
@@ -1450,8 +1458,6 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("unexpected MSNP21 direct SDG relay %#v %q", directMessage.Args, directMessage.Payload)
 	}
 
-	aliceSecond := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
-	defer aliceSecond.conn.Close()
 	closeBody := "1:alice@example.com/1:bob@example.com"
 	closePayload := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nOptions: 0\r\nService-Channel: PD\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/CloseIMWindow\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: " + fmt.Sprint(len(closeBody)) + "\r\n\r\n" + closeBody)
 	alice.sendPayload("SDG", []string{"9"}, closePayload)
