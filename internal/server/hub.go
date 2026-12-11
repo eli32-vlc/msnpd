@@ -333,8 +333,10 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	}
 }
 
+const authTokenBytes = 18
+
 func randomToken() (string, error) {
-	buf := make([]byte, 18)
+	buf := make([]byte, authTokenBytes)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}

@@ -1,0 +1,464 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const zeroABID = "00000000-0000-0000-0000-000000000000"
+
+const authTokenLength = authTokenBytes * 2
+
+type soapRequestInfo struct {
+	action      string
+	ticketToken string
+	abID        string
+	deltasOnly  bool
+}
+
+func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
+	decoder := xml.NewDecoder(strings.NewReader(string(body)))
+	var info soapRequestInfo
+	depth := 0
+	bodyDepth := 0
+	capturing := ""
+	var text strings.Builder
+	for {
+		token, err := decoder.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return info, err
+		}
+		switch element := token.(type) {
+		case xml.StartElement:
+			depth++
+			if bodyDepth == 0 && element.Name.Local == "Body" {
+				bodyDepth = depth
+			} else if info.action == "" && bodyDepth != 0 && depth == bodyDepth+1 {
+				info.action = element.Name.Local
+			}
+			switch element.Name.Local {
+			case "TicketToken", "abId", "deltasOnly":
+				capturing = element.Name.Local
+				text.Reset()
+			}
+		case xml.CharData:
+			if capturing != "" {
+				text.Write(element)
+			}
+		case xml.EndElement:
+			if capturing == element.Name.Local {
+				value := strings.TrimSpace(text.String())
+				switch capturing {
+				case "TicketToken":
+					info.ticketToken = value
+				case "abId":
+					info.abID = value
+				case "deltasOnly":
+					info.deltasOnly = strings.EqualFold(value, "true") || value == "1"
+				}
+				capturing = ""
+			}
+			if bodyDepth == depth && element.Name.Local == "Body" {
+				bodyDepth = 0
+			}
+			depth--
+		}
+	}
+	if info.action == "" {
+		return info, errors.New("missing SOAP action")
+	}
+	return info, nil
+}
+
+func (s *Server) authenticateSOAPRequest(r *http.Request, body []byte) (*User, soapRequestInfo, error) {
+	info, err := parseSOAPRequest(body)
+	if err != nil {
+		return nil, info, err
+	}
+	token := passportTicket(info.ticketToken)
+	if token == "" {
+		if cookie, err := r.Cookie("MSPAuth"); err == nil {
+			token = passportTicket(cookie.Value)
+			if len(token) > authTokenLength {
+				token = token[:authTokenLength]
+			}
+		}
+	}
+	user, err := s.store.AuthenticateTokenIdentity(token)
+	if err != nil {
+		return nil, info, err
+	}
+	return user, info, nil
+}
+
+func (s *Server) handleABService(w http.ResponseWriter, r *http.Request) {
+	s.handleSOAPService(w, r, false)
+}
+
+func (s *Server) handleSharingService(w http.ResponseWriter, r *http.Request) {
+	s.handleSOAPService(w, r, true)
+}
+
+func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, sharing bool) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256*1024))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	user, info, err := s.authenticateSOAPRequest(r, body)
+	if err != nil {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if info.deltasOnly {
+		writeSOAPFullSyncFault(w, info.action)
+		return
+	}
+	var response string
+	if sharing {
+		if info.action != "FindMembership" {
+			writeSOAPFault(w, "Unsupported SOAP action")
+			return
+		}
+		response, err = s.renderFindMembership(user)
+	} else {
+		if info.action != "ABFindAll" {
+			writeSOAPFault(w, "Unsupported SOAP action")
+			return
+		}
+		if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
+			writeSOAPFault(w, "Address book does not exist")
+			return
+		}
+		response, err = s.renderABFindAll(user)
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(response))
+}
+
+func writeSOAPFullSyncFault(w http.ResponseWriter, action string) {
+	message := "Full sync required.  Details: Delta syncs disabled."
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body><soap:Fault><faultcode>soap:Client</faultcode><faultstring>%s</faultstring><faultactor>http://www.msn.com/webservices/AddressBook/%s</faultactor><detail><errorcode xmlns="http://www.msn.com/webservices/AddressBook">FullSyncRequired</errorcode><errorstring xmlns="http://www.msn.com/webservices/AddressBook">%s</errorstring><machineName xmlns="http://www.msn.com/webservices/AddressBook">msnpd</machineName><additionalDetails><originalExceptionErrorMessage>%s</originalExceptionErrorMessage></additionalDetails></detail></soap:Fault></soap:Body></soap:Envelope>`, xmlEscape(message), xmlEscape(action), xmlEscape(message), xmlEscape(message))
+}
+
+func writeSOAPFault(w http.ResponseWriter, message string) {
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><soap:Fault><faultcode>soap:Client</faultcode><faultstring>%s</faultstring></soap:Fault></soap:Body></soap:Envelope>`, xmlEscape(message))
+}
+
+func writeSOAPHeader(builder *strings.Builder, host string) {
+	cacheKey, err := randomToken()
+	if err != nil {
+		cacheKey = randomUUID()
+	}
+	builder.WriteString(`<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><ServiceHeader xmlns="http://www.msn.com/webservices/AddressBook"><Version>15.01.1408.0000</Version><CacheKey>12r1:`)
+	builder.WriteString(xmlEscape(cacheKey))
+	builder.WriteString(`</CacheKey><CacheKeyChanged>true</CacheKeyChanged><PreferredHostName>`)
+	builder.WriteString(xmlEscape(host))
+	builder.WriteString(`</PreferredHostName><SessionId>`)
+	builder.WriteString(randomUUID())
+	builder.WriteString(`</SessionId></ServiceHeader></soap:Header><soap:Body>`)
+}
+
+func finishSOAP(builder *strings.Builder) {
+	builder.WriteString(`</soap:Body></soap:Envelope>`)
+}
+
+func soapNow() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05Z")
+}
+
+func deterministicUUID(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	sum[6] = (sum[6] & 0x0f) | 0x30
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	hexValue := hex.EncodeToString(sum[:])
+	return hexValue[0:8] + "-" + hexValue[8:12] + "-" + hexValue[12:16] + "-" + hexValue[16:20] + "-" + hexValue[20:32]
+}
+
+func randomUUID() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return deterministicUUID("session", strconv.FormatInt(time.Now().UnixNano(), 10))
+	}
+	buf[6] = (buf[6] & 0x0f) | 0x40
+	buf[8] = (buf[8] & 0x3f) | 0x80
+	hexValue := hex.EncodeToString(buf)
+	return hexValue[0:8] + "-" + hexValue[8:12] + "-" + hexValue[12:16] + "-" + hexValue[16:20] + "-" + hexValue[20:32]
+}
+
+func deterministicCID(email string) string {
+	return cidFromUUID(userUUID(email))
+}
+
+func cidFromUUID(uuidValue string) string {
+	compact := strings.ReplaceAll(uuidValue, "-", "")
+	if len(compact) != 32 {
+		return "0"
+	}
+	cidHex := compact[16:32]
+	raw, err := hex.DecodeString(cidHex)
+	if err != nil || len(raw) != 8 {
+		return "0"
+	}
+	return strconv.FormatInt(int64(binary.LittleEndian.Uint64(raw)), 10)
+}
+
+func puidFromUUID(uuidValue string) string {
+	compact := strings.ReplaceAll(uuidValue, "-", "")
+	if len(compact) != 32 {
+		return "0000000000000000"
+	}
+	raw, err := hex.DecodeString(compact)
+	if err != nil || len(raw) != 16 {
+		return "0000000000000000"
+	}
+	high := uint64(binary.BigEndian.Uint32(raw[0:4]))
+	low := uint64(binary.BigEndian.Uint32(raw[12:16]))
+	return fmt.Sprintf("%016X", (high<<32)|low)
+}
+
+func userUUID(email string) string {
+	return deterministicUUID("msnpd-user", NormalizeEmail(email))
+}
+
+func groupUUID(ownerEmail string, groupID int) string {
+	return deterministicUUID("msnpd-group", NormalizeEmail(ownerEmail), strconv.Itoa(groupID))
+}
+
+func (s *Server) renderABFindAll(user *User) (string, error) {
+	now := soapNow()
+	contacts, err := s.store.Contacts(user.Email, "FL")
+	if err != nil {
+		return "", err
+	}
+	groups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<ABFindAllResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindAllResult><groups>`)
+	for _, group := range groups {
+		renderABGroup(&out, user.Email, group, now)
+	}
+	out.WriteString(`</groups><contacts>`)
+	for _, contact := range contacts {
+		contactGroups, err := s.store.ContactGroups(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		renderABContact(&out, user.Email, contact, contactGroups, now)
+	}
+	renderABMeContact(&out, user, now)
+	out.WriteString(`</contacts><ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
+	out.WriteString(deterministicCID(user.Email))
+	out.WriteString(`</OwnerCID><ownerEmail>`)
+	out.WriteString(xmlEscape(user.Email))
+	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+	out.WriteString(now)
+	out.WriteString(`</createDate><propertiesChanged /></ab></ABFindAllResult></ABFindAllResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func renderABGroup(out *strings.Builder, ownerEmail string, group Group, now string) {
+	out.WriteString(`<Group><groupId>`)
+	out.WriteString(groupUUID(ownerEmail, group.ID))
+	out.WriteString(`</groupId><groupInfo><annotations><Annotation><Name>MSN.IM.Display</Name><Value>1</Value></Annotation></annotations><groupType>c8529ce2-6ead-434d-881f-341e17db3ff8</groupType><name>`)
+	out.WriteString(xmlEscape(group.Name))
+	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange></Group>`)
+}
+
+func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []int, now string) {
+	displayName := contact.DisplayName
+	if displayName == "" {
+		displayName = contact.Email
+	}
+	telephone := ValidTelephoneAddress(contact.Email)
+	out.WriteString(`<Contact><contactId>`)
+	out.WriteString(userUUID(contact.Email))
+	out.WriteString(`</contactId><contactInfo>`)
+	if telephone {
+		out.WriteString(`<phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>`)
+		out.WriteString(xmlEscape(strings.TrimPrefix(contact.Email, "tel:")))
+		out.WriteString(`</number><isMessengerEnabled>true</isMessengerEnabled></ContactPhone></phones>`)
+	}
+	out.WriteString(`<contactType>Regular</contactType><quickName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</quickName>`)
+	if !telephone {
+		out.WriteString(`<passportName>`)
+		out.WriteString(xmlEscape(contact.Email))
+		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
+	}
+	out.WriteString(`<displayName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</displayName><puid>0</puid>`)
+	if len(contactGroups) > 0 {
+		out.WriteString(`<groupIds>`)
+		for _, groupID := range contactGroups {
+			out.WriteString(`<guid>`)
+			out.WriteString(groupUUID(ownerEmail, groupID))
+			out.WriteString(`</guid>`)
+		}
+		out.WriteString(`</groupIds>`)
+	}
+	out.WriteString(`<CID>`)
+	out.WriteString(deterministicCID(contact.Email))
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>`)
+	out.WriteString(strconv.FormatBool(telephone))
+	out.WriteString(`</isMobileIMEnabled><isMessengerUser>`)
+	out.WriteString(strconv.FormatBool(true))
+	out.WriteString(`</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange></Contact>`)
+}
+
+func renderABMeContact(out *strings.Builder, user *User, now string) {
+	gtc := "0"
+	if user.GTC == "A" {
+		gtc = "1"
+	} else if user.GTC == "N" {
+		gtc = "2"
+	}
+	blp := "0"
+	if user.BLP == "AL" {
+		blp = "1"
+	} else if user.BLP == "BL" {
+		blp = "2"
+	}
+	out.WriteString(`<Contact><contactId>`)
+	out.WriteString(userUUID(user.Email))
+	out.WriteString(`</contactId><contactInfo><annotations><Annotation><Name>MSN.IM.MBEA</Name><Value>0</Value></Annotation><Annotation><Name>MSN.IM.GTC</Name><Value>`)
+	out.WriteString(gtc)
+	out.WriteString(`</Value></Annotation><Annotation><Name>MSN.IM.BLP</Name><Value>`)
+	out.WriteString(blp)
+	out.WriteString(`</Value></Annotation></annotations><contactType>Me</contactType><quickName>`)
+	out.WriteString(xmlEscape(user.DisplayName))
+	out.WriteString(`</quickName><passportName>`)
+	out.WriteString(xmlEscape(user.Email))
+	out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden><displayName>`)
+	out.WriteString(xmlEscape(user.DisplayName))
+	out.WriteString(`</displayName><puid>0</puid><CID>`)
+	out.WriteString(deterministicCID(user.Email))
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>false</isMobileIMEnabled><isMessengerUser>false</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange></Contact>`)
+}
+
+func (s *Server) renderFindMembership(user *User) (string, error) {
+	now := soapNow()
+	contacts, err := s.store.CombinedContacts(user.Email)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<FindMembershipResponse xmlns="http://www.msn.com/webservices/AddressBook"><FindMembershipResult><Services><Service><Memberships>`)
+	renderMembershipRole(&out, "Allow", filterMembershipContacts(contacts, func(c Contact) bool { return c.Allow }), now)
+	renderMembershipRole(&out, "Block", filterMembershipContacts(contacts, func(c Contact) bool { return c.Block }), now)
+	renderMembershipRole(&out, "Reverse", filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse }), now)
+	renderMembershipRole(&out, "Pending", nil, now)
+	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Messenger</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</LastChange><Deleted>false</Deleted></Service></Services><OwnerNamespace><Info><Handle><Id>00000000-0000-0000-0000-000000000000</Id><IsPassportNameHidden>false</IsPassportNameHidden><CID>0</CID></Handle><CreatorPuid>0</CreatorPuid><CreatorCID>`)
+	out.WriteString(deterministicCID(user.Email))
+	out.WriteString(`</CreatorCID><CreatorPassportName>`)
+	out.WriteString(xmlEscape(user.Email))
+	out.WriteString(`</CreatorPassportName><CircleAttributes><IsPresenceEnabled>false</IsPresenceEnabled><Domain>WindowsLive</Domain></CircleAttributes><MessengerApplicationServiceCreated>false</MessengerApplicationServiceCreated></Info><Changes /><CreateDate>`)
+	out.WriteString(now)
+	out.WriteString(`</CreateDate><LastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</LastChange></OwnerNamespace></FindMembershipResult></FindMembershipResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func filterMembershipContacts(contacts []Contact, include func(Contact) bool) []Contact {
+	var out []Contact
+	for _, contact := range contacts {
+		if include(contact) {
+			out = append(out, contact)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
+	return out
+}
+
+func renderMembershipRole(out *strings.Builder, role string, contacts []Contact, now string) {
+	out.WriteString(`<Membership><MemberRole>`)
+	out.WriteString(role)
+	out.WriteString(`</MemberRole><Members>`)
+	for _, contact := range contacts {
+		renderMembershipMember(out, role, contact, now)
+	}
+	out.WriteString(`</Members><MembershipIsComplete>true</MembershipIsComplete></Membership>`)
+}
+
+func renderMembershipMember(out *strings.Builder, role string, contact Contact, now string) {
+	telephone := ValidTelephoneAddress(contact.Email)
+	if telephone {
+		out.WriteString(`<Member xsi:type="PhoneMember">`)
+	} else {
+		out.WriteString(`<Member xsi:type="PassportMember">`)
+	}
+	out.WriteString(`<MembershipId>`)
+	out.WriteString(role)
+	out.WriteString(`/`)
+	out.WriteString(userUUID(contact.Email))
+	out.WriteString(`</MembershipId><Type>`)
+	if telephone {
+		out.WriteString(`Phone`)
+	} else {
+		out.WriteString(`Passport`)
+	}
+	out.WriteString(`</Type><State>Accepted</State><Deleted>false</Deleted><LastChanged>`)
+	out.WriteString(now)
+	out.WriteString(`</LastChanged><JoinedDate>`)
+	out.WriteString(now)
+	out.WriteString(`</JoinedDate><ExpirationDate>0001-01-01T00:00:00</ExpirationDate><Changes />`)
+	if telephone {
+		out.WriteString(`<PhoneNumber>`)
+		out.WriteString(xmlEscape(strings.TrimPrefix(contact.Email, "tel:")))
+		out.WriteString(`</PhoneNumber>`)
+	} else {
+		out.WriteString(`<PassportName>`)
+		out.WriteString(xmlEscape(contact.Email))
+		out.WriteString(`</PassportName><IsPassportNameHidden>false</IsPassportNameHidden><PassportId>0</PassportId><CID>`)
+		out.WriteString(deterministicCID(contact.Email))
+		out.WriteString(`</CID><PassportChanges /><LookedupByCID>false</LookedupByCID>`)
+	}
+	out.WriteString(`</Member>`)
+}
