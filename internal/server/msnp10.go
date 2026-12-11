@@ -11,7 +11,18 @@ const shieldsConfig = `<?xml version="1.0" encoding="utf-8" ?><config><shield><c
 func (n *notificationSession) setUUX(payload []byte) {
 	n.statusMu.Lock()
 	n.uux = append([]byte(nil), payload...)
+	n.uuxPending = true
 	n.statusMu.Unlock()
+}
+
+func (n *notificationSession) consumePendingUUX() []byte {
+	n.statusMu.Lock()
+	defer n.statusMu.Unlock()
+	if !n.uuxPending {
+		return nil
+	}
+	n.uuxPending = false
+	return append([]byte(nil), n.uux...)
 }
 
 func (n *notificationSession) uuxPayload() []byte {
@@ -30,7 +41,10 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 	}
 	n.setUUX(payload)
 	n.send("UUX", trid, "0")
-	n.server.hub.broadcastUUX(n.user.Email)
+	if visibleStatus(n.currentStatus()) {
+		n.consumePendingUUX()
+		n.server.hub.broadcastUUX(n.user.Email)
+	}
 	return true
 }
 

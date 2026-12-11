@@ -174,6 +174,10 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	if !online {
 		status = "FLN"
 	}
+	var pendingUUX []byte
+	if online && visibleStatus(status) && observed != nil {
+		pendingUUX = observed.consumePendingUUX()
+	}
 	for _, viewer := range h.onlineSessions() {
 		if NormalizeEmail(viewer.user.Email) == changedEmail {
 			continue
@@ -193,6 +197,9 @@ func (h *hub) broadcastPresence(changedEmail string) {
 		if allowed && visibleStatus(status) {
 			args := []string{status, changedUser.Email, changedUser.DisplayName}
 			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			if viewer.dialect >= 11 && len(pendingUUX) > 0 {
+				viewer.sendPayload("UBX", []string{changedUser.Email}, pendingUUX)
+			}
 		} else {
 			viewer.send("FLN", changedUser.Email)
 		}

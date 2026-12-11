@@ -37,6 +37,7 @@ type notificationSession struct {
 	capabilities string
 	msnobj       string
 	uux          []byte
+	uuxPending   bool
 }
 
 func (n *notificationSession) setStatus(status string) {

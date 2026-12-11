@@ -1001,3 +1001,42 @@ func TestParseRSTRequestPreservesPasswordWhitespace(t *testing.T) {
 		t.Fatalf("unexpected parsed RST request %q %q %#v %v", email, password, domains, ok)
 	}
 }
+
+func TestHiddenUUXDeliveredWhenVisibleAgain(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	bob := loginMSNPTWN(t, cfg, "MSNP11", "bob@example.com", "secret")
+	alice.send("CHG", "4", "NLN", "0")
+	alice.expect("CHG")
+	bob.send("CHG", "4", "NLN", "0")
+	bob.expect("CHG")
+	alice.send("CHG", "5", "HDN", "0")
+	alice.expect("CHG")
+	bob.expect("FLN")
+
+	payload := []byte("<Data><PSM>hidden update</PSM><CurrentMedia></CurrentMedia></Data>")
+	alice.sendPayload("UUX", []string{"6"}, payload)
+	alice.expect("UUX")
+	alice.send("CHG", "7", "NLN", "0")
+	alice.expect("CHG")
+	bob.expect("NLN")
+	ubx := bob.expect("UBX")
+	if string(ubx.Payload) != string(payload) {
+		t.Fatalf("unexpected hidden UUX payload %q", ubx.Payload)
+	}
+}
