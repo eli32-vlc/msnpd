@@ -69,6 +69,8 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 		expectPayload = len(fields) > 2
 	case "ADL", "RML", "UUN":
 		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
+	case "VAS":
+		expectPayload = len(msg.Args) >= 5
 	}
 	if expectPayload {
 		if len(msg.Args) == 0 {

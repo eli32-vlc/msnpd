@@ -65,24 +65,24 @@ func (c *testClient) expect(command string) *msnp.Message {
 	return nil
 }
 
-func freeAddress(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+func (c *testClient) expectAny() *msnp.Message {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	msg, err := msnp.ReadMessage(c.r)
 	if err != nil {
-		t.Fatal(err)
+		c.t.Fatalf("waiting for frame: %v", err)
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	return msg
 }
 
 func startTestServer(t *testing.T) (Config, *Store) {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.PublicHost = "127.0.0.1"
-	cfg.DispatchAddr = freeAddress(t)
-	cfg.NotificationAddr = freeAddress(t)
-	cfg.SwitchboardAddr = freeAddress(t)
-	cfg.HTTPAuthAddr = freeAddress(t)
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
@@ -91,27 +91,28 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	t.Cleanup(func() { store.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	server := New(cfg, store)
 	go func() {
-		_ = New(cfg, store).Run(ctx)
+		_ = server.Run(ctx)
 	}()
-	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr, cfg.HTTPAuthAddr} {
-		waitForListener(t, address)
-	}
+	cfg.DispatchAddr = waitForServerListener(t, server, "dispatch")
+	cfg.NotificationAddr = waitForServerListener(t, server, "notification")
+	cfg.SwitchboardAddr = waitForServerListener(t, server, "switchboard")
+	cfg.HTTPAuthAddr = waitForServerListener(t, server, "httpauth")
 	return cfg, store
 }
 
-func waitForListener(t *testing.T, address string) {
+func waitForServerListener(t *testing.T, server *Server, name string) string {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
+		if address := server.boundAddr(name); address != "" {
+			return address
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("listener %s did not start", address)
+	t.Fatalf("%s listener did not start", name)
+	return ""
 }
 
 func loginMSNP2(t *testing.T, cfg Config, store *Store, email, password string) *testClient {
@@ -982,6 +983,50 @@ func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string
 	return token, secret
 }
 
+func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret, machineGUID string) *testClient {
+	t.Helper()
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", version, "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.5.1302", "msmsgs", email)
+	cvr := dispatch.expect("CVR")
+	if version == "MSNP16" && (len(cvr.Args) != 6 || cvr.Args[1] != "8.5.1302" || cvr.Args[3] != "8.1.0178" || cvr.Args[5] != "http://get.live.com") {
+		t.Fatalf("unexpected MSNP16 CVR response %#v", cvr.Args)
+	}
+	dispatch.send("USR", "3", "SSO", "I", email)
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected SSO dispatch XFR args %#v", xfr.Args)
+	}
+	dispatch.conn.Close()
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", version, "CVR0")
+	notification.expect("VER")
+	notification.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.5.1302", "msmsgs", email)
+	notification.expect("CVR")
+	notification.send("USR", "3", "SSO", "I", email)
+	notification.expect("GCF")
+	challenge := notification.expect("USR")
+	if len(challenge.Args) != 5 || challenge.Args[1] != "SSO" || challenge.Args[2] != "S" || challenge.Args[3] != "MBI_KEY_OLD" {
+		t.Fatalf("unexpected SSO challenge %#v", challenge.Args)
+	}
+	rpsResponse, err := testRPSResponse(challenge.Args[4], binarySecret, make([]byte, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"4", "SSO", "S", "t=" + token + "&p=", rpsResponse}
+	if machineGUID != "" {
+		args = append(args, machineGUID)
+	}
+	notification.send("USR", args...)
+	ok := notification.expect("USR")
+	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != email {
+		t.Fatalf("unexpected SSO login response %#v", ok.Args)
+	}
+	return notification
+}
+
 func TestMSNP15SSOLogin(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
@@ -1043,6 +1088,358 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	response := solveMSNP11Challenge("PROD0113H11T8$X_", "RG@XY*28Q5QHS%Q5", chl.Args[1])
 	notification.sendPayload("QRY", []string{"6", "PROD0113H11T8$X_"}, []byte(response))
 	notification.expect("QRY")
+}
+
+func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceGUIDA := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	aliceGUIDB := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDA)
+	profile := aliceA.expect("MSG")
+	if !strings.Contains(string(profile.Payload), "MPOPEnabled: 1") {
+		t.Fatalf("MSNP16 profile does not enable MPOP: %s", profile.Payload)
+	}
+	initialUBX := aliceA.expect("UBX")
+	if len(initialUBX.Args) != 2 || initialUBX.Args[0] != "alice@example.com" || initialUBX.Args[1] != "1" || len(initialUBX.Payload) != 0 {
+		t.Fatalf("unexpected initial MSNP16 UBX %#v payload %q", initialUBX.Args, initialUBX.Payload)
+	}
+	aliceA.send("CHG", "5", "NLN", "2522660900")
+	aliceA.expect("CHG")
+
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDB)
+	aliceB.expect("MSG")
+	aliceB.expect("UBX")
+
+	aliceA.sendPayload("UUX", []string{"6"}, []byte(`<EndpointData><Capabilities>2522660900:0</Capabilities></EndpointData>`))
+	aliceA.expect("UUX")
+	aliceA.sendPayload("UUX", []string{"7"}, []byte(`<PrivateEndpointData><EpName>TESTA</EpName><Idle>false</Idle><State>NLN</State></PrivateEndpointData>`))
+	aliceA.expect("UUX")
+	aliceA.sendPayload("UUX", []string{"8"}, []byte(`<Data><PSM>mpop status</PSM><CurrentMedia></CurrentMedia></Data>`))
+	aliceA.expect("UUX")
+
+	selfPayload := ""
+	for i := 0; i < 4; i++ {
+		selfPayload = string(aliceB.expect("UBX").Payload)
+		if strings.Contains(selfPayload, `<PSM>mpop status</PSM>`) {
+			break
+		}
+	}
+	for _, want := range []string{
+		`<PSM>mpop status</PSM>`,
+		`<EndpointData id="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"><Capabilities>2522660900:0</Capabilities></EndpointData>`,
+		`<PrivateEndpointData id="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}">`,
+		`<EpName>TESTA</EpName>`,
+		`<Idle>false</Idle>`,
+		`<State>NLN</State>`,
+	} {
+		if !strings.Contains(selfPayload, want) {
+			t.Fatalf("self UBX missing %s in %s", want, selfPayload)
+		}
+	}
+
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+	bobGUID := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	bob := loginMSNPSSO(t, cfg, "MSNP16", "bob@example.com", bobToken, bobSecret, bobGUID)
+	bob.expect("MSG")
+	bob.expect("UBX")
+	bob.send("CHG", "5", "NLN", "1879048192:32")
+	bobCHG := bob.expect("CHG")
+	if len(bobCHG.Args) < 3 || bobCHG.Args[2] != "1879048192:32" {
+		t.Fatalf("unexpected extended CHG response %#v", bobCHG.Args)
+	}
+	iln := bob.expect("ILN")
+	if len(iln.Args) != 7 || iln.Args[5] != "2522660900:0" {
+		t.Fatalf("unexpected MSNP16 ILN args %#v", iln.Args)
+	}
+	contactUBX := bob.expect("UBX")
+	contactPayload := string(contactUBX.Payload)
+	if !strings.Contains(contactPayload, `<EndpointData id="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}">`) || strings.Contains(contactPayload, "<PrivateEndpointData") {
+		t.Fatalf("unexpected contact UBX payload %s", contactPayload)
+	}
+
+	aliceA.send("XFR", "9", "SB")
+	xfr := aliceA.expect("XFR")
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceSB.send("USR", "1", "alice@example.com;"+aliceGUIDA, xfr.Args[4])
+	usr := aliceSB.expect("USR")
+	if len(usr.Args) != 4 || usr.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected endpoint switchboard USR response %#v", usr.Args)
+	}
+	aliceSB.send("CAL", "2", "bob@example.com")
+	aliceSB.expect("CAL")
+	rng := bob.expect("RNG")
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	bobSB.send("ANS", "1", "bob@example.com;"+bobGUID, rng.Args[3], rng.Args[0])
+	iro := bobSB.expect("IRO")
+	if len(iro.Args) != 6 || iro.Args[1] != "1" || iro.Args[2] != "2" || iro.Args[3] != "alice@example.com;{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" || iro.Args[5] != "2522660900:0" {
+		t.Fatalf("unexpected MSNP16 endpoint IRO args %#v", iro.Args)
+	}
+	bareIRO := bobSB.expect("IRO")
+	if len(bareIRO.Args) != 6 || bareIRO.Args[1] != "2" || bareIRO.Args[2] != "2" || bareIRO.Args[3] != "alice@example.com" || bareIRO.Args[5] != "2522660900:0" {
+		t.Fatalf("unexpected MSNP16 bare IRO args %#v", bareIRO.Args)
+	}
+	endpointJoin := aliceSB.expect("JOI")
+	if len(endpointJoin.Args) != 3 || endpointJoin.Args[0] != "bob@example.com;{cccccccc-cccc-cccc-cccc-cccccccccccc}" || endpointJoin.Args[2] != "1879048192:32" {
+		t.Fatalf("unexpected MSNP16 endpoint JOI args %#v", endpointJoin.Args)
+	}
+	joi := aliceSB.expect("JOI")
+	if len(joi.Args) != 3 || joi.Args[0] != "bob@example.com" || joi.Args[2] != "1879048192:32" {
+		t.Fatalf("unexpected MSNP16 bare JOI args %#v", joi.Args)
+	}
+
+	aliceSB.send("CAL", "3", "alice@example.com")
+	aliceSB.expect("CAL")
+	selfJOI := aliceSB.expect("JOI")
+	if len(selfJOI.Args) != 3 || selfJOI.Args[0] != "alice@example.com" || selfJOI.Args[2] != "2522660900:0" {
+		t.Fatalf("unexpected self-invite JOI %#v", selfJOI.Args)
+	}
+	selfRNG := aliceB.expect("RNG")
+	aliceBSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceBSB.send("ANS", "1", "alice@example.com;"+aliceGUIDB, selfRNG.Args[3], selfRNG.Args[0])
+	aliceBSB.expect("ANS")
+	endpointJOI := bobSB.expect("JOI")
+	if len(endpointJOI.Args) != 3 || endpointJOI.Args[0] != "alice@example.com;{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}" || endpointJOI.Args[2] != "0:0" {
+		t.Fatalf("unexpected secondary endpoint JOI args %#v", endpointJOI.Args)
+	}
+
+	bob.sendPayload("VAS", []string{"7", "alice@example.com", "1", "0"}, []byte("<x></x>"))
+	vas := bob.expect("VAS")
+	if len(vas.Args) != 1 || vas.Args[0] != "7" {
+		t.Fatalf("unexpected VAS response %#v", vas.Args)
+	}
+
+	aliceB.send("CHG", "9", "NLN", "0:0")
+	aliceB.expect("CHG")
+	endpointNotification := []byte("please sync with ABCH")
+	aliceA.sendPayload("UUN", []string{"10", "alice@example.com;{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}", "6"}, endpointNotification)
+	uun := aliceA.expect("UUN")
+	if len(uun.Args) != 2 || uun.Args[1] != "OK" {
+		t.Fatalf("unexpected endpoint UUN response %#v", uun.Args)
+	}
+	ubn := aliceB.expect("UBN")
+	if len(ubn.Args) != 2 || ubn.Args[0] != "alice@example.com;{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" || ubn.Args[1] != "6" || string(ubn.Payload) != string(endpointNotification) {
+		t.Fatalf("unexpected endpoint UBN %#v payload %q", ubn.Args, ubn.Payload)
+	}
+
+	bobSB.conn.Close()
+	endpointBYE := aliceSB.expect("BYE")
+	if len(endpointBYE.Args) != 1 || endpointBYE.Args[0] != "bob@example.com;{cccccccc-cccc-cccc-cccc-cccccccccccc}" {
+		t.Fatalf("unexpected endpoint BYE %#v", endpointBYE.Args)
+	}
+	bareBYE := aliceSB.expect("BYE")
+	if len(bareBYE.Args) != 1 || bareBYE.Args[0] != "bob@example.com" {
+		t.Fatalf("unexpected bare BYE %#v", bareBYE.Args)
+	}
+}
+
+func TestMSNP16HiddenEndpointSynchronizesPrivateData(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer aliceA.conn.Close()
+	aliceA.send("CHG", "5", "HDN", "2522660900:0")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer aliceB.conn.Close()
+
+	aliceA.sendPayload("UUX", []string{"6"}, []byte(`<PrivateEndpointData><EpName>HIDDEN-A</EpName><Idle>false</Idle><State>HDN</State></PrivateEndpointData>`))
+	aliceA.expect("UUX")
+	synchronized := ""
+	for i := 0; i < 4; i++ {
+		synchronized = string(aliceB.expect("UBX").Payload)
+		if strings.Contains(synchronized, `<EpName>HIDDEN-A</EpName>`) {
+			break
+		}
+	}
+	if !strings.Contains(synchronized, `<EpName>HIDDEN-A</EpName>`) || !strings.Contains(synchronized, `<State>HDN</State>`) {
+		t.Fatalf("hidden endpoint private data missing from UBX %s", synchronized)
+	}
+}
+
+func TestMSNP16OldestEndpointSignoutRefreshesPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	aliceA.send("CHG", "5", "NLN", "111:1")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer aliceB.conn.Close()
+	aliceB.send("CHG", "5", "BSY", "222:2")
+	aliceB.expect("CHG")
+
+	bob := loginMSNPSSO(t, cfg, "MSNP16", "bob@example.com", bobToken, bobSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "333:3")
+	bob.expect("CHG")
+	iln := bob.expect("ILN")
+	if len(iln.Args) != 7 || iln.Args[1] != "NLN" || iln.Args[5] != "111:1" {
+		t.Fatalf("unexpected initial endpoint presence %#v", iln.Args)
+	}
+
+	aliceA.conn.Close()
+	updated := bob.expect("NLN")
+	if len(updated.Args) != 6 || updated.Args[0] != "BSY" || updated.Args[4] != "222:2" {
+		t.Fatalf("unexpected refreshed endpoint presence %#v", updated.Args)
+	}
+}
+
+func TestMSNP16PartialEndpointLeaveDoesNotBareLegacyParticipant(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("carol@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	carolToken, carolSecret := rstTokenAndSecret(t, cfg, "carol@example.com", "secret")
+	aliceGUIDA := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	aliceGUIDB := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDA)
+	aliceA.send("CHG", "5", "NLN", "2522660900:0")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDB)
+	aliceB.send("CHG", "5", "NLN", "2522660900:0")
+	aliceB.expect("CHG")
+	carol := loginMSNPSSO(t, cfg, "MSNP15", "carol@example.com", carolToken, carolSecret, "")
+	defer carol.conn.Close()
+	carol.send("CHG", "5", "NLN", "1879048192")
+	carol.expect("CHG")
+
+	aliceA.send("XFR", "6", "SB")
+	xfr := aliceA.expect("XFR")
+	aliceASB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceASB.send("USR", "1", "alice@example.com;"+aliceGUIDA, xfr.Args[4])
+	aliceASB.expect("USR")
+	aliceASB.send("CAL", "2", "carol@example.com")
+	aliceASB.expect("CAL")
+	carolRNG := carol.expect("RNG")
+	carolSB := dialTestClient(t, cfg.SwitchboardAddr)
+	carolSB.send("ANS", "1", "carol@example.com", carolRNG.Args[3], carolRNG.Args[0])
+	carolSB.expect("ANS")
+
+	aliceASB.send("CAL", "3", "alice@example.com")
+	aliceASB.expect("CAL")
+	aliceASB.expect("JOI")
+	aliceRNG := aliceB.expect("RNG")
+	aliceBSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceBSB.send("ANS", "1", "alice@example.com;"+aliceGUIDB, aliceRNG.Args[3], aliceRNG.Args[0])
+	aliceBSB.expect("ANS")
+	aliceASB.expect("JOI")
+	carolSB.expect("JOI")
+
+	aliceBSB.conn.Close()
+	endpointBYE := aliceASB.expect("BYE")
+	if len(endpointBYE.Args) != 1 || endpointBYE.Args[0] != "alice@example.com;{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}" {
+		t.Fatalf("unexpected endpoint departure %#v", endpointBYE.Args)
+	}
+
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nstill here")
+	aliceASB.sendPayload("MSG", []string{"4", "N"}, payload)
+	frame := carolSB.expectAny()
+	if frame.Command != "MSG" {
+		t.Fatalf("legacy participant received %s before remaining endpoint message", frame.Command)
+	}
+
+	aliceASB.conn.Close()
+	bye := carolSB.expect("BYE")
+	if len(bye.Args) != 1 || bye.Args[0] != "alice@example.com" {
+		t.Fatalf("unexpected final bare departure %#v", bye.Args)
+	}
+}
+
+func TestMSNP16MPOPLoginSupersessionRules(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	legacy := loginMSNPSSO(t, cfg, "MSNP15", "alice@example.com", token, secret, "")
+	endpointA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	legacyOut := legacy.expect("OUT")
+	if len(legacyOut.Args) != 1 || legacyOut.Args[0] != "OTH" {
+		t.Fatalf("unexpected legacy endpoint logout %#v", legacyOut.Args)
+	}
+	endpointB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	endpointA.send("PNG")
+	endpointA.expect("QNG")
+
+	duplicateA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	duplicateOut := endpointA.expect("OUT")
+	if len(duplicateOut.Args) != 1 || duplicateOut.Args[0] != "OTH" {
+		t.Fatalf("unexpected duplicate endpoint logout %#v", duplicateOut.Args)
+	}
+	endpointB.send("PNG")
+	endpointB.expect("QNG")
+
+	legacyAgain := loginMSNPSSO(t, cfg, "MSNP15", "alice@example.com", token, secret, "")
+	defer legacyAgain.conn.Close()
+	for i, endpoint := range []*testClient{duplicateA, endpointB} {
+		out := endpoint.expect("OUT")
+		if len(out.Args) != 1 || out.Args[0] != "OTH" {
+			t.Fatalf("unexpected MPOP endpoint %d logout %#v", i, out.Args)
+		}
+	}
+}
+
+func TestMSNP16DuplicateEndpointIsSuperseded(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	guid := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	first := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, guid)
+	first.expect("MSG")
+	first.expect("UBX")
+	second := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, guid)
+	defer second.conn.Close()
+	out := first.expect("OUT")
+	if len(out.Args) != 1 || out.Args[0] != "OTH" {
+		t.Fatalf("unexpected duplicate endpoint logout %#v", out.Args)
+	}
 }
 
 func TestMSNP12SwitchboardCapabilities(t *testing.T) {

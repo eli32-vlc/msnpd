@@ -53,3 +53,24 @@ func TestParserKeepsBarePayloadCommandResponses(t *testing.T) {
 		t.Fatalf("unexpected frame lines %#v", frames)
 	}
 }
+
+func TestParserKeepsBareVASResponse(t *testing.T) {
+	p := &Parser{}
+	frames := p.Feed([]byte("VAS 4\r\nPNG 7\r\n"))
+	if len(frames) != 2 {
+		t.Fatalf("got %d frames, want 2: %#v", len(frames), frames)
+	}
+	if frames[0].Line != "VAS 4" || len(frames[0].Payload) != 0 || frames[1].Line != "PNG 7" {
+		t.Fatalf("unexpected VAS frames %#v", frames)
+	}
+}
+
+func TestParserReadsVASRequestPayload(t *testing.T) {
+	p := &Parser{}
+	payload := []byte("<x></x>")
+	input := append([]byte("VAS 4 user@example.com 1 0 7\r\n"), payload...)
+	frames := p.Feed(input)
+	if len(frames) != 1 || string(frames[0].Payload) != string(payload) {
+		t.Fatalf("unexpected VAS request frame %#v", frames)
+	}
+}

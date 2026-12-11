@@ -8,43 +8,72 @@ const maxUUXPayloadBytes = 16 * 1024
 
 const shieldsConfig = `<?xml version="1.0" encoding="utf-8" ?><config><shield><cli maj="7" min="0" minbld="0" maxbld="9999" deny=" " /></shield><block></block></config>`
 
-func (n *notificationSession) setUUX(payload []byte) {
-	n.statusMu.Lock()
-	n.uux = append([]byte(nil), payload...)
-	n.uuxPending = true
-	n.statusMu.Unlock()
-}
-
-func (n *notificationSession) consumePendingUUX() []byte {
-	n.statusMu.Lock()
-	defer n.statusMu.Unlock()
-	if !n.uuxPending {
-		return nil
-	}
-	n.uuxPending = false
-	return append([]byte(nil), n.uux...)
-}
-
-func (n *notificationSession) uuxPayload() []byte {
-	n.statusMu.RLock()
-	defer n.statusMu.RUnlock()
-	return append([]byte(nil), n.uux...)
-}
-
 func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 	if len(payload) > maxUUXPayloadBytes {
 		return false
 	}
 	trimmed := strings.TrimSpace(string(payload))
-	if !(strings.HasPrefix(trimmed, "<Data>") || strings.HasPrefix(trimmed, "<Data ")) || !strings.HasSuffix(trimmed, "</Data>") {
+	legacyData := (strings.HasPrefix(trimmed, "<Data>") || strings.HasPrefix(trimmed, "<Data ")) && strings.HasSuffix(trimmed, "</Data>")
+	rootName := ""
+	var root *xmlNode
+	if legacyData {
+		rootName = "Data"
+	} else {
+		var err error
+		root, err = parseXMLTree(payload)
+		if err != nil || root == nil {
+			return false
+		}
+		rootName = root.name
+	}
+	switch rootName {
+	case "Data":
+		if !legacyData {
+			return false
+		}
+		n.server.hub.setUserUUX(n.user.Email, payload)
+	case "EndpointData":
+		if n.dialect < 16 {
+			return false
+		}
+		capabilities := xmlText(xmlChild(root, "Capabilities"))
+		if !validCapabilities(capabilities) {
+			return false
+		}
+		n.setEndpointCapabilities(capabilities)
+	case "PrivateEndpointData":
+		if n.dialect < 16 {
+			return false
+		}
+		nameNode := xmlChild(root, "EpName")
+		idleNode := xmlChild(root, "Idle")
+		clientTypeNode := xmlChild(root, "ClientType")
+		stateNode := xmlChild(root, "State")
+		idle := false
+		if idleNode != nil {
+			switch xmlText(idleNode) {
+			case "true":
+				idle = true
+			case "false":
+			default:
+				return false
+			}
+		}
+		state := xmlText(stateNode)
+		if stateNode != nil && !validStatuses[state] {
+			return false
+		}
+		n.setPrivateEndpointData(
+			xmlText(nameNode), nameNode != nil,
+			idle, idleNode != nil,
+			xmlText(clientTypeNode), clientTypeNode != nil,
+			state, stateNode != nil,
+		)
+	default:
 		return false
 	}
-	n.setUUX(payload)
 	n.send("UUX", trid, "0")
-	if visibleStatus(n.currentStatus()) {
-		n.consumePendingUUX()
-		n.server.hub.broadcastUUX(n.user.Email)
-	}
+	n.server.hub.broadcastUUX(n.user.Email)
 	return true
 }
 

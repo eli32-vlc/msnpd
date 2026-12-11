@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,11 +20,14 @@ var switchboardSweepInterval = 30 * time.Second
 type hub struct {
 	store *Store
 
-	mu            sync.RWMutex
-	notifications map[string]map[*notificationSession]struct{}
-	chats         map[uint64]*chat
-	tokens        map[string]chatToken
-	nextChatID    atomic.Uint64
+	mu                    sync.RWMutex
+	notifications         map[string]map[*notificationSession]struct{}
+	userUUX               map[string][]byte
+	userUUXPending        map[string]bool
+	chats                 map[uint64]*chat
+	tokens                map[string]chatToken
+	nextChatID            atomic.Uint64
+	nextNotificationOrder uint64
 }
 
 type chatToken struct {
@@ -35,53 +39,70 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
-	mu           sync.Mutex
-	participants map[*switchboardSession]struct{}
-	pendingJoins int
-	emptySince   time.Time
+	mu            sync.Mutex
+	nextJoinOrder uint64
+	participants  map[*switchboardSession]struct{}
+	pendingJoins  int
+	emptySince    time.Time
 }
 
 func newHub(store *Store) *hub {
 	h := &hub{
-		store:         store,
-		notifications: make(map[string]map[*notificationSession]struct{}),
-		chats:         make(map[uint64]*chat),
-		tokens:        make(map[string]chatToken),
+		store:          store,
+		notifications:  make(map[string]map[*notificationSession]struct{}),
+		userUUX:        make(map[string][]byte),
+		userUUXPending: make(map[string]bool),
+		chats:          make(map[uint64]*chat),
+		tokens:         make(map[string]chatToken),
 	}
 	h.nextChatID.Store(100000000)
 	return h
 }
 
-func (h *hub) addNotification(ns *notificationSession) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	email := NormalizeEmail(ns.user.Email)
-	if h.notifications[email] == nil {
-		h.notifications[email] = make(map[*notificationSession]struct{})
-	}
-	h.notifications[email][ns] = struct{}{}
-}
-
 func (h *hub) removeNotification(ns *notificationSession) {
-	h.mu.Lock()
 	email := NormalizeEmail(ns.user.Email)
-	stillOnline := false
+	beforeStatus, beforeSession, _ := h.presenceSession(email)
+	h.mu.Lock()
 	if sessions := h.notifications[email]; sessions != nil {
 		delete(sessions, ns)
-		for remaining := range sessions {
-			if visibleStatus(remaining.currentStatus()) {
-				stillOnline = true
-				break
-			}
-		}
 		if len(sessions) == 0 {
 			delete(h.notifications, email)
+			delete(h.userUUX, email)
+			delete(h.userUUXPending, email)
 		}
 	}
 	h.mu.Unlock()
-	if !stillOnline {
+	afterStatus, afterSession, afterOnline := h.presenceSession(email)
+	if !afterOnline || beforeSession != afterSession || beforeStatus != afterStatus {
 		h.broadcastPresence(email)
+	} else {
+		h.broadcastUUX(email)
 	}
+}
+
+func (h *hub) setUserUUX(email string, payload []byte) {
+	h.mu.Lock()
+	email = NormalizeEmail(email)
+	h.userUUX[email] = append([]byte(nil), payload...)
+	h.userUUXPending[email] = true
+	h.mu.Unlock()
+}
+
+func (h *hub) consumeUserUUXPending(email string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	email = NormalizeEmail(email)
+	if !h.userUUXPending[email] {
+		return false
+	}
+	delete(h.userUUXPending, email)
+	return true
+}
+
+func (h *hub) userUUXPayload(email string) []byte {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return append([]byte(nil), h.userUUX[NormalizeEmail(email)]...)
 }
 
 func (h *hub) notificationSessions(email string) []*notificationSession {
@@ -103,9 +124,40 @@ func (h *hub) replaceNotification(ns *notificationSession) []*notificationSessio
 			oldSessions = append(oldSessions, session)
 		}
 	}
+	h.nextNotificationOrder++
+	ns.notificationOrder = h.nextNotificationOrder
 	h.notifications[email] = map[*notificationSession]struct{}{ns: {}}
+	delete(h.userUUX, email)
+	delete(h.userUUXPending, email)
 	h.mu.Unlock()
 	return oldSessions
+}
+
+func (h *hub) registerMPOPNotification(ns *notificationSession) []*notificationSession {
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	if h.notifications[email] == nil {
+		h.notifications[email] = make(map[*notificationSession]struct{})
+	}
+	superseded := make([]*notificationSession, 0, len(h.notifications[email]))
+	for session := range h.notifications[email] {
+		if session == ns {
+			continue
+		}
+		if session.dialect < 16 || session.machineGUID == ns.machineGUID {
+			superseded = append(superseded, session)
+			delete(h.notifications[email], session)
+		}
+	}
+	if len(h.notifications[email]) == 0 {
+		delete(h.userUUX, email)
+		delete(h.userUUXPending, email)
+	}
+	h.nextNotificationOrder++
+	ns.notificationOrder = h.nextNotificationOrder
+	h.notifications[email][ns] = struct{}{}
+	h.mu.Unlock()
+	return superseded
 }
 
 func closeSupersededNotifications(sessions []*notificationSession) {
@@ -138,12 +190,20 @@ func (h *hub) presence(email string) (string, bool) {
 
 func (h *hub) presenceSession(email string) (string, *notificationSession, bool) {
 	sessions := h.notificationSessions(email)
+	var selected *notificationSession
 	for _, ns := range sessions {
-		if status := ns.currentStatus(); visibleStatus(status) {
-			return status, ns, true
+		status := ns.currentStatus()
+		if !visibleStatus(status) {
+			continue
+		}
+		if selected == nil || ns.notificationOrder < selected.notificationOrder {
+			selected = ns
 		}
 	}
-	return "FLN", nil, false
+	if selected == nil {
+		return "FLN", nil, false
+	}
+	return selected.currentStatus(), selected, true
 }
 
 func presenceUserArgs(email, displayName string, dialect int) []string {
@@ -157,7 +217,11 @@ func presenceUserArgs(email, displayName string, dialect int) []string {
 func flnArgs(email string, dialect int) []string {
 	args := []string{email}
 	if dialect >= 14 {
-		args = append(args, "1", "0")
+		capabilities := "0"
+		if dialect >= 16 {
+			capabilities = "0:0"
+		}
+		args = append(args, "1", capabilities)
 	}
 	return args
 }
@@ -182,6 +246,9 @@ func appendPresenceDetails(args []string, viewerDialect int, observed *notificat
 	msnobj := "<msnobj/>"
 	if observed != nil {
 		_, observedCapabilities, observedMSNObj := observed.presenceDetails()
+		if snapshot := observed.endpointSnapshot(); snapshot.capabilities != "" {
+			observedCapabilities = snapshot.capabilities
+		}
 		if observedCapabilities != "" {
 			capabilities = observedCapabilities
 		}
@@ -189,7 +256,7 @@ func appendPresenceDetails(args []string, viewerDialect int, observed *notificat
 			msnobj = observedMSNObj
 		}
 	}
-	args = append(args, capabilities)
+	args = append(args, capabilitiesForDialect(capabilities, viewerDialect))
 	if viewerDialect >= 9 {
 		args = append(args, msnobj)
 	}
@@ -202,9 +269,9 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	if !online {
 		status = "FLN"
 	}
-	var pendingUUX []byte
+	uuxPending := false
 	if online && visibleStatus(status) && observed != nil {
-		pendingUUX = observed.consumePendingUUX()
+		uuxPending = h.consumeUserUUXPending(changedEmail)
 	}
 	for _, viewer := range h.onlineSessions() {
 		if NormalizeEmail(viewer.user.Email) == changedEmail {
@@ -225,8 +292,10 @@ func (h *hub) broadcastPresence(changedEmail string) {
 		if allowed && visibleStatus(status) {
 			args := append([]string{status}, presenceUserArgs(changedUser.Email, changedUser.DisplayName, viewer.dialect)...)
 			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
-			if viewer.dialect >= 11 && len(pendingUUX) > 0 {
-				viewer.sendPayload("UBX", ubxArgs(changedUser.Email, viewer.dialect), pendingUUX)
+			if viewer.dialect >= 11 && (uuxPending || viewer.dialect >= 16) {
+				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
+					viewer.sendPayload("UBX", ubxArgs(changedUser.Email, viewer.dialect), payload)
+				}
 			}
 		} else {
 			sendFLN(viewer, changedUser.Email)
@@ -261,45 +330,155 @@ func (h *hub) broadcastProperty(changedEmail, key, value string, revision int) {
 	}
 }
 
-func (h *hub) notificationDialect(email string) int {
-	for _, ns := range h.notificationSessions(email) {
-		return ns.dialect
+func (h *hub) validNotificationEndpoint(email, machineGUID string) bool {
+	sessions := h.notificationSessions(email)
+	if len(sessions) == 0 {
+		return false
 	}
-	return 0
+	if machineGUID != "" {
+		for _, ns := range sessions {
+			if ns.machineGUID == machineGUID {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ns := range sessions {
+		if ns.dialect >= 16 {
+			return false
+		}
+	}
+	return true
 }
 
-func (h *hub) switchboardCapabilities(email string) string {
-	_, ns, online := h.presenceSession(email)
-	if !online || ns == nil {
-		return "0"
+func (h *hub) notificationDialectForEndpoint(email, machineGUID string) int {
+	fallback := 0
+	for _, ns := range h.notificationSessions(email) {
+		if fallback == 0 {
+			fallback = ns.dialect
+		}
+		if machineGUID != "" && ns.machineGUID == machineGUID {
+			return ns.dialect
+		}
 	}
-	_, capabilities, _ := ns.presenceDetails()
+	return fallback
+}
+
+func (h *hub) switchboardCapabilitiesForEndpoint(email, machineGUID string, viewerDialect int) string {
+	var selected *notificationSession
+	for _, ns := range h.notificationSessions(email) {
+		if machineGUID != "" && ns.machineGUID == machineGUID {
+			selected = ns
+			break
+		}
+		if selected == nil && visibleStatus(ns.currentStatus()) {
+			selected = ns
+		}
+	}
+	if selected == nil {
+		_, selected, _ = h.presenceSession(email)
+	}
+	if selected == nil {
+		return capabilitiesForDialect("0", viewerDialect)
+	}
+	capabilities := selected.endpointSnapshot().capabilities
 	if capabilities == "" {
-		return "0"
+		_, capabilities, _ = selected.presenceDetails()
 	}
-	return capabilities
+	return capabilitiesForDialect(capabilities, viewerDialect)
+}
+
+func (h *hub) composedUUXPayload(observed, viewer *notificationSession) []byte {
+	base := h.userUUXPayload(observed.user.Email)
+	if viewer.dialect < 16 {
+		return base
+	}
+	var endpointData strings.Builder
+	for _, session := range h.notificationSessions(observed.user.Email) {
+		snapshot := session.endpointSnapshot()
+		if snapshot.machineGUID == "" {
+			continue
+		}
+		endpointData.WriteString(`<EndpointData id="` + xmlEscape(snapshot.machineGUID) + `"><Capabilities>` + xmlEscape(capabilitiesForDialect(snapshot.capabilities, 16)) + `</Capabilities></EndpointData>`)
+		if NormalizeEmail(viewer.user.Email) == NormalizeEmail(observed.user.Email) {
+			privateData := ""
+			if snapshot.nameSet {
+				privateData += `<EpName>` + xmlEscape(snapshot.name) + `</EpName>`
+			}
+			if snapshot.idleSet {
+				idle := "false"
+				if snapshot.idle {
+					idle = "true"
+				}
+				privateData += `<Idle>` + idle + `</Idle>`
+			}
+			if snapshot.clientTypeSet {
+				privateData += `<ClientType>` + xmlEscape(snapshot.clientType) + `</ClientType>`
+			}
+			if snapshot.stateSet {
+				privateData += `<State>` + xmlEscape(snapshot.state) + `</State>`
+			}
+			if privateData != "" {
+				endpointData.WriteString(`<PrivateEndpointData id="` + xmlEscape(snapshot.machineGUID) + `">` + privateData + `</PrivateEndpointData>`)
+			}
+		}
+	}
+	if endpointData.Len() == 0 {
+		return base
+	}
+	return insertIntoDataPayload(base, endpointData.String())
+}
+
+func insertIntoDataPayload(base []byte, addition string) []byte {
+	if len(base) == 0 {
+		return []byte(`<Data>` + addition + `</Data>`)
+	}
+	text := string(base)
+	if idx := strings.LastIndex(text, `</Data>`); idx >= 0 {
+		return []byte(text[:idx] + addition + text[idx:])
+	}
+	if idx := strings.LastIndex(text, `/>`); idx >= 0 {
+		return []byte(text[:idx] + `>` + addition + `</Data>` + text[idx+2:])
+	}
+	return base
 }
 
 func (h *hub) broadcastUUX(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
-	_, observed, online := h.presenceSession(changedEmail)
-	if !online || observed == nil {
+	sessions := h.notificationSessions(changedEmail)
+	if len(sessions) == 0 {
 		return
 	}
-	payload := observed.uuxPayload()
-	if len(payload) == 0 {
-		return
+	observed := sessions[0]
+	for _, session := range sessions[1:] {
+		if session.notificationOrder < observed.notificationOrder {
+			observed = session
+		}
 	}
+	_, _, online := h.presenceSession(changedEmail)
 	for _, viewer := range h.onlineSessions() {
-		if viewer.dialect < 11 || NormalizeEmail(viewer.user.Email) == changedEmail {
+		if viewer.dialect < 11 {
 			continue
 		}
-		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
-		if err != nil || !flags.Forward {
+		selfEndpoint := NormalizeEmail(viewer.user.Email) == changedEmail
+		if selfEndpoint && viewer.dialect < 16 {
 			continue
 		}
-		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
-		if err != nil || !allowed {
+		if !selfEndpoint {
+			if !online {
+				continue
+			}
+			flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
+			if err != nil || !flags.Forward {
+				continue
+			}
+			allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
+			if err != nil || !allowed {
+				continue
+			}
+		}
+		payload := h.composedUUXPayload(observed, viewer)
+		if len(payload) == 0 {
 			continue
 		}
 		viewer.sendPayload("UBX", ubxArgs(changedEmail, viewer.dialect), payload)
@@ -355,7 +534,7 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
 	ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
 	if ns.dialect >= 11 && observed != nil {
-		if payload := observed.uuxPayload(); len(payload) > 0 {
+		if payload := h.composedUUXPayload(observed, ns); len(payload) > 0 {
 			ns.sendPayload("UBX", ubxArgs(contactUser.Email, ns.dialect), payload)
 		}
 	}
@@ -431,11 +610,24 @@ func (c *chat) cancelJoin() {
 	c.mu.Unlock()
 }
 
+func (c *chat) hasEndpoint(email, machineGUID string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for participant := range c.participants {
+		if strings.EqualFold(participant.user.Email, email) && participant.machineGUID == machineGUID {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *chat) join(ss *switchboardSession) {
 	c.mu.Lock()
 	if c.pendingJoins > 0 {
 		c.pendingJoins--
 	}
+	ss.joinOrder = c.nextJoinOrder
+	c.nextJoinOrder++
 	c.participants[ss] = struct{}{}
 	c.emptySince = time.Time{}
 	c.mu.Unlock()
@@ -445,6 +637,13 @@ func (c *chat) leave(ss *switchboardSession) {
 	c.mu.Lock()
 	_, existed := c.participants[ss]
 	delete(c.participants, ss)
+	lastPop := true
+	for participant := range c.participants {
+		if strings.EqualFold(participant.user.Email, ss.user.Email) {
+			lastPop = false
+			break
+		}
+	}
 	c.noteEmptyLocked()
 	remaining := make([]*switchboardSession, 0, len(c.participants))
 	for participant := range c.participants {
@@ -455,7 +654,13 @@ func (c *chat) leave(ss *switchboardSession) {
 		return
 	}
 	for _, participant := range remaining {
-		participant.send("BYE", ss.user.Email)
+		participantDialect := ss.server.hub.notificationDialectForEndpoint(participant.user.Email, participant.machineGUID)
+		if participantDialect >= 16 && ss.machineGUID != "" {
+			participant.send("BYE", endpointAddress(ss.user.Email, ss.machineGUID))
+		}
+		if ss.machineGUID == "" || lastPop {
+			participant.send("BYE", ss.user.Email)
+		}
 	}
 }
 
@@ -512,6 +717,7 @@ func (c *chat) roster(except *switchboardSession) []*switchboardSession {
 			out = append(out, participant)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].joinOrder < out[j].joinOrder })
 	return out
 }
 

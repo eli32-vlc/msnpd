@@ -31,8 +31,8 @@ func (s *Server) serveDispatch(c *wireConn) {
 			}
 			c.send("INF", trid, "MD5")
 		case "CVR":
-			latest, minimum, downloadURL := clientVersionInfo(dialect)
-			c.send("CVR", trid, latest, latest, minimum, downloadURL, "http://messenger.msn.com/")
+			latest, minimum, downloadURL, infoURL := clientVersionInfo(dialect)
+			c.send("CVR", trid, latest, latest, minimum, downloadURL, infoURL)
 		case "USR":
 			if len(msg.Args) < 4 {
 				c.send("911", trid)
@@ -49,11 +49,11 @@ func (s *Server) serveDispatch(c *wireConn) {
 				c.send("911", trid)
 				return
 			}
-			address := publicAddress(s.cfg.PublicHost, s.cfg.NotificationAddr)
+			address := s.publicServiceAddr("notification", s.cfg.NotificationAddr)
 			if dialect >= 13 {
 				c.send("XFR", trid, "NS", address, "U", "D")
 			} else if dialect >= 7 {
-				c.send("XFR", trid, "NS", address, "0", publicAddress(s.cfg.PublicHost, s.cfg.DispatchAddr))
+				c.send("XFR", trid, "NS", address, "0", s.publicServiceAddr("dispatch", s.cfg.DispatchAddr))
 			} else if dialect >= 3 {
 				c.send("XFR", trid, "NS", address, "0")
 			} else {
