@@ -94,11 +94,22 @@ func (h *hub) notificationSessions(email string) []*notificationSession {
 	return out
 }
 
-func (h *hub) disconnectOtherNotifications(email string, current *notificationSession) {
-	for _, session := range h.notificationSessions(email) {
-		if session == current {
-			continue
+func (h *hub) replaceNotification(ns *notificationSession) []*notificationSession {
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	oldSessions := make([]*notificationSession, 0, len(h.notifications[email]))
+	for session := range h.notifications[email] {
+		if session != ns {
+			oldSessions = append(oldSessions, session)
 		}
+	}
+	h.notifications[email] = map[*notificationSession]struct{}{ns: {}}
+	h.mu.Unlock()
+	return oldSessions
+}
+
+func closeSupersededNotifications(sessions []*notificationSession) {
+	for _, session := range sessions {
 		session.send("OUT", "OTH")
 		session.conn.close()
 	}

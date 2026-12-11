@@ -221,8 +221,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		}
 		n.user = user
 		n.pendingEmail = ""
-		n.server.hub.disconnectOtherNotifications(user.Email, n)
-		n.server.hub.addNotification(n)
+		closeSupersededNotifications(n.server.hub.replaceNotification(n))
 		n.registered = true
 		n.send("USR", trid, "OK", user.Email, user.DisplayName)
 		n.sendProfile()

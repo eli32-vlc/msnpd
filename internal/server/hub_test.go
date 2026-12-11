@@ -47,3 +47,22 @@ func TestHubExpiresEmptyChatAfterParticipantsLeave(t *testing.T) {
 		t.Fatal("empty chat should be removed after expiry")
 	}
 }
+
+func TestReplaceNotificationAtomicallyKeepsLatestSession(t *testing.T) {
+	store := openTestStore(t)
+	h := newHub(store)
+	first := &notificationSession{user: &User{Email: "alice@example.com"}}
+	second := &notificationSession{user: &User{Email: "alice@example.com"}}
+
+	if old := h.replaceNotification(first); len(old) != 0 {
+		t.Fatalf("first registration returned %d old sessions", len(old))
+	}
+	old := h.replaceNotification(second)
+	if len(old) != 1 || old[0] != first {
+		t.Fatalf("second registration returned %#v", old)
+	}
+	sessions := h.notificationSessions("alice@example.com")
+	if len(sessions) != 1 || sessions[0] != second {
+		t.Fatalf("registered sessions %#v", sessions)
+	}
+}
