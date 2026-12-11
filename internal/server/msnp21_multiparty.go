@@ -19,8 +19,9 @@ type multiparty struct {
 }
 
 type multipartyDeparture struct {
-	groupID string
-	email   string
+	groupID        string
+	email          string
+	closedInvitees []string
 }
 
 type multipartyRosterUser struct {
@@ -190,19 +191,31 @@ func multipartyHasAcceptedMember(group *multiparty) bool {
 	return false
 }
 
-func (h *hub) removeMultipartyMember(groupID, email string) bool {
+func multipartyPendingMembers(group *multiparty) []string {
+	pending := make([]string, 0)
+	for email, state := range group.members {
+		if state == multipartyStatePending {
+			pending = append(pending, email)
+		}
+	}
+	sort.Strings(pending)
+	return pending
+}
+
+func (h *hub) removeMultipartyMember(groupID, email string) (removed bool, closedInvitees []string) {
 	email = NormalizeEmail(email)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	group := h.multiparties[groupID]
 	if group == nil || group.members[email] != multipartyStateAccepted {
-		return false
+		return false, nil
 	}
 	delete(group.members, email)
 	if len(group.members) == 0 || (group.activated && !multipartyHasAcceptedMember(group)) {
+		closedInvitees = multipartyPendingMembers(group)
 		delete(h.multiparties, groupID)
 	}
-	return true
+	return true, closedInvitees
 }
 
 func (h *hub) multipartySnapshot(groupID, email string) (multipartySnapshot, bool) {
@@ -474,12 +487,18 @@ func (n *notificationSession) handleMultipartyDEL(trid string, payload []byte) {
 		return
 	}
 	expectedURI := "/circle/roster(IM)/user(1:" + NormalizeEmail(n.user.Email) + ")"
-	if inner["uri"] != expectedURI || !n.server.hub.removeMultipartyMember(groupID, n.user.Email) {
+	if inner["uri"] != expectedURI {
+		n.send("201", trid)
+		return
+	}
+	removed, closedInvitees := n.server.hub.removeMultipartyMember(groupID, n.user.Email)
+	if !removed {
 		n.send("201", trid)
 		return
 	}
 	n.sendPayload("DEL", []string{trid, "OK"}, []byte{})
 	n.server.hub.broadcastMultipartyUserLeft(groupID, n.user.Email, n.server.hub.notificationSessions(n.user.Email))
+	n.server.hub.broadcastMultipartyGroupClosed(groupID, closedInvitees)
 }
 
 func (h *hub) broadcastMultipartyUserJoined(groupID, email string) {
@@ -506,6 +525,19 @@ func (h *hub) broadcastMultipartyUserLeft(groupID, email string, extraSessions [
 		seen[session] = true
 		to := "1:" + NormalizeEmail(session.user.Email)
 		session.sendPayload("NFY", []string{"DEL"}, msnp21CircleNFYPayload(to, from, uri, "Partial", "application/circles+xml", nil))
+	}
+}
+
+func (h *hub) broadcastMultipartyGroupClosed(groupID string, invitees []string) {
+	from := multipartyAddress(groupID)
+	for _, email := range invitees {
+		for _, session := range h.notificationSessions(email) {
+			if session.dialect < 21 {
+				continue
+			}
+			to := "1:" + NormalizeEmail(email)
+			session.sendPayload("NFY", []string{"DEL"}, msnp21CircleNFYPayload(to, from, "/circle", "Partial", "application/circles+xml", nil))
+		}
 	}
 }
 

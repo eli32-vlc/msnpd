@@ -91,11 +91,13 @@ func (h *hub) removeNotification(ns *notificationSession) {
 				continue
 			}
 			delete(group.members, email)
-			if state == multipartyStateAccepted {
-				leftMultiparties = append(leftMultiparties, multipartyDeparture{groupID: groupID, email: email})
-			}
+			var closedInvitees []string
 			if len(group.members) == 0 || (group.activated && !multipartyHasAcceptedMember(group)) {
+				closedInvitees = multipartyPendingMembers(group)
 				delete(h.multiparties, groupID)
+			}
+			if state == multipartyStateAccepted {
+				leftMultiparties = append(leftMultiparties, multipartyDeparture{groupID: groupID, email: email, closedInvitees: closedInvitees})
 			}
 		}
 	}
@@ -112,6 +114,7 @@ func (h *hub) removeNotification(ns *notificationSession) {
 	h.mu.Unlock()
 	for _, departure := range leftMultiparties {
 		h.broadcastMultipartyUserLeft(departure.groupID, departure.email, nil)
+		h.broadcastMultipartyGroupClosed(departure.groupID, departure.closedInvitees)
 	}
 	for _, circleID := range leftCircles {
 		if !h.circleHasUser(circleID, email) {
