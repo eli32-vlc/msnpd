@@ -6,7 +6,7 @@ import (
 )
 
 func TestSignedCircleTicketValidation(t *testing.T) {
-	server := &Server{}
+	server := &Server{store: openTestStore(t)}
 	ticket, err := server.signedCircleTicket("alice@example.com")
 	if err != nil {
 		t.Fatal(err)

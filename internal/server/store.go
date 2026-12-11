@@ -63,6 +63,47 @@ type OfflineMessage struct {
 }
 
 const (
+	circleRoleEmpty                = 0
+	circleRoleAdmin                = 1
+	circleRoleAssistantAdmin       = 2
+	circleRoleMember               = 3
+	circleRoleStatePendingOutbound = 4
+
+	circleStateEmpty           = 0
+	circleStateWaitingResponse = 1
+	circleStateLeft            = 2
+	circleStateAccepted        = 3
+	circleStateRejected        = 4
+)
+
+type Circle struct {
+	ID               string
+	Name             string
+	OwnerEmail       string
+	OwnerFriendly    string
+	MembershipAccess int
+	PSM              string
+	CurrentMedia     string
+	CreatedAt        time.Time
+}
+
+type CircleMembership struct {
+	CircleID      string
+	Email         string
+	Role          int
+	State         int
+	Blocking      bool
+	InviterEmail  string
+	InviterName   string
+	InviteMessage string
+}
+
+type UserCircle struct {
+	Circle     Circle
+	Membership CircleMembership
+}
+
+const (
 	tokenDomainMessenger      = "messenger.msn.com"
 	tokenDomainMessengerClear = "messengerclear.live.com"
 	tokenDomainContacts       = "contacts.msn.com"
@@ -152,6 +193,28 @@ func (s *Store) migrate() error {
 			read_state INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS offline_messages_recipient ON offline_messages(recipient_email, sent_at)`,
+		`CREATE TABLE IF NOT EXISTS circles (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			owner_friendly TEXT NOT NULL,
+			membership_access INTEGER NOT NULL,
+			psm TEXT NOT NULL DEFAULT '',
+			current_media TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS circle_memberships (
+			circle_id TEXT NOT NULL REFERENCES circles(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role INTEGER NOT NULL,
+			state INTEGER NOT NULL,
+			blocking INTEGER NOT NULL DEFAULT 0,
+			inviter_email TEXT NOT NULL DEFAULT '',
+			inviter_name TEXT NOT NULL DEFAULT '',
+			invite_message TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (circle_id, user_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS contact_group_memberships (
 			user_id INTEGER NOT NULL,
 			contact_email TEXT NOT NULL COLLATE NOCASE,
@@ -1155,8 +1218,13 @@ func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {
 }
 
 var (
-	ErrOfflineMessageMissing = errors.New("offline message not found")
-	ErrOfflineMailboxFull    = errors.New("offline mailbox full")
+	ErrOfflineMessageMissing  = errors.New("offline message not found")
+	ErrOfflineMailboxFull     = errors.New("offline mailbox full")
+	ErrCircleNotFound         = errors.New("circle not found")
+	ErrCircleMemberMissing    = errors.New("circle member not found")
+	ErrCircleMemberExists     = errors.New("circle member already exists")
+	ErrCircleInviteInvalid    = errors.New("circle invite is not valid")
+	ErrCirclePermissionDenied = errors.New("circle permission denied")
 )
 
 const (
@@ -1403,6 +1471,329 @@ func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 		contacts = append(contacts, c)
 	}
 	return contacts, rows.Err()
+}
+
+func normalizeCircleID(id string) string {
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+func circleGUID(id string) string {
+	return "00000000-0000-0000-0009-" + normalizeCircleID(id)
+}
+
+func validCircleID(id string) bool {
+	if len(id) != 12 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func (s *Store) CreateCircle(ownerEmail, name, ownerFriendly string, membershipAccess int) (*Circle, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var id string
+	for range 8 {
+		buf := make([]byte, 6)
+		if _, err := rand.Read(buf); err != nil {
+			return nil, err
+		}
+		candidate := hex.EncodeToString(buf)
+		var exists int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM circles WHERE id = ?`, candidate).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists == 0 {
+			id = candidate
+			break
+		}
+	}
+	if id == "" {
+		return nil, errors.New("could not allocate circle id")
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO circles (id, name, owner_user_id, owner_friendly, membership_access, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		id, name, owner.ID, ownerFriendly, membershipAccess, now.Unix(),
+	); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+		id, owner.ID, circleRoleAdmin, circleStateAccepted, now.Unix(),
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Circle{ID: id, Name: name, OwnerEmail: owner.Email, OwnerFriendly: ownerFriendly, MembershipAccess: membershipAccess, CreatedAt: now}, nil
+}
+
+func scanCircle(row *sql.Row) (*Circle, error) {
+	circle := &Circle{}
+	var createdAt int64
+	err := row.Scan(&circle.ID, &circle.Name, &circle.OwnerEmail, &circle.OwnerFriendly, &circle.MembershipAccess, &circle.PSM, &circle.CurrentMedia, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCircleNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	circle.CreatedAt = time.Unix(createdAt, 0)
+	return circle, nil
+}
+
+const circleSelect = `SELECT c.id, c.name, u.email, c.owner_friendly, c.membership_access, c.psm, c.current_media, c.created_at FROM circles c JOIN users u ON u.id = c.owner_user_id`
+
+func (s *Store) Circle(id string) (*Circle, error) {
+	return scanCircle(s.db.QueryRow(circleSelect+` WHERE c.id = ?`, normalizeCircleID(id)))
+}
+
+func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, error) {
+	row := s.db.QueryRow(
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
+		 WHERE m.circle_id = ? AND u.email = ?`,
+		normalizeCircleID(circleID), NormalizeEmail(email),
+	)
+	membership := &CircleMembership{}
+	var blocking int
+	err := row.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrCircleMemberMissing
+	}
+	if err != nil {
+		return nil, err
+	}
+	membership.Blocking = blocking != 0
+	return membership, nil
+}
+
+func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
+	rows, err := s.db.Query(
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
+		 WHERE m.circle_id = ? ORDER BY u.email`,
+		normalizeCircleID(circleID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var memberships []CircleMembership
+	for rows.Next() {
+		var membership CircleMembership
+		var blocking int
+		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage); err != nil {
+			return nil, err
+		}
+		membership.Blocking = blocking != 0
+		memberships = append(memberships, membership)
+	}
+	return memberships, rows.Err()
+}
+
+func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
+	rows, err := s.db.Query(
+		`SELECT c.id, c.name, owner.email, c.owner_friendly, c.membership_access, c.psm, c.current_media, c.created_at,
+		        m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		 FROM circle_memberships m
+		 JOIN circles c ON c.id = m.circle_id
+		 JOIN users member ON member.id = m.user_id
+		 JOIN users owner ON owner.id = c.owner_user_id
+		 WHERE member.email = ? ORDER BY c.created_at, c.id`,
+		NormalizeEmail(email),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UserCircle
+	for rows.Next() {
+		var userCircle UserCircle
+		var createdAt int64
+		var blocking int
+		membership := &userCircle.Membership
+		if err := rows.Scan(&userCircle.Circle.ID, &userCircle.Circle.Name, &userCircle.Circle.OwnerEmail, &userCircle.Circle.OwnerFriendly, &userCircle.Circle.MembershipAccess, &userCircle.Circle.PSM, &userCircle.Circle.CurrentMedia, &createdAt, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage); err != nil {
+			return nil, err
+		}
+		userCircle.Circle.CreatedAt = time.Unix(createdAt, 0)
+		membership.CircleID = userCircle.Circle.ID
+		membership.Email = NormalizeEmail(email)
+		membership.Blocking = blocking != 0
+		out = append(out, userCircle)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddCircleMember(circleID, email string) error {
+	circleID = normalizeCircleID(circleID)
+	if _, err := s.Circle(circleID); err != nil {
+		return err
+	}
+	user, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	result, err := s.db.Exec(
+		`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+		circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberExists
+	}
+	return nil
+}
+
+func (s *Store) ResetCircleMembership(circleID, email string) error {
+	result, err := s.db.Exec(
+		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+		circleRoleEmpty, circleStateEmpty, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberMissing
+	}
+	return nil
+}
+
+func (s *Store) UserByUUID(uuid string) (*User, error) {
+	rows, err := s.db.Query(`SELECT email FROM users`)
+	if err != nil {
+		return nil, err
+	}
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		emails = append(emails, email)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, email := range emails {
+		if strings.EqualFold(userUUID(email), uuid) {
+			return s.GetUser(email)
+		}
+	}
+	return nil, ErrUserNotFound
+}
+
+func (s *Store) InviteCircleMember(circleID, inviterEmail, targetEmail, inviteMessage string) error {
+	circleID = normalizeCircleID(circleID)
+	inviter, err := s.CircleMembership(circleID, inviterEmail)
+	if err != nil {
+		return err
+	}
+	if inviter.Role != circleRoleAdmin && inviter.Role != circleRoleAssistantAdmin {
+		return ErrCirclePermissionDenied
+	}
+	membership, err := s.CircleMembership(circleID, targetEmail)
+	if err != nil {
+		return err
+	}
+	if membership.State != circleStateEmpty && membership.State != circleStateRejected {
+		return ErrCircleInviteInvalid
+	}
+	inviterUser, err := s.GetUser(inviterEmail)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.Exec(
+		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = ?, inviter_name = ?, invite_message = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+		circleRoleStatePendingOutbound, circleStateWaitingResponse, inviterUser.Email, inviterUser.DisplayName, inviteMessage, time.Now().Unix(), circleID, NormalizeEmail(targetEmail),
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberMissing
+	}
+	return nil
+}
+
+func (s *Store) AcceptCircleInvite(circleID, email string) error {
+	return s.finishCircleInvite(circleID, email, circleStateAccepted)
+}
+
+func (s *Store) DeclineCircleInvite(circleID, email string) error {
+	return s.finishCircleInvite(circleID, email, circleStateRejected)
+}
+
+func (s *Store) finishCircleInvite(circleID, email string, state int) error {
+	membership, err := s.CircleMembership(circleID, email)
+	if err != nil {
+		return err
+	}
+	if membership.Role != circleRoleStatePendingOutbound || membership.State != circleStateWaitingResponse {
+		return ErrCircleInviteInvalid
+	}
+	result, err := s.db.Exec(
+		`UPDATE circle_memberships SET role = ?, state = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+		circleRoleMember, state, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberMissing
+	}
+	return nil
+}
+
+func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking bool) error {
+	result, err := s.db.Exec(
+		`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+		boolInt(blocking), time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
+	)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrCircleMemberMissing
+	}
+	return nil
 }
 
 func (s *Store) ContactFlags(ownerEmail, targetEmail string) (Contact, error) {

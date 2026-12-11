@@ -3007,3 +3007,203 @@ func TestSOAPMembershipMutations(t *testing.T) {
 		t.Fatalf("block member after DeleteMember: %#v %v", flags, err)
 	}
 }
+
+func fetchCircleTicket(t *testing.T, cfg Config, contactsToken string) (string, string) {
+	t.Helper()
+	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", contactsToken, `<abView>MessengerClient8</abView><extendedContent>CircleResult</extendedContent>`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("ABFindContactsPaged status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	root, err := parseXMLTree(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return xmlText(xmlFind(root, "CircleTicket")), string(data)
+}
+
+func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+
+	createBody := `<Domain>1</Domain><HostedDomain>live.com</HostedDomain><Type>2</Type><IsPresenceEnabled>true</IsPresenceEnabled><MembershipAccess>0</MembershipAccess><DisplayName>Circle One</DisplayName><PublicDisplayName>Alice</PublicDisplayName>`
+	created := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "CreateCircle", aliceTokens[tokenDomainContacts], createBody)
+	defer created.Body.Close()
+	if created.StatusCode != http.StatusOK {
+		t.Fatalf("CreateCircle status %d", created.StatusCode)
+	}
+	createdData, err := io.ReadAll(created.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, createdData)
+	createdXML, err := parseXMLTree(createdData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guid := xmlText(xmlFind(createdXML, "Id"))
+	if len(guid) != len("00000000-0000-0000-0009-")+12 || !strings.HasPrefix(guid, "00000000-0000-0000-0009-") {
+		t.Fatalf("unexpected circle id %q", guid)
+	}
+	circleID := guid[len(guid)-12:]
+	createContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "CreateContact", aliceTokens[tokenDomainContacts], `<ABId>`+guid+`</ABId><Email>bob@example.com</Email>`)
+	createContactData, err := io.ReadAll(createContact.Body)
+	createContact.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if createContact.StatusCode != http.StatusOK {
+		t.Fatalf("circle CreateContact status %d: %s", createContact.StatusCode, createContactData)
+	}
+	assertSOAPXMLWellFormed(t, createContactData)
+	inviteBody := `<ABId>` + guid + `</ABId><contactId>` + userUUID("bob@example.com") + `</contactId><connection>true</connection><relationshipType>5</relationshipType><relationshipRole>3</relationshipRole><action>1</action><annotations><Annotation><Name>MSN.IM.InviteMessage</Name><Value>join</Value></Annotation></annotations>`
+	invite := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ManageWLConnection", aliceTokens[tokenDomainContacts], inviteBody)
+	inviteData, err := io.ReadAll(invite.Body)
+	invite.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if invite.StatusCode != http.StatusOK {
+		t.Fatalf("circle invite status %d: %s", invite.StatusCode, inviteData)
+	}
+	assertSOAPXMLWellFormed(t, inviteData)
+	acceptBody := `<ABId>00000000-0000-0000-0000-000000000000</ABId><contactId>` + guid + `</contactId><connection>true</connection><relationshipType>5</relationshipType><relationshipRole>0</relationshipRole><action>1</action>`
+	accept := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ManageWLConnection", bobTokens[tokenDomainContacts], acceptBody)
+	acceptData, err := io.ReadAll(accept.Body)
+	accept.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if accept.StatusCode != http.StatusOK {
+		t.Fatalf("circle accept status %d: %s", accept.StatusCode, acceptData)
+	}
+	assertSOAPXMLWellFormed(t, acceptData)
+
+	circleAB := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", aliceTokens[tokenDomainContacts], `<abId>`+guid+`</abId><abView>MessengerClient8</abView><extendedContent>AB</extendedContent>`)
+	circleABData, err := io.ReadAll(circleAB.Body)
+	circleAB.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if circleAB.StatusCode != http.StatusOK {
+		t.Fatalf("circle ABFindContactsPaged status %d: %s", circleAB.StatusCode, circleABData)
+	}
+	assertSOAPXMLWellFormed(t, circleABData)
+	for _, want := range []string{`<contactId>` + userUUID("alice@example.com") + `</contactId>`, `<contactId>` + userUUID("bob@example.com") + `</contactId>`, `<contactType>Me</contactType>`, `<AddressBookType>Circle</AddressBookType>`} {
+		if !strings.Contains(string(circleABData), want) {
+			t.Fatalf("circle address book missing %q:\n%s", want, circleABData)
+		}
+	}
+
+	aliceTicket, aliceCircleResult := fetchCircleTicket(t, cfg, aliceTokens[tokenDomainContacts])
+	bobTicket, _ := fetchCircleTicket(t, cfg, bobTokens[tokenDomainContacts])
+	if !strings.Contains(aliceCircleResult, "<CircleInverseInfo>") || !strings.Contains(aliceCircleResult, "<DisplayName>Circle One</DisplayName>") || !strings.Contains(aliceCircleResult, "<Role>Admin</Role><State>Accepted</State>") || !strings.Contains(aliceCircleResult, "<contactType>Circle</contactType>") || !strings.Contains(aliceCircleResult, strings.ToUpper(guid)+"@hotmail.com") {
+		t.Fatalf("circle inverse info missing:\n%s", aliceCircleResult)
+	}
+	for email, ticket := range map[string]string{"alice": aliceTicket, "bob": bobTicket} {
+		signed, err := parseUTF16DeclaredXML([]byte(ticket))
+		if err != nil {
+			t.Fatalf("%s signed ticket XML: %v", email, err)
+		}
+		data, err := base64.StdEncoding.DecodeString(xmlText(xmlChild(signed, "Data")))
+		if err != nil {
+			t.Fatalf("%s signed ticket data: %v", email, err)
+		}
+		if !strings.Contains(string(data), `<Circle Id="`+guid+`" HostedDomain="live.com" />`) {
+			t.Fatalf("%s ticket does not include circle %s: %s", email, guid, data)
+		}
+	}
+
+	alice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", aliceTokens[tokenDomainMessengerClear], aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+	alice.expect("MSG")
+	alice.expect("UBX")
+	alice.send("CHG", "5", "NLN", "2788999228:48")
+	alice.expect("CHG")
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer bob.conn.Close()
+	bob.expect("MSG")
+	bob.expect("UBX")
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+
+	for _, login := range []struct {
+		client *testClient
+		ticket string
+		email  string
+	}{
+		{alice, aliceTicket, "alice@example.com"},
+		{bob, bobTicket, "bob@example.com"},
+	} {
+		login.client.send("USR", "7", "SHA", "A", base64.StdEncoding.EncodeToString([]byte(login.ticket)))
+		ok := login.client.expect("USR")
+		if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != login.email {
+			t.Fatalf("unexpected SHA response for %s: %#v", login.email, ok.Args)
+		}
+		bootstrap := login.client.expect("NFY")
+		bootstrapText := string(bootstrap.Payload)
+		if len(bootstrap.Args) != 1 || bootstrap.Args[0] != "PUT" || !strings.Contains(bootstrapText, "From: 9:"+guid+"@live.com") || !strings.Contains(bootstrapText, "Content-Length: 0") {
+			t.Fatalf("unexpected circle bootstrap NFY for %s: %#v %q", login.email, bootstrap.Args, bootstrapText)
+		}
+	}
+
+	adlPayload := []byte(`<ml><d n="live.com"><c n="` + circleID + `" l="1" t="9"/></d></ml>`)
+	alice.sendPayload("ADL", []string{"8"}, adlPayload)
+	if ok := alice.expect("ADL"); len(ok.Args) != 2 || ok.Args[0] != "8" || ok.Args[1] != "OK" {
+		t.Fatalf("unexpected circle ADL response %#v", ok.Args)
+	}
+	props := alice.expect("NFY")
+	if !strings.Contains(string(props.Payload), "<MFN>Circle One</MFN>") || !strings.Contains(string(props.Payload), `Uri: /circle`) {
+		t.Fatalf("unexpected circle props NFY %q", props.Payload)
+	}
+	roster := alice.expect("NFY")
+	if !strings.Contains(string(roster.Payload), "<roster><id>IM</id>") || !strings.Contains(string(roster.Payload), "<id>1:alice@example.com</id>") {
+		t.Fatalf("unexpected initial circle roster NFY %q", roster.Payload)
+	}
+
+	bob.sendPayload("ADL", []string{"8"}, adlPayload)
+	bob.expect("ADL")
+	bob.expect("NFY")
+	bobRoster := bob.expect("NFY")
+	for _, want := range []string{"<id>1:alice@example.com</id>", "<id>1:bob@example.com</id>"} {
+		if !strings.Contains(string(bobRoster.Payload), want) {
+			t.Fatalf("bob circle roster missing %q: %q", want, bobRoster.Payload)
+		}
+	}
+	joinNLN := alice.expect("NLN")
+	circleAddress := "1:bob@example.com;via=9:" + guid + "@live.com"
+	if len(joinNLN.Args) < 3 || joinNLN.Args[0] != "NLN" || joinNLN.Args[1] != circleAddress || joinNLN.Args[2] != "Bob" {
+		t.Fatalf("unexpected circle join NLN %#v", joinNLN.Args)
+	}
+	updatedRoster := alice.expect("NFY")
+	if !strings.Contains(string(updatedRoster.Payload), "<id>1:bob@example.com</id>") {
+		t.Fatalf("alice roster update missing bob: %q", updatedRoster.Payload)
+	}
+
+	bob.send("CHG", "9", "BSY", "2788999228:48")
+	bob.expect("CHG")
+	presence := alice.expect("NLN")
+	if len(presence.Args) < 3 || presence.Args[0] != "BSY" || presence.Args[1] != circleAddress {
+		t.Fatalf("unexpected circle presence update %#v", presence.Args)
+	}
+
+	bob.conn.Close()
+	offline := alice.expect("FLN")
+	if len(offline.Args) != 2 || offline.Args[0] != circleAddress || offline.Args[1] != "0:0" {
+		t.Fatalf("unexpected circle offline FLN %#v", offline.Args)
+	}
+}

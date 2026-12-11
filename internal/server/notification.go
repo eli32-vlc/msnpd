@@ -475,6 +475,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		}
 		n.circleAuthenticated = true
 		n.send("USR", trid, "OK", n.user.Email, "1", "0")
+		n.sendCircleBootstraps()
 		return true
 	case "I":
 		if len(args) < 3 {

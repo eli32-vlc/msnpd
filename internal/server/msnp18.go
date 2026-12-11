@@ -28,13 +28,23 @@ func (s *Server) circleTicketKey() (*rsa.PrivateKey, error) {
 }
 
 // The legacy ticket format declares UTF-16 even though MSNP18 clients carry it as UTF-8 XML text.
-func circleTicketData(email string) []byte {
-	ticket := `<?xml version="1.0" encoding="utf-16"?>
-<Ticket xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+func circleTicketData(email string, circleIDs []string) []byte {
+	var ticket strings.Builder
+	ticket.WriteString(`<?xml version="1.0" encoding="utf-16"?>
+<Ticket xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">`)
+	for _, circleID := range circleIDs {
+		ticket.WriteString(`
+  <Circle Id="`)
+		ticket.WriteString(circleGUID(circleID))
+		ticket.WriteString(`" HostedDomain="live.com" />`)
+	}
+	ticket.WriteString(`
   <TS>0000-01-01T00:00:00</TS>
-  <CID>` + deterministicCID(email) + `</CID>
-</Ticket>`
-	return []byte(strings.ReplaceAll(ticket, "\n", "\r\n"))
+  <CID>`)
+	ticket.WriteString(deterministicCID(email))
+	ticket.WriteString(`</CID>
+</Ticket>`)
+	return []byte(strings.ReplaceAll(ticket.String(), "\n", "\r\n"))
 }
 
 // MSNP18 CircleTickets use the legacy RSA-SHA1 signature format.
@@ -43,7 +53,17 @@ func (s *Server) signedCircleTicket(email string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data := circleTicketData(email)
+	userCircles, err := s.store.CirclesForUser(email)
+	if err != nil {
+		return "", err
+	}
+	circleIDs := make([]string, 0, len(userCircles))
+	for _, userCircle := range userCircles {
+		if userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse {
+			circleIDs = append(circleIDs, userCircle.Circle.ID)
+		}
+	}
+	data := circleTicketData(email, circleIDs)
 	digest := sha1.Sum(data)
 	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA1, digest[:])
 	if err != nil {

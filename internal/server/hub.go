@@ -26,6 +26,7 @@ type hub struct {
 	userUUXPending        map[string]bool
 	chats                 map[uint64]*chat
 	tokens                map[string]chatToken
+	circleSessions        map[string]map[*notificationSession]struct{}
 	nextChatID            atomic.Uint64
 	nextNotificationOrder uint64
 }
@@ -54,6 +55,7 @@ func newHub(store *Store) *hub {
 		userUUXPending: make(map[string]bool),
 		chats:          make(map[uint64]*chat),
 		tokens:         make(map[string]chatToken),
+		circleSessions: make(map[string]map[*notificationSession]struct{}),
 	}
 	h.nextChatID.Store(100000000)
 	return h
@@ -62,6 +64,7 @@ func newHub(store *Store) *hub {
 func (h *hub) removeNotification(ns *notificationSession) {
 	email := NormalizeEmail(ns.user.Email)
 	beforeStatus, beforeSession, _ := h.presenceSession(email)
+	leftCircles := make([]string, 0)
 	h.mu.Lock()
 	if sessions := h.notifications[email]; sessions != nil {
 		delete(sessions, ns)
@@ -71,7 +74,23 @@ func (h *hub) removeNotification(ns *notificationSession) {
 			delete(h.userUUXPending, email)
 		}
 	}
+	for circleID, sessions := range h.circleSessions {
+		if _, ok := sessions[ns]; !ok {
+			continue
+		}
+		delete(sessions, ns)
+		leftCircles = append(leftCircles, circleID)
+		if len(sessions) == 0 {
+			delete(h.circleSessions, circleID)
+		}
+	}
 	h.mu.Unlock()
+	for _, circleID := range leftCircles {
+		if !h.circleHasUser(circleID, email) {
+			h.broadcastCirclePresence(circleID, email)
+		}
+		h.broadcastCircleRoster(circleID)
+	}
 	afterStatus, afterSession, afterOnline := h.presenceSession(email)
 	if !afterOnline || beforeSession != afterSession || beforeStatus != afterStatus {
 		h.broadcastPresence(email)
@@ -283,6 +302,158 @@ func appendPresenceDetails(args []string, viewerDialect int, observed *notificat
 	return args
 }
 
+func (h *hub) circleIDsForJoinedUser(email string) []string {
+	email = NormalizeEmail(email)
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var circleIDs []string
+	for circleID, sessions := range h.circleSessions {
+		for session := range sessions {
+			if session.user != nil && NormalizeEmail(session.user.Email) == email {
+				circleIDs = append(circleIDs, circleID)
+				break
+			}
+		}
+	}
+	sort.Strings(circleIDs)
+	return circleIDs
+}
+
+func (h *hub) circleSessionsCopy(circleID string) []*notificationSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	sessions := h.circleSessions[normalizeCircleID(circleID)]
+	out := make([]*notificationSession, 0, len(sessions))
+	for session := range sessions {
+		out = append(out, session)
+	}
+	return out
+}
+
+func (h *hub) circleHasUser(circleID, email string) bool {
+	email = NormalizeEmail(email)
+	for _, session := range h.circleSessionsCopy(circleID) {
+		if session.user != nil && NormalizeEmail(session.user.Email) == email {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hub) joinCircle(circleID string, ns *notificationSession) {
+	circleID = normalizeCircleID(circleID)
+	h.mu.Lock()
+	if h.circleSessions[circleID] == nil {
+		h.circleSessions[circleID] = make(map[*notificationSession]struct{})
+	}
+	alreadyJoined := false
+	if _, ok := h.circleSessions[circleID][ns]; ok {
+		alreadyJoined = true
+	} else {
+		h.circleSessions[circleID][ns] = struct{}{}
+	}
+	h.mu.Unlock()
+	if alreadyJoined || ns.user == nil {
+		return
+	}
+	status, _, online := h.presenceSession(ns.user.Email)
+	if online && visibleStatus(status) && !h.circleHasOtherUserSession(circleID, ns.user.Email, ns) {
+		h.broadcastCirclePresence(circleID, ns.user.Email)
+	}
+	h.sendCircleProps(circleID, ns)
+	h.broadcastCircleRoster(circleID)
+}
+
+func (h *hub) circleHasOtherUserSession(circleID, email string, except *notificationSession) bool {
+	email = NormalizeEmail(email)
+	for _, session := range h.circleSessionsCopy(circleID) {
+		if session != except && session.user != nil && NormalizeEmail(session.user.Email) == email {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *hub) leaveCircle(circleID string, ns *notificationSession) {
+	circleID = normalizeCircleID(circleID)
+	email := ""
+	if ns.user != nil {
+		email = ns.user.Email
+	}
+	removed := false
+	h.mu.Lock()
+	if sessions := h.circleSessions[circleID]; sessions != nil {
+		if _, ok := sessions[ns]; ok {
+			delete(sessions, ns)
+			removed = true
+		}
+		if len(sessions) == 0 {
+			delete(h.circleSessions, circleID)
+		}
+	}
+	h.mu.Unlock()
+	if !removed || email == "" {
+		return
+	}
+	if !h.circleHasUser(circleID, email) {
+		h.broadcastCirclePresence(circleID, email)
+	}
+	h.broadcastCircleRoster(circleID)
+}
+
+func circlePresenceAddress(circleID, email string) string {
+	return "1:" + NormalizeEmail(email) + ";via=9:" + circleGUID(circleID) + "@live.com"
+}
+
+func circleFLNArgs(circleID, email string, dialect int) []string {
+	args := []string{circlePresenceAddress(circleID, email)}
+	if dialect >= 14 {
+		capabilities := "0"
+		if dialect >= 16 {
+			capabilities = "0:0"
+		}
+		args = append(args, capabilities)
+	}
+	return args
+}
+
+func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
+	changedEmail = NormalizeEmail(changedEmail)
+	if !h.circleHasUser(circleID, changedEmail) {
+		for _, viewer := range h.circleSessionsCopy(circleID) {
+			viewer.send("FLN", circleFLNArgs(circleID, changedEmail, viewer.dialect)...)
+		}
+		return
+	}
+	status, observed, online := h.presenceSession(changedEmail)
+	changedUser, err := h.store.GetUser(changedEmail)
+	if err != nil {
+		return
+	}
+	for _, viewer := range h.circleSessionsCopy(circleID) {
+		if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
+			continue
+		}
+		if online && visibleStatus(status) {
+			args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
+			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			if viewer.dialect >= 11 && observed != nil {
+				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
+					viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
+				}
+			}
+		} else {
+			viewer.send("FLN", circleFLNArgs(circleID, changedEmail, viewer.dialect)...)
+		}
+	}
+}
+
+func (h *hub) broadcastCircleRoster(circleID string) {
+	for _, viewer := range h.circleSessionsCopy(circleID) {
+		h.sendCircleRoster(circleID, viewer)
+	}
+}
+
 func (h *hub) broadcastPresence(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
 	status, observed, online := h.presenceSession(changedEmail)
@@ -320,6 +491,10 @@ func (h *hub) broadcastPresence(changedEmail string) {
 		} else {
 			sendFLN(viewer, changedUser.Email)
 		}
+	}
+	for _, userCircle := range h.circleIDsForJoinedUser(changedEmail) {
+		h.broadcastCirclePresence(userCircle, changedEmail)
+		h.broadcastCircleRoster(userCircle)
 	}
 }
 
