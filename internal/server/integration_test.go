@@ -1453,6 +1453,17 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 		t.Fatalf("cookie-authenticated ABFindAll status %d", cookieResponse.StatusCode)
 	}
 
+	delta := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, `<abId>00000000-0000-0000-0000-000000000000</abId><deltasOnly>true</deltasOnly>`)
+	defer delta.Body.Close()
+	deltaBody, err := io.ReadAll(delta.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, deltaBody)
+	if !strings.Contains(string(deltaBody), "<errorcode xmlns=\"http://www.msn.com/webservices/AddressBook\">FullSyncRequired</errorcode>") {
+		t.Fatalf("delta request missing FullSyncRequired fault:\n%s", deltaBody)
+	}
+
 	bad := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "bad-token", `<abId>00000000-0000-0000-0000-000000000000</abId>`)
 	defer bad.Body.Close()
 	if bad.StatusCode != http.StatusForbidden {

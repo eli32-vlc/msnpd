@@ -129,7 +129,7 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		return
 	}
 	if info.deltasOnly {
-		writeSOAPFault(w, "Full sync required")
+		writeSOAPFullSyncFault(w, info.action)
 		return
 	}
 	var response string
@@ -157,6 +157,13 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(response))
+}
+
+func writeSOAPFullSyncFault(w http.ResponseWriter, action string) {
+	message := "Full sync required.  Details: Delta syncs disabled."
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body><soap:Fault><faultcode>soap:Client</faultcode><faultstring>%s</faultstring><faultactor>http://www.msn.com/webservices/AddressBook/%s</faultactor><detail><errorcode xmlns="http://www.msn.com/webservices/AddressBook">FullSyncRequired</errorcode><errorstring xmlns="http://www.msn.com/webservices/AddressBook">%s</errorstring><machineName xmlns="http://www.msn.com/webservices/AddressBook">msnpd</machineName><additionalDetails><originalExceptionErrorMessage>%s</originalExceptionErrorMessage></additionalDetails></detail></soap:Fault></soap:Body></soap:Envelope>`, xmlEscape(message), xmlEscape(action), xmlEscape(message), xmlEscape(message))
 }
 
 func writeSOAPFault(w http.ResponseWriter, message string) {
