@@ -153,23 +153,34 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 		writeRSTAuthFailure(w, now)
 		return
 	}
-	token, err := s.store.CreateAuthToken(user.Email, 24*time.Hour)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+	includeBinarySecret := false
+	for _, domain := range domains {
+		if domain == "messengerclear.live.com" {
+			includeBinarySecret = true
+			break
+		}
 	}
 	secretBytes := make([]byte, 24)
 	if _, err := rand.Read(secretBytes); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
+	storedBinarySecret := ""
+	if includeBinarySecret {
+		storedBinarySecret = binarySecret
+	}
 	cipherBytes := make([]byte, 384)
 	if _, err := rand.Read(cipherBytes); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
 	cipherValue := base64.StdEncoding.EncodeToString(cipherBytes)
+	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, storedBinarySecret)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	expiry := time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

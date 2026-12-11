@@ -16,12 +16,13 @@
 | MSNP12 | Network IDs in synchronized contacts, `LKP`, and switchboard capabilities |
 | MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, and SOAP address-book synchronization/mutations |
 | MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and local `FQY` responses |
+| MSNP15 | SSO/RST proof-key authentication, MSNP15 challenge keys, and Windows Live Messenger 8.1 version responses |
 | Accounts | SQLite storage, legacy salted MD5 authentication |
 | Contacts | FL, AL, BL, and RL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
 | Messaging | Switchboard invitations and text message relay |
 | Configuration | `config.yaml` |
-| MSNP15 through MSNP21 | Planned |
+| MSNP16 through MSNP21 | Planned |
 
 MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, the server-side Pending List, and offline-message services are not implemented yet.
 
@@ -72,8 +73,8 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP14, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, and notification relay, open switchboard sessions, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP15, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, and notification relay, open switchboard sessions, and relay messages.
 
 ## Security
 
-MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 through MSNP12 use Passport authentication, which sends the password to the configured authentication endpoint before the server returns a short-lived token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.
+MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 through MSNP14 use Passport authentication, while MSNP15 uses SOAP/RST SSO with proof-key validation; both send the password to the configured authentication endpoint before the server returns a token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.

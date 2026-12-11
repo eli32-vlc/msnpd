@@ -104,7 +104,8 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS auth_tokens (
 			token TEXT PRIMARY KEY,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-			expires_at INTEGER NOT NULL
+			expires_at INTEGER NOT NULL,
+			binary_secret TEXT
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_properties (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -134,7 +135,36 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	return nil
+	return s.ensureAuthTokenBinarySecret()
+}
+
+func (s *Store) ensureAuthTokenBinarySecret() error {
+	rows, err := s.db.Query(`PRAGMA table_info(auth_tokens)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasColumn := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "binary_secret" {
+			hasColumn = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasColumn {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE auth_tokens ADD COLUMN binary_secret TEXT`)
+	return err
 }
 
 func NormalizeEmail(email string) string {
@@ -254,6 +284,10 @@ func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
 }
 
 func (s *Store) CreateAuthToken(email string, lifetime time.Duration) (string, error) {
+	return s.CreateAuthTokenWithSecret(email, lifetime, "")
+}
+
+func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, binarySecret string) (string, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
 		return "", err
@@ -263,8 +297,8 @@ func (s *Store) CreateAuthToken(email string, lifetime time.Duration) (string, e
 		return "", err
 	}
 	_, err = s.db.Exec(
-		`INSERT INTO auth_tokens (token, user_id, expires_at) VALUES (?, ?, ?)`,
-		token, u.ID, time.Now().Add(lifetime).Unix(),
+		`INSERT INTO auth_tokens (token, user_id, expires_at, binary_secret) VALUES (?, ?, ?, NULLIF(?, ''))`,
+		token, u.ID, time.Now().Add(lifetime).Unix(), binarySecret,
 	)
 	return token, err
 }
@@ -291,25 +325,36 @@ func (s *Store) AuthenticateTokenIdentity(token string) (*User, error) {
 }
 
 func (s *Store) AuthenticateToken(email, token string) (*User, error) {
-	if token == "" {
+	user, binarySecret, err := s.AuthenticateTokenWithSecret(email, token)
+	if err == nil && binarySecret != "" {
 		return nil, errors.New("invalid credentials")
+	}
+	return user, err
+}
+
+func (s *Store) AuthenticateTokenWithSecret(email, token string) (*User, string, error) {
+	if token == "" {
+		return nil, "", errors.New("invalid credentials")
 	}
 	email = NormalizeEmail(email)
 	now := time.Now().Unix()
 	_, _ = s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, now)
-	u, err := scanUser(s.db.QueryRow(
-		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp
+	row := s.db.QueryRow(
+		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp, COALESCE(t.binary_secret, '')
 		 FROM users u JOIN auth_tokens t ON t.user_id = u.id
 		 WHERE u.email = ? AND t.token = ? AND t.expires_at > ?`,
 		email, token, now,
-	))
+	)
+	u := &User{}
+	var binarySecret string
+	err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP, &binarySecret)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, errors.New("invalid credentials")
+		return nil, "", errors.New("invalid credentials")
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return u, nil
+	return u, binarySecret, nil
 }
 
 func (s *Store) ListUsers() ([]User, error) {

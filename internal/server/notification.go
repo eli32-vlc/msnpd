@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"math/big"
 	"strconv"
@@ -31,6 +32,7 @@ type notificationSession struct {
 	pendingEmail string
 	registered   bool
 	challenge    string
+	rpsChallenge string
 	authToken    string
 
 	statusMu     sync.RWMutex
@@ -425,7 +427,8 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return false
 	}
 	authType := strings.ToUpper(args[0])
-	if (authType == "MD5" && n.dialect >= 8) || (authType == "TWN" && n.dialect < 8) || (authType != "MD5" && authType != "TWN") {
+	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15)
+	if !validAuthType {
 		n.send("911", trid)
 		return false
 	}
@@ -449,6 +452,18 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			n.send("USR", trid, "TWN", "S", "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1")
 			return true
 		}
+		if authType == "SSO" {
+			challenge, err := newRPSChallenge()
+			if err != nil {
+				return false
+			}
+			n.rpsChallenge = challenge
+			if n.dialect >= 13 {
+				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
+			}
+			n.send("USR", trid, "SSO", "S", "MBI_KEY_OLD", challenge)
+			return true
+		}
 		salt, err := n.server.store.LegacySaltProbe(email)
 		if err != nil {
 			return false
@@ -468,6 +483,18 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		if authType == "TWN" {
 			ticket := passportTicket(args[2])
 			user, err = n.server.store.AuthenticateToken(n.pendingEmail, ticket)
+			if err == nil {
+				n.authToken = ticket
+			}
+		} else if authType == "SSO" {
+			ticket := passportTicket(args[2])
+			var binarySecret string
+			user, binarySecret, err = n.server.store.AuthenticateTokenWithSecret(n.pendingEmail, ticket)
+			challenge := n.rpsChallenge
+			n.rpsChallenge = ""
+			if err == nil && (len(args) < 4 || challenge == "" || binarySecret == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
+				err = errors.New("invalid RPS response")
+			}
 			if err == nil {
 				n.authToken = ticket
 			}
@@ -539,6 +566,8 @@ func (n *notificationSession) sendProfile() {
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL string) {
 	switch {
+	case dialect >= 15:
+		return "8.1.0178", "7.0.0777", "http://download.microsoft.com/download/1/a/4/1a4feb1a-18e0-423a-b898-f697402e4f7f/Install_Messenger.exe"
 	case dialect >= 13:
 		return "8.0.0812", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/9/a/f/9af04d2e-d539-4d98-9216-a598505a1ffd/Install_Messenger.exe"
 	case dialect >= 12:
@@ -599,6 +628,10 @@ var msnp6ChallengeKeys = map[string]string{
 	"PROD0104U6VVM{UJ":    "VK67B}379XYM5}$T",
 	"PROD01065C%ZFN6F":    "O4BG@C7BWLYQX?5G",
 	"PROD0112J1LW7%NB":    "RH96F{PHI8PPX_TJ",
+	"PROD0113H11T8$X_":    "RG@XY*28Q5QHS%Q5",
+	"PROD0114ES4Z%Q5W":    "PK}_A_0N_K%O?A9S",
+	"PROD0118R6%2WYOS":    "YIXPX@5I2P0UT*LK",
+	"PROD0119GSJUC$18":    "ILTXC!4IXB5FB*PX",
 }
 
 func (n *notificationSession) handleQRY(trid, publicKey string, payload []byte) bool {
