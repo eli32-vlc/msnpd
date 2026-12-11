@@ -22,7 +22,7 @@
 | Configuration | `config.yaml` |
 | MSNP14 through MSNP21 | Planned |
 
-MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs. Mutable SOAP actions, delta synchronization, the server-side Pending List, and offline-message services are not implemented yet.
+MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, the server-side Pending List, and offline-message services are not implemented yet.
 
 ## Build
 
@@ -71,7 +71,7 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP13, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, SOAP address-book and membership bootstrap responses, and notification relay, open switchboard sessions, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP13, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, and notification relay, open switchboard sessions, and relay messages.
 
 ## Security
 

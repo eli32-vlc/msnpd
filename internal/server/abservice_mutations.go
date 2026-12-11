@@ -1,0 +1,603 @@
+package server
+
+import (
+	"errors"
+	"strings"
+)
+
+func xmlPath(node *xmlNode, names ...string) *xmlNode {
+	current := node
+	for _, name := range names {
+		current = xmlChild(current, name)
+		if current == nil {
+			return nil
+		}
+	}
+	return current
+}
+
+func renderSOAPActionResponse(host, action, inner string) string {
+	var out strings.Builder
+	writeSOAPHeader(&out, host)
+	if inner == "" {
+		out.WriteString(`<` + action + `Response xmlns="http://www.msn.com/webservices/AddressBook"/>`)
+	} else {
+		out.WriteString(`<` + action + `Response xmlns="http://www.msn.com/webservices/AddressBook"><` + action + `Result>`)
+		out.WriteString(inner)
+		out.WriteString(`</` + action + `Result></` + action + `Response>`)
+	}
+	finishSOAP(&out)
+	return out.String()
+}
+
+func validSOAPABID(info soapRequestInfo) bool {
+	return info.abID == "" || strings.EqualFold(info.abID, zeroABID)
+}
+
+func (s *Server) contactEmailForUUID(user *User, uuidValue string, forwardOnly bool) (string, error) {
+	var contacts []Contact
+	var err error
+	if forwardOnly {
+		contacts, err = s.store.Contacts(user.Email, "FL")
+	} else {
+		contacts, err = s.store.CombinedContacts(user.Email)
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, contact := range contacts {
+		if strings.EqualFold(userUUID(contact.Email), uuidValue) {
+			return contact.Email, nil
+		}
+	}
+	return "", ErrContactMissing
+}
+
+func (s *Server) groupIDForUUID(user *User, uuidValue string) (int, error) {
+	groups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return 0, err
+	}
+	for _, group := range groups {
+		if group.ID == 0 {
+			continue
+		}
+		if strings.EqualFold(groupUUID(user.Email, group.ID), uuidValue) {
+			return group.ID, nil
+		}
+	}
+	return 0, ErrGroupNotFound
+}
+
+func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverseRevision int, added bool) {
+	for _, reverse := range s.hub.notificationSessions(targetEmail) {
+		sendReverseListUpdate(reverse, user, reverseRevision, added)
+	}
+}
+
+func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, add bool) error {
+	wasAllowed, beforeErr := s.store.AllowsContact(user.Email, targetEmail)
+	var err error
+	if add {
+		_, err = s.store.AddContact(user.Email, list, targetEmail, targetEmail)
+	} else {
+		_, err = s.store.RemoveContact(user.Email, list, targetEmail)
+	}
+	if err != nil {
+		return err
+	}
+	allowed, afterErr := s.store.AllowsContact(user.Email, targetEmail)
+	if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+		s.hub.notifyPrivacyPresence(user.Email, targetEmail, allowed)
+	}
+	return nil
+}
+
+func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	contacts := xmlPath(info.actionXML, "contacts")
+	if contacts == nil {
+		return "", errors.New("missing contacts")
+	}
+	type contactAddition struct {
+		email       string
+		displayName string
+	}
+	var additions []contactAddition
+	for _, contactXML := range xmlChildren(contacts, "Contact") {
+		contactInfo := xmlChild(contactXML, "contactInfo")
+		email := NormalizeEmail(xmlText(xmlChild(contactInfo, "passportName")))
+		if email == "" {
+			if number := xmlText(xmlFind(contactInfo, "number")); number != "" {
+				email = NormalizeEmail("tel:" + number)
+			}
+		}
+		if !ValidEmail(email) && !ValidTelephoneAddress(email) {
+			return "", errors.New("invalid contact email")
+		}
+		if !ValidTelephoneAddress(email) {
+			if _, err := s.store.GetUser(email); err != nil {
+				return "", err
+			}
+		}
+		displayName := xmlText(xmlChild(contactInfo, "quickName"))
+		if displayName == "" {
+			displayName = xmlText(xmlChild(contactInfo, "displayName"))
+		}
+		if displayName == "" {
+			displayName = email
+		}
+		additions = append(additions, contactAddition{email: email, displayName: displayName})
+	}
+	if len(additions) == 0 {
+		return "", errors.New("missing contacts")
+	}
+	firstGUID := ""
+	for _, addition := range additions {
+		mutation, err := s.store.AddContact(user.Email, "FL", addition.email, addition.displayName)
+		if err != nil {
+			if errors.Is(err, ErrContactExists) {
+				if firstGUID == "" {
+					firstGUID = userUUID(addition.email)
+				}
+				continue
+			}
+			return "", err
+		}
+		if mutation.ForwardAdded {
+			s.notifyReverseMembership(addition.email, user, mutation.ReverseRevision, true)
+			s.hub.broadcastPresence(addition.email)
+		}
+		if firstGUID == "" {
+			firstGUID = userUUID(addition.email)
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactAdd", `<guid>`+firstGUID+`</guid>`), nil
+}
+
+func (s *Server) handleABContactDelete(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	contacts := xmlPath(info.actionXML, "contacts")
+	if contacts == nil {
+		return "", errors.New("missing contacts")
+	}
+	var emails []string
+	for _, contactXML := range xmlChildren(contacts, "Contact") {
+		email, err := s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+		if err != nil {
+			return "", err
+		}
+		emails = append(emails, email)
+	}
+	for _, email := range emails {
+		mutation, err := s.store.RemoveContact(user.Email, "FL", email)
+		if err != nil {
+			if errors.Is(err, ErrContactMissing) {
+				continue
+			}
+			return "", err
+		}
+		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false)
+		for _, session := range s.hub.notificationSessions(user.Email) {
+			session.send("FLN", email)
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactDelete", ""), nil
+}
+
+func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	contacts := xmlPath(info.actionXML, "contacts")
+	if contacts == nil {
+		return "", errors.New("missing contacts")
+	}
+	type contactUpdate struct {
+		xml   *xmlNode
+		info  *xmlNode
+		email string
+		isMe  bool
+	}
+	var updates []contactUpdate
+	for _, contactXML := range xmlChildren(contacts, "Contact") {
+		contactInfo := xmlChild(contactXML, "contactInfo")
+		isMe := xmlText(xmlChild(contactInfo, "contactType")) == "Me"
+		email := user.Email
+		if !isMe {
+			var err error
+			email, err = s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+			if err != nil {
+				return "", err
+			}
+		}
+		updates = append(updates, contactUpdate{xml: contactXML, info: contactInfo, email: email, isMe: isMe})
+	}
+	for _, update := range updates {
+		properties := strings.Fields(xmlText(xmlChild(update.xml, "propertiesChanged")))
+		for _, property := range properties {
+			switch property {
+			case "DisplayName", "QuickName", "ContactQuickName", "ContactDisplayName":
+				if update.isMe {
+					continue
+				}
+				name := xmlText(xmlChild(update.info, "quickName"))
+				if name == "" {
+					name = xmlText(xmlChild(update.info, "displayName"))
+				}
+				if name == "" {
+					return "", errors.New("missing contact name")
+				}
+				if _, err := s.store.RenameContact(user.Email, update.email, name); err != nil {
+					return "", err
+				}
+			case "Annotation":
+				if err := s.applySOAPContactAnnotations(user, update.email, update.info, update.isMe); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactUpdate", ""), nil
+}
+
+func (s *Server) applySOAPContactAnnotations(user *User, email string, contactInfo *xmlNode, isMe bool) error {
+	annotations := xmlPath(contactInfo, "annotations")
+	for _, annotation := range xmlChildren(annotations, "Annotation") {
+		name := xmlText(xmlChild(annotation, "Name"))
+		value := xmlText(xmlChild(annotation, "Value"))
+		switch name {
+		case "AB.NickName":
+			if isMe || value == "" {
+				continue
+			}
+			if _, err := s.store.RenameContact(user.Email, email, value); err != nil {
+				return err
+			}
+		case "MSN.IM.GTC":
+			if !isMe || value == "" {
+				continue
+			}
+			mapped := map[string]string{"1": "A", "2": "N"}[value]
+			if mapped == "" {
+				return errors.New("invalid GTC annotation")
+			}
+			if _, err := s.store.SetPrivacy(user.Email, "GTC", mapped); err != nil {
+				return err
+			}
+		case "MSN.IM.BLP":
+			if !isMe || value == "" {
+				continue
+			}
+			mapped := map[string]string{"1": "AL", "2": "BL"}[value]
+			if mapped == "" {
+				return errors.New("invalid BLP annotation")
+			}
+			if err := s.setSOAPPrivacy(user.Email, "BLP", mapped); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) setSOAPPrivacy(email, setting, value string) error {
+	allowedBefore := make(map[string]bool)
+	if setting == "BLP" {
+		for _, viewer := range s.hub.onlineSessions() {
+			viewerEmail := NormalizeEmail(viewer.user.Email)
+			if viewerEmail == NormalizeEmail(email) {
+				continue
+			}
+			allowed, err := s.store.AllowsContact(email, viewerEmail)
+			if err == nil {
+				allowedBefore[viewerEmail] = allowed
+			}
+		}
+	}
+	if _, err := s.store.SetPrivacy(email, setting, value); err != nil {
+		return err
+	}
+	for viewerEmail, wasAllowed := range allowedBefore {
+		allowed, err := s.store.AllowsContact(email, viewerEmail)
+		if err == nil && allowed != wasAllowed {
+			s.hub.notifyPrivacyPresence(email, viewerEmail, allowed)
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleABGroupAdd(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	name := xmlText(xmlFind(info.actionXML, "name"))
+	if name == "" {
+		return "", errors.New("missing group name")
+	}
+	group, _, err := s.store.AddGroup(user.Email, name)
+	if err != nil {
+		return "", err
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupAdd", `<guid>`+groupUUID(user.Email, group.ID)+`</guid>`), nil
+}
+
+func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	type groupRename struct {
+		id   int
+		name string
+	}
+	var renames []groupRename
+	groups := xmlPath(info.actionXML, "groups")
+	for _, groupXML := range xmlChildren(groups, "Group") {
+		groupID, err := s.groupIDForUUID(user, xmlText(xmlChild(groupXML, "groupId")))
+		if err != nil {
+			return "", err
+		}
+		for _, property := range strings.Fields(xmlText(xmlChild(groupXML, "propertiesChanged"))) {
+			if property != "GroupName" {
+				continue
+			}
+			name := xmlText(xmlPath(groupXML, "groupInfo", "name"))
+			if name == "" {
+				return "", errors.New("missing group name")
+			}
+			renames = append(renames, groupRename{id: groupID, name: name})
+		}
+	}
+	for _, rename := range renames {
+		if _, err := s.store.RenameGroup(user.Email, rename.id, rename.name); err != nil {
+			return "", err
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupUpdate", ""), nil
+}
+
+func (s *Server) soapGroupUUIDs(user *User, action *xmlNode) ([]int, error) {
+	filter := xmlPath(action, "groupFilter", "groupIds")
+	if filter == nil {
+		return nil, errors.New("missing group filter")
+	}
+	var groupIDs []int
+	for _, guidXML := range xmlChildren(filter, "guid") {
+		groupID, err := s.groupIDForUUID(user, xmlText(guidXML))
+		if err != nil {
+			return nil, err
+		}
+		duplicate := false
+		for _, existing := range groupIDs {
+			duplicate = duplicate || existing == groupID
+		}
+		if !duplicate {
+			groupIDs = append(groupIDs, groupID)
+		}
+	}
+	if len(groupIDs) == 0 {
+		return nil, errors.New("missing group filter")
+	}
+	return groupIDs, nil
+}
+
+func (s *Server) handleABGroupDelete(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	groupIDs, err := s.soapGroupUUIDs(user, info.actionXML)
+	if err != nil {
+		return "", err
+	}
+	for _, groupID := range groupIDs {
+		removal, err := s.store.RemoveGroup(user.Email, groupID)
+		if err != nil {
+			return "", err
+		}
+		for _, removed := range removal.RemovedContacts {
+			s.notifyReverseMembership(removed.Email, user, removed.ReverseRevision, false)
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupDelete", ""), nil
+}
+
+func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	groupIDs, err := s.soapGroupUUIDs(user, info.actionXML)
+	if err != nil {
+		return "", err
+	}
+	var email string
+	displayName := ""
+	if contactInfo := xmlFind(info.actionXML, "contactInfo"); contactInfo != nil {
+		email = NormalizeEmail(xmlText(xmlChild(contactInfo, "passportName")))
+		if email == "" {
+			email = NormalizeEmail(xmlText(xmlChild(contactInfo, "email")))
+		}
+		displayName = xmlText(xmlChild(contactInfo, "quickName"))
+	} else {
+		email, err = s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+		if err != nil {
+			return "", err
+		}
+	}
+	if !ValidEmail(email) && !ValidTelephoneAddress(email) {
+		return "", errors.New("invalid contact email")
+	}
+	if displayName == "" {
+		displayName = email
+	}
+	existingGroups, err := s.store.ContactGroups(user.Email, email)
+	if err != nil {
+		return "", err
+	}
+	for _, groupID := range groupIDs {
+		for _, existingGroup := range existingGroups {
+			if existingGroup == groupID {
+				return "", ErrContactExists
+			}
+		}
+	}
+	for _, groupID := range groupIDs {
+		mutation, err := s.store.AddContactToGroup(user.Email, email, displayName, groupID)
+		if err != nil {
+			return "", err
+		}
+		if mutation.ForwardAdded {
+			s.notifyReverseMembership(email, user, mutation.ReverseRevision, true)
+			s.hub.broadcastPresence(email)
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupContactAdd", `<guid>`+userUUID(email)+`</guid>`), nil
+}
+
+func (s *Server) handleABGroupContactDelete(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	groupIDs, err := s.soapGroupUUIDs(user, info.actionXML)
+	if err != nil {
+		return "", err
+	}
+	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+	if err != nil {
+		return "", err
+	}
+	existingGroups, err := s.store.ContactGroups(user.Email, email)
+	if err != nil {
+		return "", err
+	}
+	for _, groupID := range groupIDs {
+		inGroup := false
+		for _, existingGroup := range existingGroups {
+			inGroup = inGroup || existingGroup == groupID
+		}
+		if !inGroup {
+			return "", ErrContactNotInGroup
+		}
+	}
+	for _, groupID := range groupIDs {
+		if _, err := s.store.RemoveContactFromGroup(user.Email, email, groupID); err != nil {
+			return "", err
+		}
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupContactDelete", ""), nil
+}
+
+func soapMemberAddress(member *xmlNode) string {
+	if passport := xmlText(xmlChild(member, "PassportName")); passport != "" {
+		return NormalizeEmail(passport)
+	}
+	if email := xmlText(xmlChild(member, "Email")); email != "" {
+		return NormalizeEmail(email)
+	}
+	if phone := xmlText(xmlChild(member, "PhoneNumber")); phone != "" {
+		if !strings.HasPrefix(phone, "tel:") {
+			phone = "tel:" + phone
+		}
+		return NormalizeEmail(phone)
+	}
+	return ""
+}
+
+func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, error) {
+	if address := soapMemberAddress(member); address != "" {
+		return address, nil
+	}
+	membershipID := xmlText(xmlChild(member, "MembershipId"))
+	parts := strings.SplitN(membershipID, "/", 2)
+	if len(parts) != 2 || parts[1] == "" {
+		return "", errors.New("missing member address")
+	}
+	return s.contactEmailForUUID(user, parts[1], false)
+}
+
+func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, add bool) (string, error) {
+	memberships := xmlPath(info.actionXML, "memberships")
+	if memberships == nil {
+		return "", errors.New("missing memberships")
+	}
+	type memberMutation struct {
+		list    string
+		address string
+	}
+	var mutations []memberMutation
+	for _, membership := range xmlChildren(memberships, "Membership") {
+		role := xmlText(xmlChild(membership, "MemberRole"))
+		list := ""
+		switch role {
+		case "Allow":
+			list = "AL"
+		case "Block":
+			list = "BL"
+		default:
+			return "", errors.New("unsupported member role")
+		}
+		members := xmlChild(membership, "Members")
+		for _, member := range xmlChildren(members, "Member") {
+			address, err := s.soapMembershipAddress(user, member)
+			if err != nil || (!ValidEmail(address) && !ValidTelephoneAddress(address)) {
+				return "", errors.New("invalid member address")
+			}
+			if !ValidTelephoneAddress(address) {
+				if _, err := s.store.GetUser(address); err != nil {
+					return "", err
+				}
+			}
+			flags, err := s.store.ContactFlags(user.Email, address)
+			if err != nil && !errors.Is(err, ErrContactMissing) {
+				return "", err
+			}
+			if add && err == nil {
+				if list == "AL" && flags.Block {
+					return "", ErrConflictingLists
+				}
+				if list == "BL" && flags.Allow {
+					return "", ErrConflictingLists
+				}
+			}
+			mutations = append(mutations, memberMutation{list: list, address: address})
+		}
+	}
+	for _, mutation := range mutations {
+		if err := s.applySOAPPrivacyMutation(user, mutation.address, mutation.list, add); err != nil {
+			if errors.Is(err, ErrContactExists) && add {
+				continue
+			}
+			if errors.Is(err, ErrContactMissing) && !add {
+				continue
+			}
+			return "", err
+		}
+	}
+	action := "DeleteMember"
+	if add {
+		action = "AddMember"
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, action, ""), nil
+}
+
+func mutationFaultMessage(err error) string {
+	switch {
+	case errors.Is(err, ErrContactMissing):
+		return "Contact does not exist"
+	case errors.Is(err, ErrUserNotFound):
+		return "User does not exist"
+	case errors.Is(err, ErrGroupNotFound):
+		return "Group does not exist"
+	case errors.Is(err, ErrGroupExists):
+		return "Group already exists"
+	case errors.Is(err, ErrGroupNameTooLong):
+		return "Group name too long"
+	case errors.Is(err, ErrConflictingLists):
+		return "Contact is in a conflicting list"
+	default:
+		return "SOAP mutation failed"
+	}
+}

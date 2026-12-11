@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -22,65 +23,127 @@ const authTokenLength = authTokenBytes * 2
 
 type soapRequestInfo struct {
 	action      string
+	actionXML   *xmlNode
 	ticketToken string
 	abID        string
 	deltasOnly  bool
 }
 
-func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
-	decoder := xml.NewDecoder(strings.NewReader(string(body)))
-	var info soapRequestInfo
-	depth := 0
-	bodyDepth := 0
-	capturing := ""
-	var text strings.Builder
+type xmlNode struct {
+	name     string
+	text     string
+	children []*xmlNode
+}
+
+func parseXMLTree(data []byte) (*xmlNode, error) {
+	decoder := xml.NewDecoder(bytes.NewReader(data))
+	var root *xmlNode
+	var stack []*xmlNode
 	for {
 		token, err := decoder.Token()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return info, err
+			return nil, err
 		}
 		switch element := token.(type) {
 		case xml.StartElement:
-			depth++
-			if bodyDepth == 0 && element.Name.Local == "Body" {
-				bodyDepth = depth
-			} else if info.action == "" && bodyDepth != 0 && depth == bodyDepth+1 {
-				info.action = element.Name.Local
+			if len(stack) >= 128 {
+				return nil, errors.New("XML nesting too deep")
 			}
-			switch element.Name.Local {
-			case "TicketToken", "abId", "deltasOnly":
-				capturing = element.Name.Local
-				text.Reset()
+			node := &xmlNode{name: element.Name.Local}
+			if len(stack) > 0 {
+				parent := stack[len(stack)-1]
+				parent.children = append(parent.children, node)
+			} else if root == nil {
+				root = node
+			} else {
+				return nil, errors.New("multiple XML roots")
 			}
+			stack = append(stack, node)
 		case xml.CharData:
-			if capturing != "" {
-				text.Write(element)
+			if len(stack) > 0 {
+				stack[len(stack)-1].text += string(element)
 			}
 		case xml.EndElement:
-			if capturing == element.Name.Local {
-				value := strings.TrimSpace(text.String())
-				switch capturing {
-				case "TicketToken":
-					info.ticketToken = value
-				case "abId":
-					info.abID = value
-				case "deltasOnly":
-					info.deltasOnly = strings.EqualFold(value, "true") || value == "1"
-				}
-				capturing = ""
+			if len(stack) == 0 || stack[len(stack)-1].name != element.Name.Local {
+				return nil, errors.New("unbalanced XML")
 			}
-			if bodyDepth == depth && element.Name.Local == "Body" {
-				bodyDepth = 0
-			}
-			depth--
+			stack = stack[:len(stack)-1]
 		}
 	}
-	if info.action == "" {
-		return info, errors.New("missing SOAP action")
+	if root == nil || len(stack) != 0 {
+		return nil, errors.New("incomplete XML")
 	}
+	return root, nil
+}
+
+func xmlChild(node *xmlNode, name string) *xmlNode {
+	if node == nil {
+		return nil
+	}
+	for _, child := range node.children {
+		if child.name == name {
+			return child
+		}
+	}
+	return nil
+}
+
+func xmlChildren(node *xmlNode, name string) []*xmlNode {
+	if node == nil {
+		return nil
+	}
+	var out []*xmlNode
+	for _, child := range node.children {
+		if child.name == name {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+func xmlFind(node *xmlNode, name string) *xmlNode {
+	if node == nil {
+		return nil
+	}
+	if node.name == name {
+		return node
+	}
+	for _, child := range node.children {
+		if found := xmlFind(child, name); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func xmlText(node *xmlNode) string {
+	if node == nil {
+		return ""
+	}
+	return strings.TrimSpace(node.text)
+}
+
+func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
+	root, err := parseXMLTree(body)
+	if err != nil {
+		return soapRequestInfo{}, err
+	}
+	bodyXML := xmlChild(root, "Body")
+	if bodyXML == nil || len(bodyXML.children) == 0 {
+		return soapRequestInfo{}, errors.New("missing SOAP action")
+	}
+	actionXML := bodyXML.children[0]
+	info := soapRequestInfo{
+		action:      actionXML.name,
+		actionXML:   actionXML,
+		ticketToken: xmlText(xmlFind(root, "TicketToken")),
+		abID:        xmlText(xmlFind(actionXML, "abId")),
+	}
+	deltas := strings.ToLower(xmlText(xmlFind(actionXML, "deltasOnly")))
+	info.deltasOnly = deltas == "true" || deltas == "1"
 	return info, nil
 }
 
@@ -118,6 +181,11 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if !strings.HasPrefix(contentType, "text/xml") {
+		w.WriteHeader(http.StatusUnsupportedMediaType)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256*1024))
 	if err != nil {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -134,24 +202,48 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 	}
 	var response string
 	if sharing {
-		if info.action != "FindMembership" {
+		switch info.action {
+		case "FindMembership":
+			response, err = s.renderFindMembership(user)
+		case "AddMember":
+			response, err = s.handleSharingMemberMutation(user, info, true)
+		case "DeleteMember":
+			response, err = s.handleSharingMemberMutation(user, info, false)
+		default:
 			writeSOAPFault(w, "Unsupported SOAP action")
 			return
 		}
-		response, err = s.renderFindMembership(user)
 	} else {
-		if info.action != "ABFindAll" {
+		switch info.action {
+		case "ABFindAll":
+			if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
+				writeSOAPFault(w, "Address book does not exist")
+				return
+			}
+			response, err = s.renderABFindAll(user)
+		case "ABContactAdd":
+			response, err = s.handleABContactAdd(user, info)
+		case "ABContactDelete":
+			response, err = s.handleABContactDelete(user, info)
+		case "ABContactUpdate":
+			response, err = s.handleABContactUpdate(user, info)
+		case "ABGroupAdd":
+			response, err = s.handleABGroupAdd(user, info)
+		case "ABGroupUpdate":
+			response, err = s.handleABGroupUpdate(user, info)
+		case "ABGroupDelete":
+			response, err = s.handleABGroupDelete(user, info)
+		case "ABGroupContactAdd":
+			response, err = s.handleABGroupContactAdd(user, info)
+		case "ABGroupContactDelete":
+			response, err = s.handleABGroupContactDelete(user, info)
+		default:
 			writeSOAPFault(w, "Unsupported SOAP action")
 			return
 		}
-		if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
-			writeSOAPFault(w, "Address book does not exist")
-			return
-		}
-		response, err = s.renderABFindAll(user)
 	}
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		writeSOAPFault(w, mutationFaultMessage(err))
 		return
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
@@ -267,6 +359,9 @@ func (s *Server) renderABFindAll(user *User) (string, error) {
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<ABFindAllResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindAllResult><groups>`)
 	for _, group := range groups {
+		if group.ID == 0 {
+			continue
+		}
 		renderABGroup(&out, user.Email, group, now)
 	}
 	out.WriteString(`</groups><contacts>`)
