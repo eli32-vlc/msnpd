@@ -486,6 +486,10 @@ func (n *notificationSession) sendOwnProperties(trid string, revision int) {
 }
 
 func (n *notificationSession) sendContactProperties(email string, revision int) {
+	allowed, err := n.server.store.AllowsContact(email, n.user.Email)
+	if err != nil || !allowed {
+		return
+	}
 	properties, err := n.server.store.UserProperties(email)
 	if err != nil {
 		return

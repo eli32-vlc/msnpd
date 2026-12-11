@@ -428,3 +428,43 @@ func TestMSNP7ContactGroups(t *testing.T) {
 		t.Fatalf("exclusive group contact flags error %v, want %v", err, ErrContactMissing)
 	}
 }
+
+func TestForwardListSyncOmitsBlockedContactProperties(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SetUserProperty("bob@example.com", "PHH", "1 (222) 3333"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "BL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP5", "alice@example.com", "secret")
+	alice.send("SYN", "5", "0")
+	alice.expect("SYN")
+	first := alice.expect("LST")
+	if len(first.Args) < 2 || first.Args[1] != "FL" {
+		t.Fatalf("unexpected first LST args %#v", first.Args)
+	}
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	next, err := msnp.ReadMessage(alice.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Command == "BPR" {
+		t.Fatalf("blocked contact property leaked in BPR args %#v", next.Args)
+	}
+	if next.Command != "LST" {
+		t.Fatalf("unexpected frame after FL sync: %s %#v", next.Command, next.Args)
+	}
+}
