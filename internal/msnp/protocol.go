@@ -15,6 +15,7 @@ var payloadCommands = map[string]bool{
 	"UUX": true,
 	"UBX": true,
 	"UBN": true,
+	"UBM": true,
 	"GCF": true,
 	"NOT": true,
 	"ADL": true,
@@ -64,6 +65,8 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 	switch msg.Command {
 	case "GCF":
 		expectPayload = len(fields) > 3 || (len(fields) == 3 && numericArgument(fields[2]))
+	case "QRY":
+		expectPayload = len(fields) > 2
 	case "ADL", "RML", "UUN":
 		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
 	}

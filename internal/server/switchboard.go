@@ -191,6 +191,9 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		if ns.dialect >= 13 {
 			rngArgs = append(rngArgs, "U", "messenger.msn.com")
 		}
+		if ns.dialect >= 14 {
+			rngArgs = append(rngArgs, "1")
+		}
 		ns.send("RNG", rngArgs...)
 	}
 	s.send("CAL", trid, "RINGING", fmt.Sprint(s.chat.id))

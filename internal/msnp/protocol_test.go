@@ -120,3 +120,22 @@ func TestReadUUNResponseWithoutPayload(t *testing.T) {
 		t.Fatalf("unexpected UUN response %#v payload %q", msg.Args, msg.Payload)
 	}
 }
+
+func TestQRYPayloadOnlyWhenLengthPresent(t *testing.T) {
+	response, err := ReadMessage(bufio.NewReader(strings.NewReader("QRY 6\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Payload) != 0 || len(response.Args) != 1 {
+		t.Fatalf("unexpected QRY response %#v", response)
+	}
+
+	challengeResponse := strings.Repeat("a", 32)
+	request, err := ReadMessage(bufio.NewReader(strings.NewReader("QRY 6 PROD01065C%25ZFN6F 32\r\n" + challengeResponse)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(request.Args) != 2 || string(request.Payload) != challengeResponse {
+		t.Fatalf("unexpected QRY request %#v payload %q", request.Args, request.Payload)
+	}
+}

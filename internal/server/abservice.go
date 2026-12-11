@@ -32,6 +32,7 @@ type soapRequestInfo struct {
 type xmlNode struct {
 	name     string
 	text     strings.Builder
+	attrs    map[string]string
 	children []*xmlNode
 }
 
@@ -52,7 +53,10 @@ func parseXMLTree(data []byte) (*xmlNode, error) {
 			if len(stack) >= 128 {
 				return nil, errors.New("XML nesting too deep")
 			}
-			node := &xmlNode{name: element.Name.Local}
+			node := &xmlNode{name: element.Name.Local, attrs: make(map[string]string)}
+			for _, attribute := range element.Attr {
+				node.attrs[attribute.Name.Local] = attribute.Value
+			}
 			if len(stack) > 0 {
 				parent := stack[len(stack)-1]
 				parent.children = append(parent.children, node)

@@ -146,6 +146,34 @@ func (h *hub) presenceSession(email string) (string, *notificationSession, bool)
 	return "FLN", nil, false
 }
 
+func presenceUserArgs(email, displayName string, dialect int) []string {
+	args := []string{email}
+	if dialect >= 14 {
+		args = append(args, "1")
+	}
+	return append(args, displayName)
+}
+
+func flnArgs(email string, dialect int) []string {
+	args := []string{email}
+	if dialect >= 14 {
+		args = append(args, "1", "0")
+	}
+	return args
+}
+
+func sendFLN(session *notificationSession, email string) {
+	session.send("FLN", flnArgs(email, session.dialect)...)
+}
+
+func ubxArgs(email string, dialect int) []string {
+	args := []string{email}
+	if dialect >= 14 {
+		args = append(args, "1")
+	}
+	return args
+}
+
 func appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
 	if viewerDialect < 8 {
 		return args
@@ -195,13 +223,13 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		if allowed && visibleStatus(status) {
-			args := []string{status, changedUser.Email, changedUser.DisplayName}
+			args := append([]string{status}, presenceUserArgs(changedUser.Email, changedUser.DisplayName, viewer.dialect)...)
 			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
 			if viewer.dialect >= 11 && len(pendingUUX) > 0 {
-				viewer.sendPayload("UBX", []string{changedUser.Email}, pendingUUX)
+				viewer.sendPayload("UBX", ubxArgs(changedUser.Email, viewer.dialect), pendingUUX)
 			}
 		} else {
-			viewer.send("FLN", changedUser.Email)
+			sendFLN(viewer, changedUser.Email)
 		}
 	}
 }
@@ -274,7 +302,7 @@ func (h *hub) broadcastUUX(changedEmail string) {
 		if err != nil || !allowed {
 			continue
 		}
-		viewer.sendPayload("UBX", []string{changedEmail}, payload)
+		viewer.sendPayload("UBX", ubxArgs(changedEmail, viewer.dialect), payload)
 	}
 }
 
@@ -293,10 +321,10 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 			continue
 		}
 		if allowed {
-			args := []string{status, observedUser.Email, observedUser.DisplayName}
+			args := append([]string{status}, presenceUserArgs(observedUser.Email, observedUser.DisplayName, viewer.dialect)...)
 			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
-			viewer.send("FLN", observedUser.Email)
+			sendFLN(viewer, observedUser.Email)
 		}
 	}
 }
@@ -324,11 +352,11 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	if err != nil {
 		return
 	}
-	args := []string{trid, status, contactUser.Email, contactUser.DisplayName}
+	args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
 	ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
 	if ns.dialect >= 11 && observed != nil {
 		if payload := observed.uuxPayload(); len(payload) > 0 {
-			ns.sendPayload("UBX", []string{contactUser.Email}, payload)
+			ns.sendPayload("UBX", ubxArgs(contactUser.Email, ns.dialect), payload)
 		}
 	}
 }

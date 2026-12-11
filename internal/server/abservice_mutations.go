@@ -183,7 +183,7 @@ func (s *Server) handleABContactDelete(user *User, info soapRequestInfo) (string
 		}
 		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false)
 		for _, session := range s.hub.notificationSessions(user.Email) {
-			session.send("FLN", email)
+			sendFLN(session, email)
 		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactDelete", ""), nil
