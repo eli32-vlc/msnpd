@@ -147,6 +147,10 @@ func (h *hub) sendCircleProps(circleID string, viewer *notificationSession) {
 	if viewer.user == nil {
 		return
 	}
+	membership, err := h.store.CircleMembership(circleID, viewer.user.Email)
+	if err != nil || membership.State != circleStateAccepted {
+		return
+	}
 	circle, err := h.store.Circle(circleID)
 	if err != nil {
 		return
