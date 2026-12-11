@@ -27,11 +27,13 @@ type event struct {
 }
 
 type logger struct {
-	mu  sync.Mutex
-	enc *json.Encoder
+	mu     sync.Mutex
+	enc    *json.Encoder
+	errOut io.Writer
+	failed bool
 }
 
-func (l *logger) write(direction string, frame capture.Frame) {
+func (l *logger) write(direction string, frame capture.Frame) error {
 	e := event{
 		Time:          time.Now().UTC().Format(time.RFC3339Nano),
 		Direction:     direction,
@@ -47,7 +49,14 @@ func (l *logger) write(direction string, frame capture.Frame) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	_ = l.enc.Encode(e)
+	if err := l.enc.Encode(e); err != nil {
+		if !l.failed {
+			fmt.Fprintf(l.errOut, "capture write failed: %v\n", err)
+			l.failed = true
+		}
+		return err
+	}
+	return nil
 }
 
 func main() {
@@ -71,7 +80,7 @@ func run() error {
 	if err := out.Chmod(0o600); err != nil {
 		return err
 	}
-	log := &logger{enc: json.NewEncoder(out)}
+	log := &logger{enc: json.NewEncoder(out), errOut: os.Stderr}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -122,7 +131,9 @@ func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
 			for _, frame := range parser.Feed(chunk) {
-				log.write(direction, frame)
+				if err := log.write(direction, frame); err != nil {
+					return
+				}
 			}
 			if _, err := dst.Write(buf[:n]); err != nil {
 				return
