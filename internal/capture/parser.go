@@ -37,7 +37,8 @@ func (p *Parser) Feed(data []byte) []Frame {
 		payloadLength := 0
 		if msnp.HasPayload(fields[0]) && len(fields) > 1 {
 			n, err := strconv.Atoi(fields[len(fields)-1])
-			if err != nil || n < 0 {
+			maxInt := int(^uint(0) >> 1)
+			if err != nil || n < 0 || n > msnp.MaxPayloadBytes || n > maxInt-lineEnd-1 {
 				p.buf = p.buf[lineEnd+1:]
 				continue
 			}

@@ -33,3 +33,12 @@ func TestPrintablePayload(t *testing.T) {
 		t.Fatal("expected binary payload to be non-printable")
 	}
 }
+
+func TestParserRejectsOversizedLengthWithoutPanic(t *testing.T) {
+	p := &Parser{}
+	line := "MSG 1 A " + strconv.FormatInt(int64(^uint(0)>>1), 10) + "\r\n"
+	frames := p.Feed([]byte(line))
+	if len(frames) != 0 {
+		t.Fatalf("unexpected frames %#v", frames)
+	}
+}
