@@ -206,11 +206,12 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 	var updates []contactUpdate
 	for _, contactXML := range xmlChildren(contacts, "Contact") {
 		contactInfo := xmlChild(contactXML, "contactInfo")
-		isMe := xmlText(xmlChild(contactInfo, "contactType")) == "Me"
+		contactID := xmlText(xmlChild(contactXML, "contactId"))
+		isMe := xmlText(xmlChild(contactInfo, "contactType")) == "Me" || strings.EqualFold(contactID, userUUID(user.Email))
 		email := user.Email
 		if !isMe {
 			var err error
-			email, err = s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+			email, err = s.contactEmailForUUID(user, contactID, true)
 			if err != nil {
 				return "", err
 			}

@@ -1614,6 +1614,17 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("contact nickname after update: %#v %v", flags, err)
 	}
 
+	updateSelf := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, abID+`<contacts><Contact><contactId>`+userUUID("alice@example.com")+`</contactId><contactInfo><annotations><Annotation><Name>MSN.IM.GTC</Name><Value>2</Value></Annotation><Annotation><Name>MSN.IM.BLP</Name><Value>2</Value></Annotation></annotations></contactInfo><propertiesChanged>Annotation</propertiesChanged></Contact></contacts>`)
+	defer updateSelf.Body.Close()
+	if updateSelf.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(updateSelf.Body)
+		t.Fatalf("self ABContactUpdate status %d response %s", updateSelf.StatusCode, body)
+	}
+	privacyUser, err := store.GetUser("alice@example.com")
+	if err != nil || privacyUser.GTC != "N" || privacyUser.BLP != "BL" {
+		t.Fatalf("privacy after self update: %#v %v", privacyUser, err)
+	}
+
 	updateGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupUpdate", token, abID+`<groups><Group><groupId>`+groupGUID+`</groupId><groupInfo><name>Close Friends</name></groupInfo><propertiesChanged>GroupName</propertiesChanged></Group></groups>`)
 	defer updateGroup.Body.Close()
 	if updateGroup.StatusCode != http.StatusOK {
