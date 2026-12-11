@@ -342,9 +342,6 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	if !ValidEmail(targetEmail) && !telephone {
 		return nil, errors.New("invalid target email")
 	}
-	if telephone && upperList != "FL" {
-		return nil, ErrUserNotFound
-	}
 	var target *User
 	if telephone {
 		if displayName == "" {

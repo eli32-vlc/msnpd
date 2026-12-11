@@ -164,13 +164,13 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return n.handleQRY(trid, args[1], payload)
 
 	case "SYN":
-		if n.user == nil || len(args) < 2 || (n.dialect >= 10 && len(args) < 3) {
+		if n.user == nil || n.dialect >= 13 || len(args) < 2 || (n.dialect >= 10 && len(args) < 3) {
 			return false
 		}
 		n.handleSYN(trid)
 
 	case "GTC", "BLP":
-		if n.user == nil || len(args) < 2 {
+		if n.user == nil || len(args) < 2 || (command == "GTC" && n.dialect >= 13) {
 			return false
 		}
 		allowedBefore := make(map[string]bool)
@@ -237,7 +237,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.handleAdd(trid, strings.ToUpper(args[1]), args[2], args[3], groupID)
 
 	case "ADC":
-		if n.user == nil || n.dialect < 10 || len(args) < 3 {
+		if n.user == nil || n.dialect < 10 || n.dialect >= 13 || len(args) < 3 {
 			return false
 		}
 		if !n.handleADC(trid, args[1:]) {
@@ -245,7 +245,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 
 	case "REM":
-		if n.user == nil || len(args) < 3 {
+		if n.user == nil || n.dialect >= 13 || len(args) < 3 {
 			return false
 		}
 		groupID := -1
@@ -265,13 +265,13 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.sendGroups(trid)
 
 	case "ADG":
-		if n.user == nil || n.dialect < 7 || len(args) < 2 {
+		if n.user == nil || n.dialect < 7 || n.dialect >= 13 || len(args) < 2 {
 			return false
 		}
 		n.handleAddGroup(trid, args[1])
 
 	case "REG":
-		if n.user == nil || n.dialect < 7 || len(args) < 3 {
+		if n.user == nil || n.dialect < 7 || n.dialect >= 13 || len(args) < 3 {
 			return false
 		}
 		groupID, ok := parseGroupID(args[1])
@@ -281,7 +281,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.handleRenameGroup(trid, groupID, args[2])
 
 	case "RMG":
-		if n.user == nil || n.dialect < 7 || len(args) < 2 {
+		if n.user == nil || n.dialect < 7 || n.dialect >= 13 || len(args) < 2 {
 			return false
 		}
 		groupID, ok := parseGroupID(args[1])
@@ -337,7 +337,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.server.hub.broadcastPresence(n.user.Email)
 
 	case "SBP":
-		if n.user == nil || n.dialect < 10 || len(args) < 4 {
+		if n.user == nil || n.dialect < 10 || n.dialect >= 13 || len(args) < 4 {
 			return false
 		}
 		n.handleSBP(trid, args[1:])
@@ -351,7 +351,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 
 	case "GCF":
-		if n.user == nil || n.dialect < 11 || len(args) < 2 || args[1] != "Shields.xml" {
+		if n.user == nil || n.dialect < 11 || n.dialect >= 13 || len(args) < 2 || args[1] != "Shields.xml" {
 			return false
 		}
 		n.sendPayload("GCF", []string{trid, args[1]}, []byte(shieldsConfig))
@@ -362,11 +362,27 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 		n.handleLKP(trid, args[1])
 
+	case "ADL", "RML":
+		if n.user == nil || n.dialect < 13 || len(payload) == 0 {
+			return false
+		}
+		n.handleMembershipPayload(trid, command, payload)
+
+	case "UUN":
+		if n.user == nil || n.dialect < 13 || len(args) < 3 {
+			return false
+		}
+		n.handleUUN(trid, args[1], args[2], payload)
+
+	case "RFS":
+		return false
+
 	case "XFR":
 		if n.user == nil || len(args) < 2 || strings.ToUpper(args[1]) != "SB" {
 			return false
 		}
-		if !visibleStatus(n.currentStatus()) {
+		status := n.currentStatus()
+		if status == "" || status == "FLN" || (status == "HDN" && n.dialect < 13) {
 			n.send("913", trid)
 			return true
 		}
@@ -375,7 +391,11 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			n.send("500", trid)
 			return true
 		}
-		n.send("XFR", trid, "SB", publicAddress(n.server.cfg.PublicHost, n.server.cfg.SwitchboardAddr), "CKI", token)
+		xfrArgs := []string{trid, "SB", publicAddress(n.server.cfg.PublicHost, n.server.cfg.SwitchboardAddr), "CKI", token}
+		if n.dialect >= 13 {
+			xfrArgs = append(xfrArgs, "U", "messenger.msn.com")
+		}
+		n.send("XFR", xfrArgs...)
 
 	case "OUT":
 		return false
@@ -407,6 +427,9 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		}
 		n.pendingEmail = email
 		if authType == "TWN" {
+			if n.dialect >= 13 {
+				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
+			}
 			n.send("USR", trid, "TWN", "S", "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1")
 			return true
 		}
@@ -475,15 +498,23 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 }
 
 func (n *notificationSession) sendProfile() {
+	abchMigrated := "0"
+	nickname := ""
+	if n.dialect >= 13 {
+		abchMigrated = "1"
+		nickname = "Nickname: " + n.user.DisplayName + "\r\n"
+	}
 	payload := []byte(fmt.Sprintf(
-		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth:\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: 0\r\nMPOPEnabled: 0\r\n\r\n",
-		time.Now().Unix(), n.user.ID,
+		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth:\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: 0\r\n%s\r\n",
+		time.Now().Unix(), n.user.ID, abchMigrated, nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL string) {
 	switch {
+	case dialect >= 13:
+		return "8.0.0812", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/9/a/f/9af04d2e-d539-4d98-9216-a598505a1ffd/Install_Messenger.exe"
 	case dialect >= 12:
 		return "7.5.0324", "6.2.0208", "http://msgr.dlservice.microsoft.com/download/5/a/8/5a892c0f-5b87-4767-8927-6fe5d8cfc582/Install_MSN_Messenger.exe"
 	case dialect >= 11:
@@ -935,11 +966,7 @@ func (n *notificationSession) handleRemoveGroup(trid string, groupID int) {
 	}
 	for _, removed := range removal.RemovedContacts {
 		for _, reverse := range n.server.hub.notificationSessions(removed.Email) {
-			if reverse.dialect >= 10 {
-				reverse.send("REM", "0", "RL", n.user.Email)
-			} else {
-				reverse.send("REM", "0", "RL", fmt.Sprint(removed.ReverseRevision), n.user.Email)
-			}
+			sendReverseListUpdate(reverse, n.user, removed.ReverseRevision, false)
 		}
 	}
 }
@@ -1054,11 +1081,7 @@ func (n *notificationSession) handleAddVersion(trid, list, targetEmail, displayN
 		if mutation.ForwardAdded {
 			n.server.hub.sendContactPresence(n, trid, targetEmail)
 			for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
-				if reverse.dialect >= 10 {
-					reverse.send("ADC", "0", "RL", "N="+n.user.Email, "F="+n.user.DisplayName)
-				} else {
-					reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
-				}
+				sendReverseListUpdate(reverse, n.user, mutation.ReverseRevision, true)
 			}
 		}
 	} else {
@@ -1108,11 +1131,7 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string, group
 	n.send("REM", response...)
 	if list == "FL" && groupID < 0 {
 		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
-			if reverse.dialect >= 10 {
-				reverse.send("REM", "0", "RL", n.user.Email)
-			} else {
-				reverse.send("REM", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email)
-			}
+			sendReverseListUpdate(reverse, n.user, mutation.ReverseRevision, false)
 		}
 	} else {
 		allowed, afterErr := n.server.store.AllowsContact(n.user.Email, targetEmail)

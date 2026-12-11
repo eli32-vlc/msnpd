@@ -1067,3 +1067,291 @@ func TestRSTAuthFailureIsSOAPBodyFault(t *testing.T) {
 		t.Fatalf("unexpected SOAP fault %#v", envelope.Body.Fault)
 	}
 }
+
+func TestMSNP13LoginPoliciesXFRAndProfile(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
+
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP13", "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSNMSGR", "8.0.0787", "msmsgs")
+	cvr := dispatch.expect("CVR")
+	if len(cvr.Args) < 3 || cvr.Args[1] != "8.0.0812" {
+		t.Fatalf("unexpected MSNP13 CVR %#v", cvr.Args)
+	}
+	dispatch.send("USR", "3", "TWN", "I", "alice@example.com")
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) != 5 || xfr.Args[1] != "NS" || xfr.Args[3] != "U" || xfr.Args[4] != "D" {
+		t.Fatalf("unexpected MSNP13 XFR args %#v", xfr.Args)
+	}
+	dispatch.conn.Close()
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", "MSNP13", "CVR0")
+	notification.expect("VER")
+	notification.send("USR", "2", "TWN", "I", "alice@example.com")
+	gcf := notification.expect("GCF")
+	if len(gcf.Args) != 1 || gcf.Args[0] != "0" || !strings.Contains(string(gcf.Payload), `type="SHIELDS"`) || !strings.Contains(string(gcf.Payload), `type="ABCH"`) {
+		t.Fatalf("unexpected MSNP13 GCF %#v payload %q", gcf.Args, gcf.Payload)
+	}
+	challenge := notification.expect("USR")
+	if len(challenge.Args) < 4 || challenge.Args[1] != "TWN" || challenge.Args[2] != "S" {
+		t.Fatalf("unexpected MSNP13 challenge %#v", challenge.Args)
+	}
+	notification.send("USR", "3", "TWN", "S", "t="+token)
+	ok := notification.expect("USR")
+	if len(ok.Args) < 5 || ok.Args[1] != "OK" {
+		t.Fatalf("unexpected MSNP13 login response %#v", ok.Args)
+	}
+	profile := notification.expect("MSG")
+	if !strings.Contains(string(profile.Payload), "ABCHMigrated: 1") || !strings.Contains(string(profile.Payload), "Nickname: Alice") {
+		t.Fatalf("unexpected MSNP13 profile %q", profile.Payload)
+	}
+
+	notification.send("SYN", "4", "0", "0")
+	notification.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, err := msnp.ReadMessage(notification.r); err != nil {
+			break
+		}
+	}
+}
+
+func TestMSNP13ADLAndRML(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP13", "bob@example.com", "secret")
+	bob.expect("SBS")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	initialPayload := []byte(`<ml l="1"><d n="example.com"><c n="unknown" l="3" t="1"/></d></ml>`)
+	alice.sendPayload("ADL", []string{"3"}, []byte(`<ml l="1"></ml>`))
+	emptyInitial := alice.expect("ADL")
+	if len(emptyInitial.Args) != 2 || emptyInitial.Args[1] != "OK" {
+		t.Fatalf("unexpected empty initial ADL response %#v", emptyInitial.Args)
+	}
+	alice.sendPayload("ADL", []string{"4"}, initialPayload)
+	initial := alice.expect("ADL")
+	if len(initial.Args) != 2 || initial.Args[1] != "OK" {
+		t.Fatalf("unexpected initial ADL response %#v", initial.Args)
+	}
+	if _, err := store.ContactFlags("alice@example.com", "unknown@example.com"); err != ErrContactMissing {
+		t.Fatalf("initial ADL mutated the persistent list: %v", err)
+	}
+
+	addPayload := []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`)
+	alice.sendPayload("ADL", []string{"5"}, addPayload)
+	add := alice.expect("ADL")
+	if len(add.Args) != 2 || add.Args[0] != "5" || add.Args[1] != "OK" {
+		t.Fatalf("unexpected ADL response %#v", add.Args)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Forward || !flags.Allow {
+		t.Fatalf("ADL did not store list bits %#v: %v", flags, err)
+	}
+	reverseADL := bob.expect("ADL")
+	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="8"`) {
+		t.Fatalf("unexpected reverse ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)
+	}
+
+	removeAllowPayload := []byte(`<ml><d n="example.com"><c n="bob" l="2" t="1"/></d></ml>`)
+	alice.sendPayload("RML", []string{"6"}, removeAllowPayload)
+	removeAllow := alice.expect("RML")
+	if len(removeAllow.Args) != 2 || removeAllow.Args[1] != "OK" {
+		t.Fatalf("unexpected RML response %#v", removeAllow.Args)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Forward || flags.Allow {
+		t.Fatalf("RML did not clear AL %#v: %v", flags, err)
+	}
+
+	removeForwardPayload := []byte(`<ml><d n="example.com"><c n="bob" l="1" t="1"/></d></ml>`)
+	alice.sendPayload("RML", []string{"7"}, removeForwardPayload)
+	alice.expect("RML")
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != ErrContactMissing && (err != nil || flags.Forward) {
+		t.Fatalf("RML did not clear FL %#v: %v", flags, err)
+	}
+	reverseRML := bob.expect("RML")
+	if len(reverseRML.Args) != 1 || reverseRML.Args[0] != "0" || !strings.Contains(string(reverseRML.Payload), `l="8"`) {
+		t.Fatalf("unexpected reverse RML %#v payload %q", reverseRML.Args, reverseRML.Payload)
+	}
+}
+
+func TestMSNP13MembershipPayloadErrors(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+
+	tests := []struct {
+		trid    string
+		payload string
+		want    string
+	}{
+		{"4", `<ml></ml>`, "240"},
+		{"5", `<ml><d n="example.com"><c n="bob" l="8" t="1"/></d></ml>`, "241"},
+		{"6", `<ml><d n="example.com"><c n="bob" l="1" t="256"/></d></ml>`, "204"},
+		{"7", `<ml><d><c n="bob" l="1" t="1"/></d></ml>`, "241"},
+	}
+	for _, test := range tests {
+		alice.sendPayload("ADL", []string{test.trid}, []byte(test.payload))
+		response := alice.expect(test.want)
+		if len(response.Args) == 0 || response.Args[0] != test.trid {
+			t.Fatalf("unexpected error response for %s: %#v", test.trid, response.Args)
+		}
+	}
+}
+
+func TestMSNP13ADLConflictingEntriesAreRejected(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	payload := []byte(`<ml><d n="example.com"><c n="bob" l="2" t="1"/><c n="bob" l="4" t="1"/></d></ml>`)
+	alice.sendPayload("ADL", []string{"4"}, payload)
+	response := alice.expect("219")
+	if len(response.Args) == 0 || response.Args[0] != "4" {
+		t.Fatalf("unexpected conflict response %#v", response.Args)
+	}
+	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
+		t.Fatalf("conflicting batch partially mutated the contact: %v", err)
+	}
+}
+
+func TestMSNP13UUNRelay(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP13", "bob@example.com", "secret")
+	bob.expect("SBS")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	payload := []byte(`<SNM opcode="SNM" csid="{2F39C0A4-BD46-A16C-78EF-4E2B52D62DFA}" priority="1"/>`)
+	alice.sendPayload("UUN", []string{"4", "bob@example.com", "1"}, payload)
+	response := alice.expect("UUN")
+	if len(response.Args) != 2 || response.Args[0] != "4" || response.Args[1] != "OK" {
+		t.Fatalf("unexpected UUN response %#v", response.Args)
+	}
+	ubn := bob.expect("UBN")
+	if len(ubn.Args) != 2 || ubn.Args[0] != "alice@example.com" || ubn.Args[1] != "1" || string(ubn.Payload) != string(payload) {
+		t.Fatalf("unexpected UBN %#v payload %q", ubn.Args, ubn.Payload)
+	}
+}
+
+func TestMSNP13UUNRejectsOlderOnlyRecipient(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := loginMSNPTWN(t, cfg, "MSNP12", "bob@example.com", "secret")
+	bob.expect("SBS")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.sendPayload("UUN", []string{"4", "bob@example.com", "1"}, []byte(`<SNM/>`))
+	response := alice.expect("217")
+	if len(response.Args) == 0 || response.Args[0] != "4" {
+		t.Fatalf("unexpected older-recipient UUN response %#v", response.Args)
+	}
+}
+
+func TestMSNP13CombinedRMLPreservesReverseRevision(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+
+	alice.sendPayload("ADL", []string{"4"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
+	alice.expect("ADL")
+	bob.expect("ADD")
+	alice.sendPayload("RML", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
+	alice.expect("RML")
+	removal := bob.expect("REM")
+	if len(removal.Args) != 4 || removal.Args[1] != "RL" || removal.Args[2] == "0" || removal.Args[3] != "alice@example.com" {
+		t.Fatalf("unexpected reverse REM args %#v", removal.Args)
+	}
+}
+
+func TestPrivacyPresenceIncludesModernPresenceDetails(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.send("CHG", "4", "NLN", "42", "<msnobj/>")
+	alice.expect("CHG")
+	alice.sendPayload("RML", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="4" t="1"/></d></ml>`))
+	alice.expect("RML")
+
+	nln := bob.expect("NLN")
+	if len(nln.Args) != 5 || nln.Args[0] != "NLN" || nln.Args[1] != "alice@example.com" || nln.Args[3] != "42" || nln.Args[4] != "<msnobj/>" {
+		t.Fatalf("unexpected privacy NLN args %#v", nln.Args)
+	}
+}
