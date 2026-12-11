@@ -57,7 +57,6 @@ type OfflineMessage struct {
 	RecipientEmail string
 	Body           string
 	RunID          string
-	OriginIP       string
 	SentAt         time.Time
 	Read           bool
 }
@@ -139,7 +138,6 @@ func (s *Store) migrate() error {
 			recipient_email TEXT NOT NULL COLLATE NOCASE,
 			body TEXT NOT NULL,
 			run_id TEXT NOT NULL,
-			origin_ip TEXT NOT NULL,
 			sent_at INTEGER NOT NULL,
 			read_state INTEGER NOT NULL DEFAULT 0
 		)`,
@@ -1076,7 +1074,7 @@ const (
 	offlineMailboxByteLimit    = 409600
 )
 
-func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID, originIP string) (*OfflineMessage, error) {
+func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID string) (*OfflineMessage, error) {
 	sender, err := s.GetUser(senderEmail)
 	if err != nil {
 		return nil, err
@@ -1092,7 +1090,6 @@ func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body
 		RecipientEmail: recipient.Email,
 		Body:           body,
 		RunID:          strings.ToLower(strings.Trim(runID, "{}")),
-		OriginIP:       originIP,
 		SentAt:         time.Now().UTC(),
 	}
 	if message.RunID == "" {
@@ -1111,8 +1108,8 @@ func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body
 		return nil, ErrOfflineMailboxFull
 	}
 	_, err = tx.Exec(
-		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, origin_ip, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.OriginIP, message.SentAt.UnixNano(),
+		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.SentAt.UnixNano(),
 	)
 	if err != nil {
 		return nil, err
@@ -1127,7 +1124,7 @@ func scanOfflineMessage(row interface{ Scan(...any) error }) (*OfflineMessage, e
 	message := &OfflineMessage{}
 	var sentAt int64
 	var readState int
-	err := row.Scan(&message.ID, &message.SenderEmail, &message.SenderName, &message.RecipientEmail, &message.Body, &message.RunID, &message.OriginIP, &sentAt, &readState)
+	err := row.Scan(&message.ID, &message.SenderEmail, &message.SenderName, &message.RecipientEmail, &message.Body, &message.RunID, &sentAt, &readState)
 	if err != nil {
 		return nil, err
 	}
@@ -1136,7 +1133,7 @@ func scanOfflineMessage(row interface{ Scan(...any) error }) (*OfflineMessage, e
 	return message, nil
 }
 
-const offlineMessageColumns = `id, sender_email, sender_name, recipient_email, body, run_id, origin_ip, sent_at, read_state`
+const offlineMessageColumns = `id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state`
 
 func (s *Store) OfflineMessages(recipientEmail string) ([]OfflineMessage, error) {
 	rows, err := s.db.Query(`SELECT `+offlineMessageColumns+` FROM offline_messages WHERE recipient_email = ? ORDER BY sent_at, id`, NormalizeEmail(recipientEmail))

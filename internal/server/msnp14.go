@@ -2,7 +2,6 @@ package server
 
 import (
 	"errors"
-	"net"
 	"strconv"
 	"strings"
 )
@@ -77,11 +76,7 @@ func (n *notificationSession) handleUUM(trid, recipientEmail, networkIDValue, no
 			n.send("217", trid)
 			return true
 		}
-		originIP := ""
-		if remote := n.conn.conn.RemoteAddr(); remote != nil {
-			originIP, _, _ = net.SplitHostPort(remote.String())
-		}
-		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), originIP)
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID())
 		if err != nil {
 			if errors.Is(err, ErrOfflineMailboxFull) {
 				n.send("217", trid)

@@ -136,10 +136,10 @@ func TestOfflineMailboxQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	largeBody := strings.Repeat("a", offlineMailboxByteLimit-1024)
-	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", largeBody, "", ""); err != nil {
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", largeBody, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", strings.Repeat("a", 2048), "", ""); err != ErrOfflineMailboxFull {
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", strings.Repeat("a", 2048), ""); err != ErrOfflineMailboxFull {
 		t.Fatalf("expected mailbox quota failure, got %v", err)
 	}
 	messages, err := store.OfflineMessages("alice@example.com")

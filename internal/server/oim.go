@@ -59,7 +59,6 @@ func formatOfflineMessage(message *OfflineMessage) string {
 	fmt.Fprintf(&out, "From: %s<%s>\r\n", friendly, message.SenderEmail)
 	fmt.Fprintf(&out, "To: %s\r\n", message.RecipientEmail)
 	out.WriteString("Subject: \r\n")
-	fmt.Fprintf(&out, "X-OIM-originatingSource: %s\r\n", message.OriginIP)
 	out.WriteString("X-OIMProxy: MSNMSGR\r\n")
 	fmt.Fprintf(&out, "X-OriginalArrivalTime: %s FILETIME=[%s]\r\n", sent.Format("02 Jan 2006 15:04:05.0000")+" (UTC)", offlineFILETIME(sent))
 	fmt.Fprintf(&out, "Date: %s\r\n", pacific.Format("02 Jan 2006 15:04:05 -0700"))
