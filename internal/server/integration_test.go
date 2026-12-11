@@ -530,8 +530,9 @@ func TestMSNP7ContactGroups(t *testing.T) {
 	alice.expect("ADD")
 	alice.send("RMG", "12", groupID)
 	alice.expect("RMG")
-	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
-		t.Fatalf("exclusive group contact flags error %v, want %v", err, ErrContactMissing)
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("group deletion removed forward contact: %#v %v", flags, err)
 	}
 }
 
