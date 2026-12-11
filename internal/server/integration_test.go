@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"net"
@@ -1038,5 +1039,31 @@ func TestHiddenUUXDeliveredWhenVisibleAgain(t *testing.T) {
 	ubx := bob.expect("UBX")
 	if string(ubx.Payload) != string(payload) {
 		t.Fatalf("unexpected hidden UUX payload %q", ubx.Payload)
+	}
+}
+
+func TestRSTAuthFailureIsSOAPBodyFault(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.NewReader(`<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><wsse:Username xmlns:wsse="urn:test">alice@example.com</wsse:Username><wsse:Password xmlns:wsse="urn:test">wrong</wsse:Password></S:Body></S:Envelope>`)
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var envelope struct {
+		Body struct {
+			Fault struct {
+				Code string `xml:"faultcode"`
+			} `xml:"Fault"`
+		} `xml:"Body"`
+	}
+	if err := xml.NewDecoder(response.Body).Decode(&envelope); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(envelope.Body.Fault.Code, "FailedAuthentication") {
+		t.Fatalf("unexpected SOAP fault %#v", envelope.Body.Fault)
 	}
 }
