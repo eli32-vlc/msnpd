@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -13,6 +14,9 @@ import (
 const passportAuthPrefix = "Passport1.4 "
 
 func (s *Server) listenHTTPAuth(ctx context.Context) error {
+	if s.cfg.HTTPAuthTLSCert == "" && !loopbackListener(s.cfg.HTTPAuthAddr) {
+		return fmt.Errorf("HTTP auth listener %s is not loopback; configure http_auth_tls_cert and http_auth_tls_key", s.cfg.HTTPAuthAddr)
+	}
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", s.cfg.HTTPAuthAddr)
 	if err != nil {
@@ -38,11 +42,27 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 		_ = server.Shutdown(shutdownCtx)
 		ln.Close()
 	}()
-	err = server.Serve(ln)
+	if s.cfg.HTTPAuthTLSCert != "" {
+		err = server.ServeTLS(ln, s.cfg.HTTPAuthTLSCert, s.cfg.HTTPAuthTLSKey)
+	} else {
+		err = server.Serve(ln)
+	}
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
 		return nil
 	}
 	return err
+}
+
+func loopbackListener(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Split(host, "%")[0])
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
