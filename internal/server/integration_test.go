@@ -281,6 +281,21 @@ func TestBlockingContactBroadcastsOffline(t *testing.T) {
 	}
 }
 
+func TestHiddenUserCannotRequestSwitchboard(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	alice := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	alice.send("CHG", "1", "HDN")
+	alice.expect("CHG")
+	alice.send("XFR", "2", "SB")
+	response := alice.expect("913")
+	if len(response.Args) == 0 || response.Args[0] != "2" {
+		t.Fatalf("unexpected 913 args %#v", response.Args)
+	}
+}
+
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := WriteDefaultConfig(path); err != nil {

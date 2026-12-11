@@ -172,6 +172,10 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		if n.user == nil || len(args) < 2 || strings.ToUpper(args[1]) != "SB" {
 			return false
 		}
+		if !visibleStatus(n.currentStatus()) {
+			n.send("913", trid)
+			return true
+		}
 		_, token, err := n.server.hub.createChat(n.user.Email)
 		if err != nil {
 			n.send("500", trid)
