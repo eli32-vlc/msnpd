@@ -3161,7 +3161,7 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		}
 	}
 
-	adlPayload := []byte(`<ml><d n="live.com"><c n="` + circleID + `" l="1" t="9"/></d></ml>`)
+	adlPayload := []byte(`<ml><d n="live.com"><c n="` + circleGUID(circleID) + `" l="1" t="9"/></d></ml>`)
 	alice.sendPayload("ADL", []string{"8"}, adlPayload)
 	if ok := alice.expect("ADL"); len(ok.Args) != 2 || ok.Args[0] != "8" || ok.Args[1] != "OK" {
 		t.Fatalf("unexpected circle ADL response %#v", ok.Args)
@@ -3219,7 +3219,7 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle UBX payload %q", circleUBX.Payload)
 	}
 
-	blockPayload := []byte(`<ml><d n="live.com"><c n="` + circleID + `" l="4" t="9"/></d></ml>`)
+	blockPayload := []byte(`<ml><d n="live.com"><c n="` + circleGUID(circleID) + `" l="4" t="9"/></d></ml>`)
 	bob.sendPayload("ADL", []string{"10"}, blockPayload)
 	bob.expect("ADL")
 	offline := alice.expect("FLN")

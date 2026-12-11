@@ -73,10 +73,14 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 				return nil, "", errors.New("204")
 			}
 			if networkID == 9 {
-				if !strings.EqualFold(domain.Name, "live.com") || !validCircleID(contact.Name) {
+				circleID, ok := circleIDFromGUID(contact.Name)
+				if !ok && validCircleID(normalizeCircleID(contact.Name)) {
+					circleID, ok = normalizeCircleID(contact.Name), true
+				}
+				if !strings.EqualFold(domain.Name, "live.com") || !ok {
 					return nil, "", errors.New("933")
 				}
-				operations = append(operations, membershipOperation{bits: contact.Lists, networkID: networkID, circleID: normalizeCircleID(contact.Name)})
+				operations = append(operations, membershipOperation{bits: contact.Lists, networkID: networkID, circleID: circleID})
 				continue
 			}
 			email := NormalizeEmail(contact.Name + "@" + domain.Name)
