@@ -1293,6 +1293,25 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != "alice@example.com" || ok.Args[3] != "1" || ok.Args[4] != "0" {
 		t.Fatalf("unexpected MSNP15 SSO login response %#v", ok.Args)
 	}
+	profile := notification.expect("MSG")
+	profileText := string(profile.Payload)
+	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
+	if mspAuthStart < 0 {
+		t.Fatalf("MSNP15 profile missing MSPAuth credential %q", profileText)
+	}
+	profileTokenStart := mspAuthStart + len("MSPAuth: ")
+	if len(profileText) < profileTokenStart+authTokenLength {
+		t.Fatalf("MSNP15 profile MSPAuth credential is truncated %q", profileText)
+	}
+	profileToken := profileText[profileTokenStart : profileTokenStart+authTokenLength]
+	if profileToken == token {
+		t.Fatal("MSNP15 profile reused the SSO-only token as MSPAuth")
+	}
+	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, profileToken+mspAuthTicketSuffix)
+	cookieResponse.Body.Close()
+	if cookieResponse.StatusCode != http.StatusOK {
+		t.Fatalf("MSNP15 profile MSPAuth cookie rejected by address book: %d", cookieResponse.StatusCode)
+	}
 
 	notification.send("CHG", "5", "NLN", "1073791012")
 	notification.expect("CHG")
