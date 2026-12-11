@@ -163,6 +163,15 @@ func hasCircleMembershipOperation(operations []membershipOperation) bool {
 	return false
 }
 
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *notificationSession) handleCircleMembershipPayload(trid, command string, operations []membershipOperation) {
 	if len(operations) == 0 {
 		n.send("240", trid)
@@ -191,6 +200,7 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 	joins := make([]string, 0, len(operations))
 	leaves := make([]string, 0, len(operations))
 	blocks := make([]string, 0, len(operations))
+	unblocks := make([]string, 0, len(operations))
 	for _, operation := range operations {
 		membership, err := n.server.store.CircleMembership(operation.circleID, n.user.Email)
 		if err != nil {
@@ -204,6 +214,7 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 						failed = true
 						continue
 					}
+					unblocks = append(unblocks, operation.circleID)
 				}
 				joins = append(joins, operation.circleID)
 			}
@@ -212,7 +223,9 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 					failed = true
 					continue
 				}
-				blocks = append(blocks, operation.circleID)
+				if !membership.Blocking {
+					blocks = append(blocks, operation.circleID)
+				}
 			}
 			continue
 		}
@@ -231,13 +244,19 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 	}
 	n.send(command, trid, "OK")
 	for _, circleID := range joins {
+		hadUser := n.server.hub.circleHasUser(circleID, n.user.Email)
 		n.server.hub.joinCircle(circleID, n)
+		if hadUser && containsString(unblocks, circleID) {
+			n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
+			n.server.hub.broadcastCircleRoster(circleID)
+		}
 	}
 	for _, circleID := range leaves {
 		n.server.hub.leaveCircle(circleID, n)
 	}
 	for _, circleID := range blocks {
-		n.server.hub.leaveCircleForUser(circleID, n.user.Email)
+		n.server.hub.broadcastCircleBlocked(circleID, n.user.Email)
+		n.server.hub.broadcastCircleRoster(circleID)
 	}
 }
 

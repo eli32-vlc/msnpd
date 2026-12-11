@@ -413,30 +413,6 @@ func (h *hub) leaveCircle(circleID string, ns *notificationSession) {
 	h.broadcastCircleRoster(circleID)
 }
 
-func (h *hub) leaveCircleForUser(circleID, email string) {
-	circleID = normalizeCircleID(circleID)
-	email = NormalizeEmail(email)
-	removed := false
-	h.mu.Lock()
-	if sessions := h.circleSessions[circleID]; sessions != nil {
-		for session := range sessions {
-			if session.user != nil && NormalizeEmail(session.user.Email) == email {
-				delete(sessions, session)
-				removed = true
-			}
-		}
-		if len(sessions) == 0 {
-			delete(h.circleSessions, circleID)
-		}
-	}
-	h.mu.Unlock()
-	if !removed {
-		return
-	}
-	h.broadcastCirclePresence(circleID, email)
-	h.broadcastCircleRoster(circleID)
-}
-
 func circlePresenceAddress(circleID, email string) string {
 	return "1:" + NormalizeEmail(email) + ";via=9:" + circleGUID(circleID) + "@live.com"
 }
@@ -476,11 +452,23 @@ func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *no
 	}
 }
 
+func (h *hub) broadcastCircleBlocked(circleID, changedEmail string) {
+	changedEmail = NormalizeEmail(changedEmail)
+	for _, viewer := range h.circleSessionsCopy(circleID) {
+		if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
+			continue
+		}
+		viewer.send("FLN", circleFLNArgs(circleID, changedEmail, viewer.dialect)...)
+	}
+}
+
 func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
 	membership, membershipErr := h.store.CircleMembership(circleID, changedEmail)
-	blocked := membershipErr != nil || membership.Blocking
-	if blocked || !h.circleHasUser(circleID, changedEmail) {
+	if membershipErr != nil || membership.Blocking {
+		return
+	}
+	if !h.circleHasUser(circleID, changedEmail) {
 		for _, viewer := range h.circleSessionsCopy(circleID) {
 			if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
 				continue
@@ -752,6 +740,10 @@ func (h *hub) broadcastCircleUUX(changedEmail string, observed *notificationSess
 		return
 	}
 	for _, circleID := range h.circleIDsForJoinedUser(changedEmail) {
+		membership, err := h.store.CircleMembership(circleID, changedEmail)
+		if err != nil || membership.Blocking {
+			continue
+		}
 		address := circlePresenceAddress(circleID, changedEmail)
 		for _, viewer := range h.circleSessionsCopy(circleID) {
 			if viewer.dialect < 11 {

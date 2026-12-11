@@ -3219,9 +3219,27 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle UBX payload %q", circleUBX.Payload)
 	}
 
+	bobSecond := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+	defer bobSecond.conn.Close()
+	bobSecond.expect("MSG")
+	bobSecond.expect("UBX")
+	bobSecond.send("CHG", "5", "NLN", "2788999228:48")
+	bobSecond.expect("CHG")
+	bobSecond.send("USR", "7", "SHA", "A", base64.StdEncoding.EncodeToString([]byte(bobTicket)))
+	bobSecond.expect("USR")
+	bobSecond.expect("NFY")
+	bobSecond.sendPayload("ADL", []string{"8"}, adlPayload)
+	bobSecond.expect("ADL")
+	bobSecond.expect("NFY")
+	bobSecond.expect("NFY")
+
 	blockPayload := []byte(`<ml><d n="live.com"><c n="` + circleGUID(circleID) + `" l="4" t="9"/></d></ml>`)
 	bob.sendPayload("ADL", []string{"10"}, blockPayload)
 	bob.expect("ADL")
+	secondDeviceRoster := bobSecond.expect("NFY")
+	if !strings.Contains(string(secondDeviceRoster.Payload), "<id>1:alice@example.com</id>") {
+		t.Fatalf("second device did not receive updated circle roster: %q", secondDeviceRoster.Payload)
+	}
 	offline := alice.expect("FLN")
 	if len(offline.Args) != 2 || offline.Args[0] != circleAddress || offline.Args[1] != "0:0" {
 		t.Fatalf("unexpected circle block FLN %#v", offline.Args)
