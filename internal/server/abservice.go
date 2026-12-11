@@ -31,7 +31,7 @@ type soapRequestInfo struct {
 
 type xmlNode struct {
 	name     string
-	text     string
+	text     strings.Builder
 	children []*xmlNode
 }
 
@@ -64,7 +64,7 @@ func parseXMLTree(data []byte) (*xmlNode, error) {
 			stack = append(stack, node)
 		case xml.CharData:
 			if len(stack) > 0 {
-				stack[len(stack)-1].text += string(element)
+				_, _ = stack[len(stack)-1].text.Write(element)
 			}
 		case xml.EndElement:
 			if len(stack) == 0 || stack[len(stack)-1].name != element.Name.Local {
@@ -123,7 +123,7 @@ func xmlText(node *xmlNode) string {
 	if node == nil {
 		return ""
 	}
-	return strings.TrimSpace(node.text)
+	return strings.TrimSpace(node.text.String())
 }
 
 func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
