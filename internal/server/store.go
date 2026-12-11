@@ -146,6 +146,19 @@ func ValidEmail(email string) bool {
 	return at > 0 && at < len(email)-1 && !strings.ContainsAny(email, " \t\r\n")
 }
 
+func ValidTelephoneAddress(address string) bool {
+	rest, ok := strings.CutPrefix(address, "tel:+1")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func LegacyMD5(salt, password string) string {
 	sum := md5.Sum([]byte(salt + password))
 	return hex.EncodeToString(sum[:])
@@ -324,15 +337,27 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	if !ValidEmail(targetEmail) {
+	upperList := strings.ToUpper(list)
+	telephone := ValidTelephoneAddress(targetEmail)
+	if !ValidEmail(targetEmail) && !telephone {
 		return nil, errors.New("invalid target email")
 	}
-	target, err := s.GetUser(targetEmail)
-	if err != nil {
+	if telephone && upperList != "FL" {
 		return nil, ErrUserNotFound
 	}
-	if displayName == "" {
-		displayName = target.DisplayName
+	var target *User
+	if telephone {
+		if displayName == "" {
+			displayName = targetEmail
+		}
+	} else {
+		target, err = s.GetUser(targetEmail)
+		if err != nil {
+			return nil, ErrUserNotFound
+		}
+		if displayName == "" {
+			displayName = target.DisplayName
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -362,7 +387,6 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	forward, allow, block := forwardInt != 0, allowInt != 0, blockInt != 0
 
 	column := ""
-	upperList := strings.ToUpper(list)
 	switch upperList {
 	case "FL":
 		column = "forward"
@@ -392,10 +416,14 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, errors.New("unsupported list")
 	}
 
+	updateClause := column + ` = excluded.` + column
+	if column == "forward" {
+		updateClause += `, display_name = excluded.display_name`
+	}
 	_, err = tx.Exec(
 		`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block)
 		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, contact_email) DO UPDATE SET `+column+` = excluded.`+column+`, display_name = excluded.display_name`,
+		 ON CONFLICT(user_id, contact_email) DO UPDATE SET `+updateClause,
 		owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block),
 	)
 	if err != nil {
@@ -431,9 +459,13 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	target, err := s.GetUser(targetEmail)
-	if err != nil {
-		return nil, ErrUserNotFound
+	telephone := ValidTelephoneAddress(targetEmail)
+	var target *User
+	if !telephone {
+		target, err = s.GetUser(targetEmail)
+		if err != nil {
+			return nil, ErrUserNotFound
+		}
 	}
 	column := ""
 	upperList := strings.ToUpper(list)
@@ -490,7 +522,7 @@ func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list strin
 	}
 	mutation := &ContactMutation{Revision: revision, ForwardAdded: reverseChanged}
 	if list == "FL" && reverseChanged {
-		if target.ID == owner.ID {
+		if target == nil || target.ID == owner.ID {
 			mutation.ReverseRevision = revision
 		} else {
 			mutation.ReverseRevision, err = s.bumpRevision(tx, target.ID)
@@ -786,15 +818,17 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 			if _, err := tx.Exec(`DELETE FROM contacts WHERE user_id = ? AND contact_email = ? AND forward = 0 AND allow = 0 AND block = 0`, owner.ID, email); err != nil {
 				return nil, err
 			}
-			var targetID int64
-			if err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, email).Scan(&targetID); err != nil {
-				return nil, err
+			if !ValidTelephoneAddress(email) {
+				var targetID int64
+				if err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, email).Scan(&targetID); err != nil {
+					return nil, err
+				}
+				reverseRevision, err := s.bumpRevision(tx, targetID)
+				if err != nil {
+					return nil, err
+				}
+				removal.RemovedContacts = append(removal.RemovedContacts, RemovedReverseContact{Email: email, ReverseRevision: reverseRevision})
 			}
-			reverseRevision, err := s.bumpRevision(tx, targetID)
-			if err != nil {
-				return nil, err
-			}
-			removal.RemovedContacts = append(removal.RemovedContacts, RemovedReverseContact{Email: email, ReverseRevision: reverseRevision})
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, groupID); err != nil {
@@ -817,8 +851,10 @@ func (s *Store) RemoveContactFromGroup(ownerEmail, targetEmail string, groupID i
 		return 0, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	if _, err := s.GetUser(targetEmail); err != nil {
-		return 0, ErrUserNotFound
+	if !ValidTelephoneAddress(targetEmail) {
+		if _, err := s.GetUser(targetEmail); err != nil {
+			return 0, ErrUserNotFound
+		}
 	}
 	exists, err := s.groupExists(owner.ID, groupID)
 	if err != nil {

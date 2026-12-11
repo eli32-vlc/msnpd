@@ -191,3 +191,48 @@ func TestUserPropertiesPersistAndRevise(t *testing.T) {
 		t.Fatalf("property not removed %#v", properties)
 	}
 }
+
+func TestRemoveGroupAllowsTelephoneOnlyContact(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "tel:+15551111222", "John"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "tel:+15551111222", "John", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveGroup("alice@example.com", group.ID); err != nil {
+		t.Fatalf("removing group with telephone contact: %v", err)
+	}
+}
+
+func TestPrivacyListAdditionPreservesContactDisplayName(t *testing.T) {
+	store := openTestStore(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bobby"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	contact, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contact.DisplayName != "Bobby" {
+		t.Fatalf("display name %q, want Bobby", contact.DisplayName)
+	}
+}

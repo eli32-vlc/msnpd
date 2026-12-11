@@ -106,12 +106,22 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		s.chat = chat
 		roster := chat.roster(s)
 		chat.join(s)
+		viewerDialect := s.server.hub.notificationDialect(user.Email)
 		for i, participant := range roster {
-			s.send("IRO", trid, fmt.Sprint(i+1), fmt.Sprint(len(roster)), participant.user.Email, participant.user.DisplayName)
+			args := []string{trid, fmt.Sprint(i + 1), fmt.Sprint(len(roster)), participant.user.Email, participant.user.DisplayName}
+			if viewerDialect >= 12 {
+				args = append(args, s.server.hub.switchboardCapabilities(participant.user.Email))
+			}
+			s.send("IRO", args...)
 		}
 		s.send("ANS", trid, "OK")
 		for _, participant := range roster {
-			participant.send("JOI", user.Email, user.DisplayName)
+			args := []string{user.Email, user.DisplayName}
+			participantDialect := s.server.hub.notificationDialect(participant.user.Email)
+			if participantDialect >= 12 {
+				args = append(args, s.server.hub.switchboardCapabilities(user.Email))
+			}
+			participant.send("JOI", args...)
 		}
 		return true
 

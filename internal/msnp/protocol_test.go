@@ -66,3 +66,25 @@ func TestReadMessageRejectsOversizedCommandLine(t *testing.T) {
 		t.Fatal("expected oversized command line to fail")
 	}
 }
+
+func TestReadGCFRequestWithoutPayload(t *testing.T) {
+	msg, err := ReadMessage(bufio.NewReader(strings.NewReader("GCF 4 Shields.xml\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 2 || len(msg.Payload) != 0 {
+		t.Fatalf("unexpected GCF request %#v payload %q", msg.Args, msg.Payload)
+	}
+}
+
+func TestReadGCFResponseWithPayload(t *testing.T) {
+	payload := []byte("<config/>")
+	raw := append([]byte("GCF 4 Shields.xml 9\r\n"), payload...)
+	msg, err := ReadMessage(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 2 || string(msg.Payload) != string(payload) {
+		t.Fatalf("unexpected GCF response %#v payload %q", msg.Args, msg.Payload)
+	}
+}
