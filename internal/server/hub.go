@@ -742,6 +742,31 @@ func (h *hub) broadcastUUX(changedEmail string) {
 		}
 		viewer.sendPayload("UBX", ubxArgs(changedEmail, viewer.dialect), payload)
 	}
+	h.broadcastCircleUUX(changedEmail, observed)
+}
+
+func (h *hub) broadcastCircleUUX(changedEmail string, observed *notificationSession) {
+	changedEmail = NormalizeEmail(changedEmail)
+	status, _, online := h.presenceSession(changedEmail)
+	if !online || !visibleStatus(status) {
+		return
+	}
+	for _, circleID := range h.circleIDsForJoinedUser(changedEmail) {
+		address := circlePresenceAddress(circleID, changedEmail)
+		for _, viewer := range h.circleSessionsCopy(circleID) {
+			if viewer.dialect < 11 {
+				continue
+			}
+			if NormalizeEmail(viewer.user.Email) == changedEmail && viewer.dialect < 16 {
+				continue
+			}
+			payload := h.composedUUXPayload(observed, viewer)
+			if len(payload) == 0 {
+				continue
+			}
+			viewer.sendPayload("UBX", []string{address}, payload)
+		}
+	}
 }
 
 func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {

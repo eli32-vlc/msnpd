@@ -3206,6 +3206,19 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle presence update %#v", presence.Args)
 	}
 
+	alice.sendPayload("UUX", []string{"9"}, []byte(`<Data><PSM>circle personal message</PSM><CurrentMedia></CurrentMedia></Data>`))
+	alice.expect("UUX")
+	circleUBX := (*msnp.Message)(nil)
+	for circleUBX == nil {
+		frame := bob.expectAny()
+		if frame.Command == "UBX" && len(frame.Args) > 0 && frame.Args[0] == aliceCircleAddress {
+			circleUBX = frame
+		}
+	}
+	if !strings.Contains(string(circleUBX.Payload), "<PSM>circle personal message</PSM>") {
+		t.Fatalf("unexpected circle UBX payload %q", circleUBX.Payload)
+	}
+
 	blockPayload := []byte(`<ml><d n="live.com"><c n="` + circleID + `" l="4" t="9"/></d></ml>`)
 	bob.sendPayload("ADL", []string{"10"}, blockPayload)
 	bob.expect("ADL")
