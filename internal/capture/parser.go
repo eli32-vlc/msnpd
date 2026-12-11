@@ -36,13 +36,21 @@ func (p *Parser) Feed(data []byte) []Frame {
 
 		payloadLength := 0
 		if msnp.HasPayload(fields[0]) && len(fields) > 1 {
-			n, err := strconv.Atoi(fields[len(fields)-1])
-			maxInt := int(^uint(0) >> 1)
-			if err != nil || n < 0 || n > msnp.MaxPayloadBytes || n > maxInt-lineEnd-1 {
+			last := fields[len(fields)-1]
+			n, err := strconv.Atoi(last)
+			if err == nil {
+				maxInt := int(^uint(0) >> 1)
+				if n < 0 || n > msnp.MaxPayloadBytes || n > maxInt-lineEnd-1 {
+					p.buf = p.buf[lineEnd+1:]
+					continue
+				}
+				if fields[0] != "QRY" || len(fields) >= 3 {
+					payloadLength = n
+				}
+			} else if numericToken(last) {
 				p.buf = p.buf[lineEnd+1:]
 				continue
 			}
-			payloadLength = n
 		}
 		total := lineEnd + 1 + payloadLength
 		if len(p.buf) < total {
@@ -52,6 +60,21 @@ func (p *Parser) Feed(data []byte) []Frame {
 		frames = append(frames, Frame{Line: line, Payload: payload})
 		p.buf = p.buf[total:]
 	}
+}
+
+func numericToken(text string) bool {
+	if text == "" {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		if i == 0 && text[i] == '-' {
+			continue
+		}
+		if text[i] < '0' || text[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func PrintablePayload(payload []byte) (string, bool) {

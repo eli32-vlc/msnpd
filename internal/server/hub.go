@@ -171,6 +171,33 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	}
 }
 
+func (h *hub) broadcastProperty(changedEmail, key, value string, revision int) {
+	if key == "MBE" {
+		return
+	}
+	for _, viewer := range h.onlineSessions() {
+		if viewer.dialect < 5 {
+			continue
+		}
+		if NormalizeEmail(viewer.user.Email) == NormalizeEmail(changedEmail) {
+			continue
+		}
+		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
+		if err != nil || !allowed {
+			continue
+		}
+		args := []string{fmt.Sprint(revision), NormalizeEmail(changedEmail), key}
+		if value != "" {
+			args = append(args, value)
+		}
+		viewer.send("BPR", args...)
+	}
+}
+
 func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {
 	status, online := h.presence(observedEmail)
 	if !online {

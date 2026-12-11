@@ -24,6 +24,8 @@ var payloadCommands = map[string]bool{
 	"SDG": true,
 	"VAS": true,
 	"SDC": true,
+	"PAG": true,
+	"IPG": true,
 }
 
 const (

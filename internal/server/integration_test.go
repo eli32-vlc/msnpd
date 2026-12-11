@@ -111,8 +111,13 @@ func waitForListener(t *testing.T, address string) {
 
 func loginMSNP2(t *testing.T, cfg Config, store *Store, email, password string) *testClient {
 	t.Helper()
+	return loginMSNP(t, cfg, store, "MSNP2", email, password)
+}
+
+func loginMSNP(t *testing.T, cfg Config, store *Store, version, email, password string) *testClient {
+	t.Helper()
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
-	dispatch.send("VER", "1", "MSNP2", "CVR0")
+	dispatch.send("VER", "1", version, "CVR0")
 	dispatch.expect("VER")
 	dispatch.send("INF", "2")
 	dispatch.expect("INF")
@@ -124,7 +129,7 @@ func loginMSNP2(t *testing.T, cfg Config, store *Store, email, password string) 
 	dispatch.conn.Close()
 
 	notification := dialTestClient(t, cfg.NotificationAddr)
-	notification.send("VER", "1", "MSNP2", "CVR0")
+	notification.send("VER", "1", version, "CVR0")
 	notification.expect("VER")
 	notification.send("INF", "2")
 	notification.expect("INF")
@@ -307,5 +312,172 @@ func TestConfigRoundTrip(t *testing.T) {
 	}
 	if cfg.DatabasePath == "" || cfg.DispatchAddr == "" {
 		t.Fatalf("bad config %#v", cfg)
+	}
+}
+
+func TestMSNP6ChallengeResponse(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP6", "alice@example.com", "secret")
+	alice.send("CHG", "5", "NLN")
+	alice.expect("CHG")
+	challenge := alice.expect("CHL")
+	if len(challenge.Args) < 2 || len(challenge.Args[1]) != 20 {
+		t.Fatalf("unexpected CHL args %#v", challenge.Args)
+	}
+	response := LegacyMD5(challenge.Args[1], "Q1P7W2E4J9R8U3S5")
+	alice.sendPayload("QRY", []string{"6", "msmsgs@msnmsgr.com"}, []byte(response))
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		line, err := alice.r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("waiting for bare QRY response: %v", err)
+		}
+		if strings.HasPrefix(line, "QRY ") {
+			break
+		}
+	}
+}
+
+func TestMSNP5PropertiesPersist(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP5", "alice@example.com", "secret")
+	alice.send("PRP", "5", "PHH", "1 (222) 3333")
+	response := alice.expect("PRP")
+	if len(response.Args) < 4 || response.Args[2] != "PHH" || response.Args[3] != "1 (222) 3333" {
+		t.Fatalf("unexpected PRP args %#v", response.Args)
+	}
+	properties, err := store.UserProperties("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if properties["PHH"] != "1 (222) 3333" {
+		t.Fatalf("stored PHH %q", properties["PHH"])
+	}
+}
+
+func TestMSNP7ContactGroups(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP7", "alice@example.com", "secret")
+	alice.send("SYN", "5", "0")
+	alice.expect("SYN")
+	alice.expect("GTC")
+	alice.expect("BLP")
+	defaultGroup := alice.expect("LSG")
+	if len(defaultGroup.Args) < 7 || defaultGroup.Args[4] != "0" || defaultGroup.Args[5] != "Other Contacts" {
+		t.Fatalf("unexpected default LSG args %#v", defaultGroup.Args)
+	}
+
+	alice.send("ADG", "6", "Friends", "0")
+	adg := alice.expect("ADG")
+	if len(adg.Args) < 5 {
+		t.Fatalf("unexpected ADG args %#v", adg.Args)
+	}
+	groupID := adg.Args[3]
+	if groupID == "0" {
+		t.Fatalf("ADG returned default group id")
+	}
+
+	alice.send("ADD", "7", "FL", "bob@example.com", "Bob", groupID)
+	add := alice.expect("ADD")
+	if len(add.Args) < 6 || add.Args[5] != groupID {
+		t.Fatalf("unexpected grouped ADD args %#v", add.Args)
+	}
+
+	alice.send("SYN", "8", "0")
+	alice.expect("SYN")
+	lst := alice.expect("LST")
+	if len(lst.Args) < 8 || lst.Args[1] != "FL" || lst.Args[7] != groupID {
+		t.Fatalf("unexpected grouped LST args %#v", lst.Args)
+	}
+
+	alice.send("REM", "9", "FL", "bob@example.com", groupID)
+	rem := alice.expect("REM")
+	if len(rem.Args) < 5 || rem.Args[4] != groupID {
+		t.Fatalf("unexpected grouped REM args %#v", rem.Args)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !flags.Forward {
+		t.Fatal("group-only REM removed the forward-list contact")
+	}
+
+	alice.send("REM", "10", "FL", "bob@example.com", "0")
+	defaultREM := alice.expect("REM")
+	if len(defaultREM.Args) < 5 || defaultREM.Args[4] != "0" {
+		t.Fatalf("unexpected default-group REM args %#v", defaultREM.Args)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !flags.Forward {
+		t.Fatal("default-group REM removed the forward-list contact")
+	}
+
+	alice.send("ADD", "11", "FL", "bob@example.com", "Bob", groupID)
+	alice.expect("ADD")
+	alice.send("RMG", "12", groupID)
+	alice.expect("RMG")
+	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
+		t.Fatalf("exclusive group contact flags error %v, want %v", err, ErrContactMissing)
+	}
+}
+
+func TestForwardListSyncOmitsBlockedContactProperties(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SetUserProperty("bob@example.com", "PHH", "1 (222) 3333"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "BL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP5", "alice@example.com", "secret")
+	alice.send("SYN", "5", "0")
+	alice.expect("SYN")
+	first := alice.expect("LST")
+	if len(first.Args) < 2 || first.Args[1] != "FL" {
+		t.Fatalf("unexpected first LST args %#v", first.Args)
+	}
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	next, err := msnp.ReadMessage(alice.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Command == "BPR" {
+		t.Fatalf("blocked contact property leaked in BPR args %#v", next.Args)
+	}
+	if next.Command != "LST" {
+		t.Fatalf("unexpected frame after FL sync: %s %#v", next.Command, next.Args)
 	}
 }

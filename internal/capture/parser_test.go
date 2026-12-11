@@ -42,3 +42,14 @@ func TestParserRejectsOversizedLengthWithoutPanic(t *testing.T) {
 		t.Fatalf("unexpected frames %#v", frames)
 	}
 }
+
+func TestParserKeepsBarePayloadCommandResponses(t *testing.T) {
+	p := &Parser{}
+	frames := p.Feed([]byte("QRY 6\r\nPNG 7\r\nSDC 8 OK\r\n"))
+	if len(frames) != 3 {
+		t.Fatalf("got %d frames, want 3: %#v", len(frames), frames)
+	}
+	if frames[0].Line != "QRY 6" || frames[1].Line != "PNG 7" || frames[2].Line != "SDC 8 OK" {
+		t.Fatalf("unexpected frame lines %#v", frames)
+	}
+}

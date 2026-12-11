@@ -139,7 +139,7 @@ func negotiateDialect(args []string) int {
 			continue
 		}
 		n, err := strconv.Atoi(strings.TrimPrefix(arg, "MSNP"))
-		if err == nil && n >= 2 && n <= 3 && n > best {
+		if err == nil && n >= 2 && n <= 7 && n > best {
 			best = n
 		}
 	}
