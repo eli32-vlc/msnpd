@@ -210,6 +210,10 @@ func TestRemoveGroupAllowsTelephoneOnlyContact(t *testing.T) {
 	if _, err := store.RemoveGroup("alice@example.com", group.ID); err != nil {
 		t.Fatalf("removing group with telephone contact: %v", err)
 	}
+	flags, err := store.ContactFlags("alice@example.com", "tel:+15551111222")
+	if err != nil || !flags.Forward {
+		t.Fatalf("group deletion removed forward contact: %#v %v", flags, err)
+	}
 }
 
 func TestPrivacyListAdditionPreservesContactDisplayName(t *testing.T) {

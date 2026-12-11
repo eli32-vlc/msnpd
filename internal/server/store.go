@@ -825,29 +825,6 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, email, groupID); err != nil {
 			return nil, err
 		}
-		var remaining int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, email).Scan(&remaining); err != nil {
-			return nil, err
-		}
-		if remaining == 0 {
-			if _, err := tx.Exec(`UPDATE contacts SET forward = 0 WHERE user_id = ? AND contact_email = ?`, owner.ID, email); err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(`DELETE FROM contacts WHERE user_id = ? AND contact_email = ? AND forward = 0 AND allow = 0 AND block = 0`, owner.ID, email); err != nil {
-				return nil, err
-			}
-			if !ValidTelephoneAddress(email) {
-				var targetID int64
-				if err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, email).Scan(&targetID); err != nil {
-					return nil, err
-				}
-				reverseRevision, err := s.bumpRevision(tx, targetID)
-				if err != nil {
-					return nil, err
-				}
-				removal.RemovedContacts = append(removal.RemovedContacts, RemovedReverseContact{Email: email, ReverseRevision: reverseRevision})
-			}
-		}
 	}
 	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, groupID); err != nil {
 		return nil, err
