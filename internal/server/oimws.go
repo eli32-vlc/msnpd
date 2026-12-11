@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/mail"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -272,7 +273,12 @@ func (s *Server) handleOIMWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.SaveOfflineMessage(user.Email, friendlyName, recipient.Email, decodedBody, runID); err != nil {
+	sequenceValue, err := strconv.Atoi(sequenceNumber)
+	if err != nil || sequenceValue < 1 {
+		writeOIMFault(w, namespace, "InvalidContent", "")
+		return
+	}
+	if _, err := s.store.SaveOfflineMessage(user.Email, friendlyName, recipient.Email, decodedBody, runID, sequenceValue); err != nil {
 		if errors.Is(err, ErrOfflineMailboxFull) {
 			writeOIMFault(w, namespace, "SenderThrottleLimitExceeded", "")
 		} else {

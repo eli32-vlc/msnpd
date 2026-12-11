@@ -2295,6 +2295,16 @@ func TestOIMWSStoreOfflineMessage(t *testing.T) {
 	if len(messages) != 2 {
 		t.Fatalf("Store2 message was not stored: %#v", messages)
 	}
+	sequences := make(map[int]bool)
+	for _, message := range messages {
+		sequences[message.Sequence] = true
+		if message.Sequence == 2 && !strings.Contains(formatOfflineMessage(&message), "X-OIM-Sequence-Num: 2\r\n") {
+			t.Fatalf("formatted OimWS message lost sequence number: %#v", message)
+		}
+	}
+	if !sequences[1] || !sequences[2] {
+		t.Fatalf("unexpected stored OimWS sequences %#v", messages)
+	}
 }
 
 func TestMSNP18OfflineMessageRetrieval(t *testing.T) {

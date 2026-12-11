@@ -53,7 +53,7 @@ func formatOfflineMessage(message *OfflineMessage) string {
 	out.WriteString("Content-Transfer-Encoding: base64\r\n")
 	out.WriteString("X-OIM-Message-Type: OfflineMessage\r\n")
 	fmt.Fprintf(&out, "X-OIM-Run-Id: {%s}\r\n", strings.ToUpper(message.RunID))
-	out.WriteString("X-OIM-Sequence-Num: 1\r\n")
+	fmt.Fprintf(&out, "X-OIM-Sequence-Num: %d\r\n", message.Sequence)
 	out.WriteString("X-Message-Info: cwRBnLifKNE8dVZlNj6AiX8142B67OTjG9BFMLMyzuui1H4Xx7m3NQ==\r\n")
 	fmt.Fprintf(&out, "Received: from OIM-SSI02.phx.gbl ([65.54.237.206]) by oim1-f1.hotmail.com with Microsoft SMTPSVC(6.0.3790.211);\r\n\t %s\r\n", pacific.Format("Mon, 02 Jan 2006 15:04:05 -0700"))
 	fmt.Fprintf(&out, "From: %s<%s>\r\n", friendly, message.SenderEmail)

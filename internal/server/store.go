@@ -57,6 +57,7 @@ type OfflineMessage struct {
 	RecipientEmail string
 	Body           string
 	RunID          string
+	Sequence       int
 	SentAt         time.Time
 	Read           bool
 }
@@ -138,6 +139,7 @@ func (s *Store) migrate() error {
 			recipient_email TEXT NOT NULL COLLATE NOCASE,
 			body TEXT NOT NULL,
 			run_id TEXT NOT NULL,
+			sequence_num INTEGER NOT NULL DEFAULT 1,
 			sent_at INTEGER NOT NULL,
 			read_state INTEGER NOT NULL DEFAULT 0
 		)`,
@@ -157,7 +159,10 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	return s.ensureAuthTokenBinarySecret()
+	if err := s.ensureAuthTokenBinarySecret(); err != nil {
+		return err
+	}
+	return s.ensureOfflineMessageSequence()
 }
 
 func (s *Store) ensureAuthTokenBinarySecret() error {
@@ -186,6 +191,35 @@ func (s *Store) ensureAuthTokenBinarySecret() error {
 		return nil
 	}
 	_, err = s.db.Exec(`ALTER TABLE auth_tokens ADD COLUMN binary_secret TEXT`)
+	return err
+}
+
+func (s *Store) ensureOfflineMessageSequence() error {
+	rows, err := s.db.Query(`PRAGMA table_info(offline_messages)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasColumn := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "sequence_num" {
+			hasColumn = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasColumn {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE offline_messages ADD COLUMN sequence_num INTEGER NOT NULL DEFAULT 1`)
 	return err
 }
 
@@ -1074,7 +1108,7 @@ const (
 	offlineMailboxByteLimit    = 409600
 )
 
-func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID string) (*OfflineMessage, error) {
+func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID string, sequence int) (*OfflineMessage, error) {
 	sender, err := s.GetUser(senderEmail)
 	if err != nil {
 		return nil, err
@@ -1090,10 +1124,14 @@ func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body
 		RecipientEmail: recipient.Email,
 		Body:           body,
 		RunID:          strings.ToLower(strings.Trim(runID, "{}")),
+		Sequence:       sequence,
 		SentAt:         time.Now().UTC(),
 	}
 	if message.RunID == "" {
 		message.RunID = randomUUID()
+	}
+	if message.Sequence < 1 {
+		return nil, errors.New("invalid offline-message sequence")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1108,8 +1146,8 @@ func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body
 		return nil, ErrOfflineMailboxFull
 	}
 	_, err = tx.Exec(
-		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.SentAt.UnixNano(),
+		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, sequence_num, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.Sequence, message.SentAt.UnixNano(),
 	)
 	if err != nil {
 		return nil, err
@@ -1124,7 +1162,7 @@ func scanOfflineMessage(row interface{ Scan(...any) error }) (*OfflineMessage, e
 	message := &OfflineMessage{}
 	var sentAt int64
 	var readState int
-	err := row.Scan(&message.ID, &message.SenderEmail, &message.SenderName, &message.RecipientEmail, &message.Body, &message.RunID, &sentAt, &readState)
+	err := row.Scan(&message.ID, &message.SenderEmail, &message.SenderName, &message.RecipientEmail, &message.Body, &message.RunID, &message.Sequence, &sentAt, &readState)
 	if err != nil {
 		return nil, err
 	}
@@ -1133,7 +1171,7 @@ func scanOfflineMessage(row interface{ Scan(...any) error }) (*OfflineMessage, e
 	return message, nil
 }
 
-const offlineMessageColumns = `id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state`
+const offlineMessageColumns = `id, sender_email, sender_name, recipient_email, body, run_id, sequence_num, sent_at, read_state`
 
 func (s *Store) OfflineMessages(recipientEmail string) ([]OfflineMessage, error) {
 	rows, err := s.db.Query(`SELECT `+offlineMessageColumns+` FROM offline_messages WHERE recipient_email = ? ORDER BY sent_at, id`, NormalizeEmail(recipientEmail))
