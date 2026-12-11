@@ -107,7 +107,7 @@ func (n *notificationSession) sendCircleBootstraps() {
 }
 
 func (h *hub) sendCircleRoster(circleID string, viewer *notificationSession) {
-	if viewer.user == nil {
+	if !h.circleViewerAccepted(circleID, viewer) {
 		return
 	}
 	viewerEmail := NormalizeEmail(viewer.user.Email)
@@ -144,11 +144,7 @@ func (h *hub) sendCircleRoster(circleID string, viewer *notificationSession) {
 }
 
 func (h *hub) sendCircleProps(circleID string, viewer *notificationSession) {
-	if viewer.user == nil {
-		return
-	}
-	membership, err := h.store.CircleMembership(circleID, viewer.user.Email)
-	if err != nil || membership.State != circleStateAccepted {
+	if !h.circleViewerAccepted(circleID, viewer) {
 		return
 	}
 	circle, err := h.store.Circle(circleID)

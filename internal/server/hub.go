@@ -440,7 +440,7 @@ func (h *hub) leaveCircleForUser(circleID, email string) {
 
 func (h *hub) broadcastCircleUserDeleted(circleID, email string) {
 	for _, viewer := range h.circleSessionsCopy(circleID) {
-		if viewer.user == nil {
+		if !h.circleViewerAccepted(circleID, viewer) {
 			continue
 		}
 		viewer.sendPayload("NFY", []string{"DEL"}, circleDeletionNFYPayload(circleID, viewer.user.Email, email))
@@ -463,7 +463,18 @@ func circleFLNArgs(circleID, email string, dialect int) []string {
 	return args
 }
 
+func (h *hub) circleViewerAccepted(circleID string, viewer *notificationSession) bool {
+	if viewer == nil || viewer.user == nil {
+		return false
+	}
+	membership, err := h.store.CircleMembership(circleID, viewer.user.Email)
+	return err == nil && membership.State == circleStateAccepted
+}
+
 func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *notificationSession) {
+	if !h.circleViewerAccepted(circleID, viewer) {
+		return
+	}
 	changedEmail = NormalizeEmail(changedEmail)
 	membership, err := h.store.CircleMembership(circleID, changedEmail)
 	if err != nil || membership.Blocking {
@@ -489,7 +500,7 @@ func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *no
 func (h *hub) broadcastCircleBlocked(circleID, changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
 	for _, viewer := range h.circleSessionsCopy(circleID) {
-		if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
+		if !h.circleViewerAccepted(circleID, viewer) || (viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail) {
 			continue
 		}
 		viewer.send("FLN", circleFLNArgs(circleID, changedEmail, viewer.dialect)...)
@@ -504,7 +515,7 @@ func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
 	}
 	if !h.circleHasUser(circleID, changedEmail) {
 		for _, viewer := range h.circleSessionsCopy(circleID) {
-			if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
+			if !h.circleViewerAccepted(circleID, viewer) || (viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail) {
 				continue
 			}
 			viewer.send("FLN", circleFLNArgs(circleID, changedEmail, viewer.dialect)...)
@@ -517,7 +528,7 @@ func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
 		return
 	}
 	for _, viewer := range h.circleSessionsCopy(circleID) {
-		if viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail {
+		if !h.circleViewerAccepted(circleID, viewer) || (viewer.user != nil && NormalizeEmail(viewer.user.Email) == changedEmail) {
 			continue
 		}
 		if online && visibleStatus(status) {
