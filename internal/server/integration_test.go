@@ -237,38 +237,17 @@ func TestAddForwardListSendsExistingPresence(t *testing.T) {
 	}
 }
 
-func TestInvisibleSessionDoesNotHideVisibleSession(t *testing.T) {
+func TestSecondLoginDisconnectsFirstMSNP2Session(t *testing.T) {
 	cfg, store := startTestServer(t)
-	for _, user := range []struct{ email, name string }{
-		{"alice@example.com", "Alice"},
-		{"bob@example.com", "Bob"},
-	} {
-		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
-			t.Fatal(err)
-		}
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
 	}
 
-	bob := loginMSNP2(t, cfg, store, "bob@example.com", "secret")
-	bob.send("ADD", "1", "FL", "alice@example.com", "Alice")
-	bob.expect("ADD")
-	bob.send("CHG", "2", "NLN")
-	bob.expect("CHG")
-
-	aliceFirst := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
-	aliceFirst.send("CHG", "1", "NLN")
-	aliceFirst.expect("CHG")
-	bob.expect("NLN")
-
-	aliceSecond := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
-	aliceSecond.send("CHG", "1", "NLN")
-	aliceSecond.expect("CHG")
-	bob.expect("NLN")
-
-	aliceFirst.send("CHG", "2", "HDN")
-	aliceFirst.expect("CHG")
-	update := bob.expect("NLN")
-	if len(update.Args) < 2 || update.Args[1] != "alice@example.com" {
-		t.Fatalf("unexpected presence update %#v", update.Args)
+	first := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	out := first.expect("OUT")
+	if len(out.Args) == 0 || out.Args[0] != "OTH" {
+		t.Fatalf("unexpected OUT args %#v", out.Args)
 	}
 }
 

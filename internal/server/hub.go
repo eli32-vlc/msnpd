@@ -94,6 +94,16 @@ func (h *hub) notificationSessions(email string) []*notificationSession {
 	return out
 }
 
+func (h *hub) disconnectOtherNotifications(email string, current *notificationSession) {
+	for _, session := range h.notificationSessions(email) {
+		if session == current {
+			continue
+		}
+		session.send("OUT", "OTH")
+		session.conn.close()
+	}
+}
+
 func (h *hub) onlineSessions() []*notificationSession {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
