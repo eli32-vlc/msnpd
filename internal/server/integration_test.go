@@ -178,7 +178,9 @@ func loginMSNPTWN(t *testing.T, cfg Config, version, email, password string) *te
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
 	dispatch.send("VER", "1", version, "CVR0")
 	dispatch.expect("VER")
-	dispatch.send("USR", "2", "TWN", "I", email)
+	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "6.2.0205", "msnmsgr")
+	dispatch.expect("CVR")
+	dispatch.send("USR", "3", "TWN", "I", email)
 	xfr := dispatch.expect("XFR")
 	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
 		t.Fatalf("unexpected dispatch XFR args %#v", xfr.Args)

@@ -30,6 +30,9 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			c.send("INF", trid, "MD5")
+		case "CVR":
+			latest, minimum, downloadURL := clientVersionInfo(dialect)
+			c.send("CVR", trid, latest, latest, minimum, downloadURL, "http://messenger.msn.com/")
 		case "USR":
 			if len(msg.Args) < 4 || !strings.EqualFold(msg.Args[2], "I") || (!strings.EqualFold(msg.Args[1], "MD5") && !strings.EqualFold(msg.Args[1], "TWN")) || (strings.EqualFold(msg.Args[1], "MD5") && dialect >= 8) || (strings.EqualFold(msg.Args[1], "TWN") && dialect < 8) {
 				c.send("911", trid)
