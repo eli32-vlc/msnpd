@@ -208,11 +208,19 @@ func (h *hub) presence(email string) (string, bool) {
 }
 
 func (h *hub) presenceSession(email string) (string, *notificationSession, bool) {
+	return h.selectPresenceSession(email, false)
+}
+
+func (h *hub) presenceSessionIncludingHidden(email string) (string, *notificationSession, bool) {
+	return h.selectPresenceSession(email, true)
+}
+
+func (h *hub) selectPresenceSession(email string, includeHidden bool) (string, *notificationSession, bool) {
 	sessions := h.notificationSessions(email)
 	var selected *notificationSession
 	for _, ns := range sessions {
 		status := ns.currentStatus()
-		if !visibleStatus(status) {
+		if status == "" || status == "FLN" || (!includeHidden && !visibleStatus(status)) {
 			continue
 		}
 		if selected == nil || ns.notificationOrder < selected.notificationOrder {
@@ -569,7 +577,8 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			if err != nil {
 				continue
 			}
-			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			ownerStatus, _, ownerOnline := h.presenceSessionIncludingHidden(changedEmail)
+			h.sendMSNP21UserPresence(viewer, changedUser, ownerStatus, ownerOnline, "Partial")
 			continue
 		}
 		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
@@ -785,7 +794,11 @@ func (h *hub) broadcastUUX(changedEmail string) {
 			if err != nil {
 				continue
 			}
-			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			viewerStatus, viewerOnline := status, online
+			if selfEndpoint {
+				viewerStatus, _, viewerOnline = h.presenceSessionIncludingHidden(changedEmail)
+			}
+			h.sendMSNP21UserPresence(viewer, changedUser, viewerStatus, viewerOnline, "Partial")
 			continue
 		}
 		payload := h.composedUUXPayload(observed, viewer)

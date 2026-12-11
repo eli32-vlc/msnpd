@@ -93,16 +93,21 @@ func sendMSNP21UserPUT(t *testing.T, client *testClient, email, endpoint, trid, 
 	client.expect("PUT")
 }
 
-func expectNFYFrom(t *testing.T, client *testClient, from string) *msnp.Message {
+func expectNFYFromContaining(t *testing.T, client *testClient, from, needle string) *msnp.Message {
 	t.Helper()
 	for i := 0; i < 10; i++ {
 		frame := client.expectAny()
-		if frame.Command == "NFY" && strings.Contains(string(frame.Payload), "From: "+from+"\r\n") {
+		if frame.Command == "NFY" && strings.Contains(string(frame.Payload), "From: "+from+"\r\n") && strings.Contains(string(frame.Payload), needle) {
 			return frame
 		}
 	}
-	t.Fatalf("timed out waiting for NFY from %s", from)
+	t.Fatalf("timed out waiting for NFY from %s containing %s", from, needle)
 	return nil
+}
+
+func expectNFYFrom(t *testing.T, client *testClient, from string) *msnp.Message {
+	t.Helper()
+	return expectNFYFromContaining(t, client, from, "From: ")
 }
 
 func startTestServer(t *testing.T) (Config, *Store) {
@@ -1425,6 +1430,13 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("unexpected MSNP21 presence update %q", updateText)
 	}
 
+	hiddenBody := strings.Replace(putBody, ">BSY<", ">HDN<", -1)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "60", hiddenBody)
+	expectNFYFromContaining(t, alice, "1:alice@example.com", "<Status>HDN</Status>")
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "61", putBody)
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
+
 	sdgBody := "hello over MSNP21"
 	sdgPayload := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nService-Channel: IM/Online\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + sdgBody)
 	badSDG := bytes.Replace(sdgPayload, []byte("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)
@@ -1480,17 +1492,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	}
 
 	alice.conn.Close()
-	var offline *msnp.Message
-	for i := 0; i < 10; i++ {
-		frame := bob.expectAny()
-		if frame.Command == "NFY" && strings.Contains(string(frame.Payload), "From: 1:alice@example.com\r\n") && strings.Contains(string(frame.Payload), "<Status>FLN</Status>") {
-			offline = frame
-			break
-		}
-	}
-	if offline == nil {
-		t.Fatal("timed out waiting for MSNP21 offline presence")
-	}
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
 }
 
 func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {
