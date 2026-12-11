@@ -78,3 +78,49 @@ func TestStoreContactLists(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAllowsContactPrivacyModes(t *testing.T) {
+	store := openTestStore(t)
+	observed, err := store.CreateUser("observed@example.com", "Observed", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("viewer@example.com", "Viewer", "secret"); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed, err := store.AllowsContact(observed.Email, "viewer@example.com")
+	if err != nil || !allowed {
+		t.Fatalf("default AL mode should allow unknown viewers: allowed=%v err=%v", allowed, err)
+	}
+	if _, err := store.SetPrivacy(observed.Email, "BLP", "BL"); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = store.AllowsContact(observed.Email, "viewer@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowed {
+		t.Fatal("BL mode should block unknown viewers")
+	}
+	if _, err := store.AddContact(observed.Email, "AL", "viewer@example.com", "Viewer"); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = store.AllowsContact(observed.Email, "viewer@example.com")
+	if err != nil || !allowed {
+		t.Fatalf("explicit AL entry should allow viewer in BL mode: allowed=%v err=%v", allowed, err)
+	}
+	if _, err := store.RemoveContact(observed.Email, "AL", "viewer@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact(observed.Email, "BL", "viewer@example.com", "Viewer"); err != nil {
+		t.Fatal(err)
+	}
+	allowed, err = store.AllowsContact(observed.Email, "viewer@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allowed {
+		t.Fatal("explicit BL entry should block viewer")
+	}
+}

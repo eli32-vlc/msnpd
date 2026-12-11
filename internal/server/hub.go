@@ -122,6 +122,10 @@ func (h *hub) broadcastPresence(changedEmail, status string) {
 		if err != nil || !flags.Forward {
 			continue
 		}
+		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
+		if err != nil || !allowed {
+			continue
+		}
 		changedUser, err := h.store.GetUser(changedEmail)
 		if err != nil {
 			continue
@@ -140,6 +144,10 @@ func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
 		return
 	}
 	for _, contact := range contacts {
+		allowed, err := h.store.AllowsContact(contact.Email, ns.user.Email)
+		if err != nil || !allowed {
+			continue
+		}
 		status, online := h.presence(contact.Email)
 		if !online {
 			continue

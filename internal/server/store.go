@@ -423,6 +423,27 @@ func (s *Store) Contacts(ownerEmail, list string) ([]Contact, error) {
 	return contacts, rows.Err()
 }
 
+func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {
+	observed, err := s.GetUser(observedEmail)
+	if err != nil {
+		return false, err
+	}
+	if strings.EqualFold(observed.Email, NormalizeEmail(viewerEmail)) {
+		return true, nil
+	}
+	flags, err := s.ContactFlags(observed.Email, viewerEmail)
+	if err != nil && err != ErrContactMissing {
+		return false, err
+	}
+	if flags.Block {
+		return false, nil
+	}
+	if flags.Allow {
+		return true, nil
+	}
+	return observed.BLP != "BL", nil
+}
+
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 	rows, err := s.db.Query(
 		`SELECT u.email, u.display_name, c.forward, c.allow, c.block

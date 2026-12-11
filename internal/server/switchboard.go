@@ -158,12 +158,8 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		s.send("217", trid)
 		return
 	}
-	if flags, err := s.server.store.ContactFlags(invitee.Email, s.user.Email); err == nil {
-		if flags.Block || (invitee.BLP == "AL" && !flags.Allow) {
-			s.send("217", trid)
-			return
-		}
-	} else if invitee.BLP == "AL" {
+	allowed, err := s.server.store.AllowsContact(invitee.Email, s.user.Email)
+	if err != nil || !allowed {
 		s.send("217", trid)
 		return
 	}
