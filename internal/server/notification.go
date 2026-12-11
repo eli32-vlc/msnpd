@@ -25,17 +25,18 @@ var validStatuses = map[string]bool{
 }
 
 type notificationSession struct {
-	server            *Server
-	conn              *wireConn
-	dialect           int
-	user              *User
-	pendingEmail      string
-	registered        bool
-	challenge         string
-	rpsChallenge      string
-	authToken         string
-	machineGUID       string
-	notificationOrder uint64
+	server              *Server
+	conn                *wireConn
+	dialect             int
+	user                *User
+	pendingEmail        string
+	registered          bool
+	challenge           string
+	rpsChallenge        string
+	authToken           string
+	machineGUID         string
+	circleAuthenticated bool
+	notificationOrder   uint64
 
 	statusMu              sync.RWMutex
 	status                string
@@ -450,13 +451,30 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return false
 	}
 	authType := strings.ToUpper(args[0])
-	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15)
+	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18)
 	if !validAuthType {
 		n.send("911", trid)
 		return false
 	}
 	stage := strings.ToUpper(args[1])
+	if authType == "SHA" && stage != "A" {
+		n.send("911", trid)
+		return false
+	}
 	switch stage {
+	case "A":
+		if authType != "SHA" || n.user == nil || len(args) < 3 {
+			n.send("911", trid)
+			return false
+		}
+		key, err := n.server.circleTicketKey()
+		if err != nil || !validateSignedCircleTicket(args[2], n.user.Email, &key.PublicKey) {
+			n.send("911", trid)
+			return true
+		}
+		n.circleAuthenticated = true
+		n.send("USR", trid, "OK", n.user.Email, "1", "0")
+		return true
 	case "I":
 		if len(args) < 3 {
 			n.send("911", trid)

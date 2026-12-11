@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -984,6 +985,62 @@ func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string
 	return token, secret
 }
 
+func rst2RequestBody(email, password string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wst="http://schemas.xmlsoap.org/ws/2005/02/trust" xmlns:ps="http://schemas.microsoft.com/Passport/SoapServices/PPCRL"><soap12:Header><wsa:Action soap12:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/02/trust/RST/Issue</wsa:Action><wsa:To soap12:mustUnderstand="1">HTTPS://login.live.com:443//RST2.srf</wsa:To><wsse:Security><wsse:UsernameToken Id="user"><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></soap12:Header><soap12:Body><ps:RequestMultipleSecurityTokens Id="RSTS"><wst:RequestSecurityToken Id="RST0"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST1"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI_KEY_OLD"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST2"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messenger.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="?id=507"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST3"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>contacts.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI"></wsp:PolicyReference></wst:RequestSecurityToken></ps:RequestMultipleSecurityTokens></soap12:Body></soap12:Envelope>`, email, password)
+}
+
+func rst2TokenAndSecret(t *testing.T, cfg Config, email, password string) (string, string) {
+	t.Helper()
+	body := rst2RequestBody(email, password)
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST2.srf", "application/soap+xml", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("RST2 status %d: %s", response.StatusCode, data)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	text := string(data)
+	for _, want := range []string{
+		"http://www.w3.org/2003/05/soap-envelope",
+		"http://schemas.xmlsoap.org/ws/2005/02/trust/RSTR/Issue",
+		`<wsa:Address>messengerclear.live.com</wsa:Address>`,
+		`<wsa:Address>contacts.msn.com</wsa:Address>`,
+		"BinarySecurityToken Id=\"Compact1\"",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("RST2 response missing %q:\n%s", want, text)
+		}
+	}
+	domainIndex := strings.Index(text, `<wsa:Address>messengerclear.live.com</wsa:Address>`)
+	tokenStart := strings.Index(text[domainIndex:], "BinarySecurityToken Id=\"Compact1\">t=")
+	if tokenStart < 0 {
+		t.Fatalf("RST2 compact token missing from %s", text)
+	}
+	rest := text[domainIndex+tokenStart+len("BinarySecurityToken Id=\"Compact1\">t="):]
+	end := strings.Index(rest, "&amp;p=")
+	if end < 0 {
+		t.Fatalf("RST2 compact token terminator missing from %s", text)
+	}
+	token := rest[:end]
+	secretStart := strings.Index(text[domainIndex:], "<wst:BinarySecret>")
+	if secretStart < 0 {
+		t.Fatalf("RST2 binary secret missing from %s", text)
+	}
+	secretRest := text[domainIndex+secretStart+len("<wst:BinarySecret>"):]
+	secretEnd := strings.Index(secretRest, "</wst:BinarySecret>")
+	if secretEnd < 0 {
+		t.Fatalf("RST2 binary secret terminator missing from %s", text)
+	}
+	return token, secretRest[:secretEnd]
+}
+
 func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret, machineGUID string) *testClient {
 	t.Helper()
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
@@ -1029,6 +1086,34 @@ func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret,
 		t.Fatalf("unexpected SSO login response %#v", ok.Args)
 	}
 	return notification
+}
+
+func TestRST2AuthenticatesMSNP18User(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, binarySecret := rst2TokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	badResponse, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST2.srf", "application/soap+xml", strings.NewReader(rst2RequestBody("alice@example.com", "wrong")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badData, err := io.ReadAll(badResponse.Body)
+	badResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, badData)
+	for _, want := range []string{`<S:Text xml:lang="en-US">Authentication Failure</S:Text>`, `<S:Value>wst:FailedAuthentication</S:Value>`, `<psf:value>0x80048821</psf:value>`} {
+		if !strings.Contains(string(badData), want) {
+			t.Fatalf("RST2 authentication fault missing %q:\n%s", want, badData)
+		}
+	}
+
+	notification := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", token, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer notification.conn.Close()
+	notification.expect("MSG")
 }
 
 func TestMSNP15SSOLogin(t *testing.T) {
@@ -2132,6 +2217,87 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 	defer bad.Body.Close()
 	if bad.StatusCode != http.StatusForbidden {
 		t.Fatalf("unauthenticated ABFindAll status %d", bad.StatusCode)
+	}
+}
+
+func TestABFindContactsPagedIssuesCircleTicketForSHA(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	token, binarySecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, `<abView>MessengerClient8</abView><extendedContent>AB AllGroups CircleResult</extendedContent>`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("ABFindContactsPaged status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	text := string(data)
+	for _, want := range []string{
+		"ABFindContactsPagedResponse",
+		"<Groups>",
+		"<name>Friends</name>",
+		"<contactId>" + userUUID("bob@example.com") + "</contactId>",
+		"<CircleResult><CircleTicket>&lt;?xml",
+		"<AddressBookType>Individual</AddressBookType>",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("ABFindContactsPaged response missing %q:\n%s", want, text)
+		}
+	}
+	filtered := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, `<abView>MessengerClient8</abView><extendedContent>CircleResult</extendedContent>`)
+	defer filtered.Body.Close()
+	filteredData, err := io.ReadAll(filtered.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filteredText := string(filteredData)
+	if strings.Contains(filteredText, "<Groups>") || strings.Contains(filteredText, "<Ab>") || !strings.Contains(filteredText, "<CircleResult>") {
+		t.Fatalf("ABFindContactsPaged ignored extendedContent filtering:\n%s", filteredText)
+	}
+
+	root, err := parseXMLTree(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticketXML := xmlText(xmlFind(root, "CircleTicket"))
+	if !strings.HasPrefix(ticketXML, `<?xml version="1.0" encoding="utf-16"?><SignedTicket`) {
+		t.Fatalf("unexpected CircleTicket content %q", ticketXML)
+	}
+
+	notification := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", token, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer notification.conn.Close()
+	notification.expect("MSG")
+	notification.expect("UBX")
+
+	notification.send("USR", "9", "SHA", "A", base64.StdEncoding.EncodeToString([]byte("not a signed ticket")))
+	if failure := notification.expectAny(); failure.Command != "911" {
+		t.Fatalf("invalid CircleTicket did not receive 911: %#v", failure)
+	}
+	notification.send("USR", "10", "SHA", "A", base64.StdEncoding.EncodeToString([]byte(ticketXML)))
+	ok := notification.expect("USR")
+	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != "alice@example.com" || ok.Args[3] != "1" || ok.Args[4] != "0" {
+		t.Fatalf("unexpected CircleTicket authentication response %#v", ok.Args)
 	}
 }
 

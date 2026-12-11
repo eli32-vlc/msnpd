@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/rsa"
 	"errors"
 	"fmt"
 	"net"
@@ -21,6 +22,9 @@ type Server struct {
 
 	boundMu    sync.RWMutex
 	boundAddrs map[string]string
+
+	circleKeyMu sync.Mutex
+	circleKey   *rsa.PrivateKey
 }
 
 func New(cfg Config, store *Store) *Server {

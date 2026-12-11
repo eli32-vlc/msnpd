@@ -34,6 +34,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/login", s.handlePassportLogin)
 	mux.HandleFunc("/NotRST.srf", s.handleNotRST)
 	mux.HandleFunc("/RST.srf", s.handleRST)
+	mux.HandleFunc("/RST2.srf", s.handleRST2)
 	mux.HandleFunc("/abservice/abservice.asmx", s.handleABService)
 	mux.HandleFunc("/abservice/SharingService.asmx", s.handleSharingService)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +155,25 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 		writeRSTAuthFailure(w, now)
 		return
 	}
+	material, err := s.createRSTTokenMaterial(user.Email, domains)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	token, binarySecret, cipherValue := material.token, material.binarySecret, material.cipherValue
+	expiry := time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(renderRSTResponse(user, token, binarySecret, cipherValue, domains, now, expiry)))
+}
+
+type rstTokenMaterial struct {
+	token        string
+	binarySecret string
+	cipherValue  string
+}
+
+func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstTokenMaterial, error) {
 	includeBinarySecret := false
 	for _, domain := range domains {
 		if domain == "messengerclear.live.com" {
@@ -163,8 +183,7 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 	}
 	secretBytes := make([]byte, 24)
 	if _, err := rand.Read(secretBytes); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return rstTokenMaterial{}, err
 	}
 	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
 	storedBinarySecret := ""
@@ -173,19 +192,17 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 	}
 	cipherBytes := make([]byte, 384)
 	if _, err := rand.Read(cipherBytes); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return rstTokenMaterial{}, err
 	}
-	cipherValue := base64.StdEncoding.EncodeToString(cipherBytes)
-	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, storedBinarySecret)
+	token, err := s.store.CreateAuthTokenWithSecret(email, 24*time.Hour, storedBinarySecret)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		return rstTokenMaterial{}, err
 	}
-	expiry := time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
-	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderRSTResponse(user, token, binarySecret, cipherValue, domains, now, expiry)))
+	return rstTokenMaterial{
+		token:        token,
+		binarySecret: binarySecret,
+		cipherValue:  base64.StdEncoding.EncodeToString(cipherBytes),
+	}, nil
 }
 
 func parseRSTRequest(body []byte) (email, password string, domains []string, ok bool) {
