@@ -430,9 +430,6 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 	if !ValidEmail(email) && !ValidTelephoneAddress(email) {
 		return "", errors.New("invalid contact email")
 	}
-	if displayName == "" {
-		displayName = email
-	}
 	existingGroups, err := s.store.ContactGroups(user.Email, email)
 	if err != nil {
 		return "", err

@@ -358,6 +358,7 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
+	requestedDisplayName := displayName
 	upperList := strings.ToUpper(list)
 	telephone := ValidTelephoneAddress(targetEmail)
 	if !ValidEmail(targetEmail) && !telephone {
@@ -395,12 +396,16 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	}
 
 	var forwardInt, allowInt, blockInt int
+	var existingDisplayName string
 	err = tx.QueryRow(
-		`SELECT forward, allow, block FROM contacts WHERE user_id = ? AND contact_email = ?`,
+		`SELECT forward, allow, block, display_name FROM contacts WHERE user_id = ? AND contact_email = ?`,
 		owner.ID, targetEmail,
-	).Scan(&forwardInt, &allowInt, &blockInt)
+	).Scan(&forwardInt, &allowInt, &blockInt, &existingDisplayName)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
+	}
+	if err == nil && requestedDisplayName == "" && existingDisplayName != "" {
+		displayName = existingDisplayName
 	}
 	forward, allow, block := forwardInt != 0, allowInt != 0, blockInt != 0
 
