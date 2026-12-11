@@ -27,7 +27,7 @@ type oimLockKeyChallenge struct {
 	expires   time.Time
 }
 
-func (s *Server) oimLockKeyChallenge(token, appid string) (string, error) {
+func (s *Server) oimLockKeyChallenge(userEmail, appid string) (string, error) {
 	now := time.Now()
 	s.oimChallengeMu.Lock()
 	defer s.oimChallengeMu.Unlock()
@@ -36,7 +36,7 @@ func (s *Server) oimLockKeyChallenge(token, appid string) (string, error) {
 			delete(s.oimChallenges, key)
 		}
 	}
-	if existing, ok := s.oimChallenges[token]; ok && existing.appid == appid {
+	if existing, ok := s.oimChallenges[userEmail]; ok && existing.appid == appid {
 		return existing.challenge, nil
 	}
 	if len(s.oimChallenges) >= oimChallengeLimit {
@@ -46,25 +46,25 @@ func (s *Server) oimLockKeyChallenge(token, appid string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s.oimChallenges[token] = oimLockKeyChallenge{challenge: challenge, appid: appid, expires: now.Add(oimChallengeLifetime)}
+	s.oimChallenges[userEmail] = oimLockKeyChallenge{challenge: challenge, appid: appid, expires: now.Add(oimChallengeLifetime)}
 	return challenge, nil
 }
 
-func (s *Server) validateOIMLockKey(token, appid, response string) bool {
+func (s *Server) validateOIMLockKey(userEmail, appid, response string) bool {
 	privateKey, keyOK := msnp6ChallengeKeys[appid]
 	if !keyOK || response == "" {
 		return false
 	}
 	s.oimChallengeMu.Lock()
-	entry, ok := s.oimChallenges[token]
+	entry, ok := s.oimChallenges[userEmail]
 	if ok && (entry.appid != appid || time.Now().After(entry.expires)) {
-		delete(s.oimChallenges, token)
+		delete(s.oimChallenges, userEmail)
 		ok = false
 	}
 	if ok {
 		expected := solveMSNP11Challenge(appid, privateKey, entry.challenge)
 		if subtle.ConstantTimeCompare([]byte(strings.ToLower(response)), []byte(expected)) == 1 {
-			delete(s.oimChallenges, token)
+			delete(s.oimChallenges, userEmail)
 			s.oimChallengeMu.Unlock()
 			return true
 		}
@@ -210,8 +210,8 @@ func (s *Server) handleOIMWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	appid := ticket.attrs["appid"]
-	if !s.validateOIMLockKey(token, appid, ticket.attrs["lockkey"]) {
-		challenge, challengeErr := s.oimLockKeyChallenge(token, appid)
+	if !s.validateOIMLockKey(user.Email, appid, ticket.attrs["lockkey"]) {
+		challenge, challengeErr := s.oimLockKeyChallenge(user.Email, appid)
 		if challengeErr != nil {
 			writeOIMFault(w, namespace, "SystemUnavailable", "")
 			return
