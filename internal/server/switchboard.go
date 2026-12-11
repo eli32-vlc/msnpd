@@ -39,10 +39,12 @@ func (s *switchboardSession) send(command string, args ...string) {
 	}
 }
 
-func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) {
+func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) error {
 	if err := s.conn.sendPayload(command, args, payload); err != nil {
 		s.conn.close()
+		return err
 	}
+	return nil
 }
 
 func (s *switchboardSession) handleMessage(command string, args []string, payload []byte) bool {
@@ -184,8 +186,9 @@ func (s *switchboardSession) handleMsg(trid, ackType string, payload []byte) {
 	recipients := s.chat.roster(s)
 	delivered := 0
 	for _, recipient := range recipients {
-		recipient.sendPayload("MSG", []string{s.user.Email, s.user.DisplayName}, payload)
-		delivered++
+		if err := recipient.sendPayload("MSG", []string{s.user.Email, s.user.DisplayName}, payload); err == nil {
+			delivered++
+		}
 	}
 	failed := delivered != len(recipients) || delivered == 0
 	switch ackType {
