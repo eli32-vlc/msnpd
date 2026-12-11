@@ -80,7 +80,7 @@ func (h *hub) removeNotification(ns *notificationSession) {
 	}
 	h.mu.Unlock()
 	if !stillOnline {
-		h.broadcastPresence(email, "FLN")
+		h.broadcastPresence(email)
 	}
 }
 
@@ -120,8 +120,12 @@ func (h *hub) presence(email string) (string, bool) {
 	return "FLN", false
 }
 
-func (h *hub) broadcastPresence(changedEmail, status string) {
+func (h *hub) broadcastPresence(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
+	status, online := h.presence(changedEmail)
+	if !online {
+		status = "FLN"
+	}
 	for _, viewer := range h.onlineSessions() {
 		if NormalizeEmail(viewer.user.Email) == changedEmail {
 			continue

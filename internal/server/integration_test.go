@@ -237,6 +237,41 @@ func TestAddForwardListSendsExistingPresence(t *testing.T) {
 	}
 }
 
+func TestInvisibleSessionDoesNotHideVisibleSession(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNP2(t, cfg, store, "bob@example.com", "secret")
+	bob.send("ADD", "1", "FL", "alice@example.com", "Alice")
+	bob.expect("ADD")
+	bob.send("CHG", "2", "NLN")
+	bob.expect("CHG")
+
+	aliceFirst := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	aliceFirst.send("CHG", "1", "NLN")
+	aliceFirst.expect("CHG")
+	bob.expect("NLN")
+
+	aliceSecond := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	aliceSecond.send("CHG", "1", "NLN")
+	aliceSecond.expect("CHG")
+	bob.expect("NLN")
+
+	aliceFirst.send("CHG", "2", "HDN")
+	aliceFirst.expect("CHG")
+	update := bob.expect("NLN")
+	if len(update.Args) < 2 || update.Args[1] != "alice@example.com" {
+		t.Fatalf("unexpected presence update %#v", update.Args)
+	}
+}
+
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := WriteDefaultConfig(path); err != nil {

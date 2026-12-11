@@ -163,7 +163,7 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
 		}
-		n.server.hub.broadcastPresence(n.user.Email, status)
+		n.server.hub.broadcastPresence(n.user.Email)
 
 	case "XFR":
 		if n.user == nil || len(args) < 2 || strings.ToUpper(args[1]) != "SB" {
@@ -340,6 +340,6 @@ func (n *notificationSession) handleRename(trid, targetEmail, displayName string
 	n.user.Revision = revision
 	n.send("REA", trid, fmt.Sprint(revision), NormalizeEmail(targetEmail), displayName)
 	if strings.EqualFold(NormalizeEmail(targetEmail), n.user.Email) {
-		n.server.hub.broadcastPresence(n.user.Email, n.currentStatus())
+		n.server.hub.broadcastPresence(n.user.Email)
 	}
 }
