@@ -13,6 +13,7 @@ type Config struct {
 	DispatchAddr     string `yaml:"dispatch_addr"`
 	NotificationAddr string `yaml:"notification_addr"`
 	SwitchboardAddr  string `yaml:"switchboard_addr"`
+	HTTPAuthAddr     string `yaml:"http_auth_addr"`
 	DatabasePath     string `yaml:"database_path"`
 }
 
@@ -22,6 +23,7 @@ func DefaultConfig() Config {
 		DispatchAddr:     "127.0.0.1:1863",
 		NotificationAddr: "127.0.0.1:1864",
 		SwitchboardAddr:  "127.0.0.1:1865",
+		HTTPAuthAddr:     "127.0.0.1:1866",
 		DatabasePath:     "msnpd.db",
 	}
 }
@@ -35,7 +37,7 @@ func LoadConfig(path string) (Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse %s: %w", path, err)
 	}
-	if cfg.PublicHost == "" || cfg.DispatchAddr == "" || cfg.NotificationAddr == "" || cfg.SwitchboardAddr == "" || cfg.DatabasePath == "" {
+	if cfg.PublicHost == "" || cfg.DispatchAddr == "" || cfg.NotificationAddr == "" || cfg.SwitchboardAddr == "" || cfg.HTTPAuthAddr == "" || cfg.DatabasePath == "" {
 		return cfg, errors.New("config values must not be empty")
 	}
 	return cfg, nil

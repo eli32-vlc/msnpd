@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,6 +79,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	cfg.DispatchAddr = freeAddress(t)
 	cfg.NotificationAddr = freeAddress(t)
 	cfg.SwitchboardAddr = freeAddress(t)
+	cfg.HTTPAuthAddr = freeAddress(t)
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
@@ -89,7 +91,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	go func() {
 		_ = New(cfg, store).Run(ctx)
 	}()
-	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr} {
+	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr, cfg.HTTPAuthAddr} {
 		waitForListener(t, address)
 	}
 	return cfg, store
@@ -145,6 +147,87 @@ func loginMSNP(t *testing.T, cfg Config, store *Store, version, email, password 
 	notification.send("USR", "4", "MD5", "S", LegacyMD5(user.Salt, password))
 	notification.expect("USR")
 	return notification
+}
+
+func passportLoginToken(t *testing.T, cfg Config, email, password string) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/login", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Passport1.4 sign-in="+email+",pwd="+password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("passport login status %d", resp.StatusCode)
+	}
+	info := resp.Header.Get("Authentication-Info")
+	prefix := "Passport1.4 da-status=success,from-PP='"
+	if !strings.HasPrefix(info, prefix) || !strings.HasSuffix(info, "'") {
+		t.Fatalf("unexpected Authentication-Info %q", info)
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(info, prefix), "'")
+}
+
+func loginMSNPTWN(t *testing.T, cfg Config, version, email, password string) *testClient {
+	t.Helper()
+	token := passportLoginToken(t, cfg, email, password)
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", version, "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("USR", "2", "TWN", "I", email)
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected dispatch XFR args %#v", xfr.Args)
+	}
+	dispatch.conn.Close()
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", version, "CVR0")
+	notification.expect("VER")
+	notification.send("USR", "2", "TWN", "I", email)
+	challenge := notification.expect("USR")
+	if len(challenge.Args) < 4 || challenge.Args[1] != "TWN" || challenge.Args[2] != "S" {
+		t.Fatalf("unexpected TWN challenge %#v", challenge.Args)
+	}
+	notification.send("USR", "3", "TWN", "S", "t="+token)
+	ok := notification.expect("USR")
+	if len(ok.Args) < 6 || ok.Args[1] != "OK" || ok.Args[5] != "0" {
+		t.Fatalf("unexpected MSNP8 login response %#v", ok.Args)
+	}
+	return notification
+}
+
+func TestMSNP8PassportLoginAndCapabilities(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP8", "bob@example.com", "secret")
+	bob.send("CHG", "4", "NLN", "42")
+	chg := bob.expect("CHG")
+	if len(chg.Args) < 3 || chg.Args[2] != "42" {
+		t.Fatalf("unexpected MSNP8 CHG args %#v", chg.Args)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP8", "alice@example.com", "secret")
+	alice.send("ADD", "4", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	alice.send("CHG", "5", "NLN", "42")
+	alice.expect("CHG")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 5 || iln.Args[1] != "NLN" || iln.Args[2] != "bob@example.com" || iln.Args[4] != "42" {
+		t.Fatalf("unexpected MSNP8 ILN args %#v", iln.Args)
+	}
 }
 
 func TestMSNP2EndToEndMessaging(t *testing.T) {
@@ -479,5 +562,35 @@ func TestForwardListSyncOmitsBlockedContactProperties(t *testing.T) {
 	}
 	if next.Command != "LST" {
 		t.Fatalf("unexpected frame after FL sync: %s %#v", next.Command, next.Args)
+	}
+}
+
+func TestMSNP9PresenceIncludesMSNObject(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	object := `<msnobj Creator="bob@example.com"/>`
+
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	bob.send("CHG", "4", "NLN", "42", object)
+	chg := bob.expect("CHG")
+	if len(chg.Args) < 4 || chg.Args[3] != object {
+		t.Fatalf("unexpected MSNP9 CHG args %#v", chg.Args)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP9", "alice@example.com", "secret")
+	alice.send("ADD", "4", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	alice.send("CHG", "5", "NLN", "42", "<msnobj/>")
+	alice.expect("CHG")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 6 || iln.Args[4] != "42" || iln.Args[5] != object {
+		t.Fatalf("unexpected MSNP9 ILN args %#v", iln.Args)
 	}
 }
