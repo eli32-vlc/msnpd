@@ -304,6 +304,21 @@ func (n *notificationSession) sendMultipartyBootstrap() {
 	}
 }
 
+func (h *hub) bootstrapMultipartyEndpoints(groupID, email string, except *notificationSession) {
+	snapshot, ok := h.multipartySnapshot(groupID, email)
+	if !ok {
+		return
+	}
+	for _, session := range h.notificationSessions(email) {
+		if session == except || session.dialect < 21 {
+			continue
+		}
+		to := "1:" + NormalizeEmail(email) + ";epid=" + session.machineGUID
+		session.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(groupID), "/circle", "Full", "application/circles+xml", nil))
+		session.sendMultipartyRoster(groupID, snapshot)
+	}
+}
+
 func (n *notificationSession) handleMultipartyCreate(trid string, body []byte) {
 	if len(body) != 0 {
 		n.send("201", trid)
@@ -357,6 +372,7 @@ func (n *notificationSession) handleMultipartyJoin(trid, groupID string, body []
 		n.sendMultipartyRoster(groupID, snapshot)
 	}
 	if newlyAccepted {
+		n.server.hub.bootstrapMultipartyEndpoints(groupID, n.user.Email, n)
 		n.server.hub.broadcastMultipartyUserJoined(groupID, n.user.Email)
 	}
 }

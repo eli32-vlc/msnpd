@@ -1616,6 +1616,9 @@ func TestMSNP21MultipartyConversations(t *testing.T) {
 	defer alice.conn.Close()
 	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobEndpoint)
 	defer bob.conn.Close()
+	bobSecondEndpoint := "{BBBBBBB0-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	bobSecond := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobSecondEndpoint)
+	defer bobSecond.conn.Close()
 	carol := loginMSNPSSO(t, cfg, "MSNP21", "carol@example.com", carolToken[tokenDomainMessengerClear], carolSecret, carolEndpoint)
 	defer carol.conn.Close()
 	dave := loginMSNPSSO(t, cfg, "MSNP21", "dave@example.com", daveToken[tokenDomainMessengerClear], daveSecret, daveEndpoint)
@@ -1659,6 +1662,12 @@ func TestMSNP21MultipartyConversations(t *testing.T) {
 			t.Fatalf("multiparty join roster omitted existing creator %q", roster.Payload)
 		}
 		expectNFYFromContaining(t, alice, groupAddress, `<id>1:`+invited.email+`</id>`)
+		if invited.email == "bob@example.com" {
+			otherEndpointRoster := expectNFYFromContaining(t, bobSecond, groupAddress, `<id>1:alice@example.com</id>`)
+			if !strings.Contains(string(otherEndpointRoster.Payload), `<id>1:bob@example.com</id>`) {
+				t.Fatalf("multiparty sibling endpoint roster omitted joining user %q", otherEndpointRoster.Payload)
+			}
+		}
 	}
 
 	daveJoinBody := `<circle><roster><id>IM</id><user><id>1:dave@example.com</id></user></roster></circle>`
@@ -1670,7 +1679,7 @@ func TestMSNP21MultipartyConversations(t *testing.T) {
 	messageBody := "hello temporary group"
 	messagePayload := msnp21GroupSDGPayload(groupAddress, "alice@example.com", aliceEndpoint, messageBody)
 	alice.sendPayload("SDG", []string{"30"}, messagePayload)
-	for _, client := range []*testClient{bob, carol} {
+	for _, client := range []*testClient{bob, bobSecond, carol} {
 		relayed := client.expect("SDG")
 		if len(relayed.Args) != 1 || relayed.Args[0] != "0" || !bytes.Equal(relayed.Payload, messagePayload) {
 			t.Fatalf("unexpected multiparty SDG relay %#v %q", relayed.Args, relayed.Payload)
