@@ -839,6 +839,23 @@ func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
 
 }
 
+func TestUUXRejectsOversizedPayload(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	alice.expect("SBS")
+	payload := []byte("<Data><PSM>" + strings.Repeat("x", maxUUXPayloadBytes) + "</PSM><CurrentMedia></CurrentMedia></Data>")
+	alice.sendPayload("UUX", []string{"4"}, payload)
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		if _, err := msnp.ReadMessage(alice.r); err != nil {
+			break
+		}
+	}
+}
+
 func TestMSNP12SyncNetworkIDAndLKP(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

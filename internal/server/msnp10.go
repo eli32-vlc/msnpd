@@ -4,6 +4,8 @@ import (
 	"strings"
 )
 
+const maxUUXPayloadBytes = 16 * 1024
+
 const shieldsConfig = `<?xml version="1.0" encoding="utf-8" ?><config><shield><cli maj="7" min="0" minbld="0" maxbld="9999" deny=" " /></shield><block></block></config>`
 
 func (n *notificationSession) setUUX(payload []byte) {
@@ -19,6 +21,9 @@ func (n *notificationSession) uuxPayload() []byte {
 }
 
 func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
+	if len(payload) > maxUUXPayloadBytes {
+		return false
+	}
 	trimmed := strings.TrimSpace(string(payload))
 	if !(strings.HasPrefix(trimmed, "<Data>") || strings.HasPrefix(trimmed, "<Data ")) || !strings.HasSuffix(trimmed, "</Data>") {
 		return false
