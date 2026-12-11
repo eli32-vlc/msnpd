@@ -213,6 +213,30 @@ func TestMSNP2EndToEndMessaging(t *testing.T) {
 	}
 }
 
+func TestAddForwardListSendsExistingPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	carol := loginMSNP2(t, cfg, store, "carol@example.com", "secret")
+	carol.send("CHG", "1", "NLN")
+	carol.expect("CHG")
+
+	alice := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	alice.send("ADD", "1", "FL", "carol@example.com", "Carol")
+	alice.expect("ADD")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 3 || iln.Args[1] != "NLN" || iln.Args[2] != "carol@example.com" {
+		t.Fatalf("unexpected ILN args %#v", iln.Args)
+	}
+}
+
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := WriteDefaultConfig(path); err != nil {
