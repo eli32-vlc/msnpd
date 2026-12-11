@@ -1611,6 +1611,13 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		body, _ := io.ReadAll(unwrappedGroupContactAdd.Body)
 		t.Fatalf("unwrapped ABGroupContactAdd status %d response %s", unwrappedGroupContactAdd.StatusCode, body)
 	}
+
+	emptyGroupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts></contacts><contactId></contactId>`)
+	defer emptyGroupContactAdd.Body.Close()
+	if emptyGroupContactAdd.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(emptyGroupContactAdd.Body)
+		t.Fatalf("empty ABGroupContactAdd status %d response %s", emptyGroupContactAdd.StatusCode, body)
+	}
 	contactGroups, err := store.ContactGroups("alice@example.com", "dave@example.com")
 	if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
 		t.Fatalf("contact groups after unwrapped add: %#v %v", contactGroups, err)

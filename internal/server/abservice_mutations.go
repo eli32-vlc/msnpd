@@ -481,6 +481,9 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 			}
 		}
 	}
+	if len(contacts) == 0 {
+		return nil, errors.New("missing contacts")
+	}
 	return contacts, nil
 }
 
