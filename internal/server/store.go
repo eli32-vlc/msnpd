@@ -164,7 +164,12 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 		return nil, err
 	}
 	hash := LegacyMD5(salt, password)
-	res, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(
 		`INSERT INTO users (email, display_name, salt, md5_hash) VALUES (?, ?, ?, ?)`,
 		email, displayName, salt, hash,
 	)
@@ -178,7 +183,10 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.db.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, 0, 'Other Contacts', 0)`, id); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, 0, 'Other Contacts', 0)`, id); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return &User{ID: id, Email: email, DisplayName: displayName, Salt: salt, MD5Hash: hash, Revision: 1, GTC: "A", BLP: "AL"}, nil
