@@ -68,6 +68,9 @@ func run() error {
 		return err
 	}
 	defer out.Close()
+	if err := out.Chmod(0o600); err != nil {
+		return err
+	}
 	log := &logger{enc: json.NewEncoder(out)}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
