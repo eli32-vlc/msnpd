@@ -62,6 +62,13 @@ type OfflineMessage struct {
 	Read           bool
 }
 
+const (
+	tokenDomainMessenger      = "messenger.msn.com"
+	tokenDomainMessengerClear = "messengerclear.live.com"
+	tokenDomainContacts       = "contacts.msn.com"
+	tokenDomainPassportTB     = "http://passport.net/tb"
+)
+
 type Store struct {
 	db *sql.DB
 }
@@ -117,7 +124,8 @@ func (s *Store) migrate() error {
 			token TEXT PRIMARY KEY,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			expires_at INTEGER NOT NULL,
-			binary_secret TEXT
+			binary_secret TEXT,
+			domain TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_properties (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -162,6 +170,9 @@ func (s *Store) migrate() error {
 	if err := s.ensureAuthTokenBinarySecret(); err != nil {
 		return err
 	}
+	if err := s.ensureAuthTokenDomain(); err != nil {
+		return err
+	}
 	return s.ensureOfflineMessageSequence()
 }
 
@@ -191,6 +202,37 @@ func (s *Store) ensureAuthTokenBinarySecret() error {
 		return nil
 	}
 	_, err = s.db.Exec(`ALTER TABLE auth_tokens ADD COLUMN binary_secret TEXT`)
+	return err
+}
+
+func (s *Store) ensureAuthTokenDomain() error {
+	rows, err := s.db.Query(`PRAGMA table_info(auth_tokens)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasColumn := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "domain" {
+			hasColumn = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !hasColumn {
+		if _, err := s.db.Exec(`ALTER TABLE auth_tokens ADD COLUMN domain TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.Exec(`DELETE FROM auth_tokens WHERE domain = ''`)
 	return err
 }
 
@@ -339,11 +381,7 @@ func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
 	return s.Authenticate(email, LegacyMD5(u.Salt, password))
 }
 
-func (s *Store) CreateAuthToken(email string, lifetime time.Duration) (string, error) {
-	return s.CreateAuthTokenWithSecret(email, lifetime, "")
-}
-
-func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, binarySecret string) (string, error) {
+func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
 		return "", err
@@ -353,42 +391,57 @@ func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, 
 		return "", err
 	}
 	_, err = s.db.Exec(
-		`INSERT INTO auth_tokens (token, user_id, expires_at, binary_secret) VALUES (?, ?, ?, NULLIF(?, ''))`,
-		token, u.ID, time.Now().Add(lifetime).Unix(), binarySecret,
+		`INSERT INTO auth_tokens (token, user_id, expires_at, binary_secret, domain) VALUES (?, ?, ?, NULLIF(?, ''), ?)`,
+		token, u.ID, time.Now().Add(lifetime).Unix(), binarySecret, domain,
 	)
 	return token, err
 }
 
-func (s *Store) AuthenticateTokenIdentity(token string) (*User, error) {
+func authTokenDomainAllowed(actual string, accepted ...string) bool {
+	for _, domain := range accepted {
+		if strings.EqualFold(actual, domain) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Store) AuthenticateTokenIdentity(token string, domains ...string) (*User, error) {
 	if token == "" {
 		return nil, errors.New("invalid credentials")
 	}
 	now := time.Now().Unix()
 	_, _ = s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, now)
-	u, err := scanUser(s.db.QueryRow(
-		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp
+	row := s.db.QueryRow(
+		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp, t.domain
 		 FROM users u JOIN auth_tokens t ON t.user_id = u.id
 		 WHERE t.token = ? AND t.expires_at > ?`,
 		token, now,
-	))
+	)
+	u := &User{}
+	var tokenDomain string
+	err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP, &tokenDomain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("invalid credentials")
 	}
 	if err != nil {
 		return nil, err
 	}
+	if !authTokenDomainAllowed(tokenDomain, domains...) {
+		return nil, errors.New("invalid credentials")
+	}
 	return u, nil
 }
 
 func (s *Store) AuthenticateToken(email, token string) (*User, error) {
-	user, binarySecret, err := s.AuthenticateTokenWithSecret(email, token)
+	user, binarySecret, err := s.AuthenticateTokenWithSecret(email, token, tokenDomainMessenger)
 	if err == nil && binarySecret != "" {
 		return nil, errors.New("invalid credentials")
 	}
 	return user, err
 }
 
-func (s *Store) AuthenticateTokenWithSecret(email, token string) (*User, string, error) {
+func (s *Store) AuthenticateTokenWithSecret(email, token, domain string) (*User, string, error) {
 	if token == "" {
 		return nil, "", errors.New("invalid credentials")
 	}
@@ -396,19 +449,22 @@ func (s *Store) AuthenticateTokenWithSecret(email, token string) (*User, string,
 	now := time.Now().Unix()
 	_, _ = s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, now)
 	row := s.db.QueryRow(
-		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp, COALESCE(t.binary_secret, '')
+		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp, COALESCE(t.binary_secret, ''), t.domain
 		 FROM users u JOIN auth_tokens t ON t.user_id = u.id
 		 WHERE u.email = ? AND t.token = ? AND t.expires_at > ?`,
 		email, token, now,
 	)
 	u := &User{}
-	var binarySecret string
-	err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP, &binarySecret)
+	var binarySecret, tokenDomain string
+	err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP, &binarySecret, &tokenDomain)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", errors.New("invalid credentials")
 	}
 	if err != nil {
 		return nil, "", err
+	}
+	if !authTokenDomainAllowed(tokenDomain, domain) {
+		return nil, "", errors.New("invalid credentials")
 	}
 	return u, binarySecret, nil
 }

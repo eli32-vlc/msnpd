@@ -948,10 +948,138 @@ func TestRSTAuthenticatesMSNP11User(t *testing.T) {
 	}
 }
 
-func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string, string) {
+func TestRSTTokenDomainsAreEnforced(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	tokens, _ := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	clearToken := tokens[tokenDomainMessengerClear]
+	messengerToken := tokens[tokenDomainMessenger]
+	contactsToken := tokens[tokenDomainContacts]
+	if clearToken == messengerToken || messengerToken == contactsToken || clearToken == contactsToken {
+		t.Fatal("RST reused a compact token across service domains")
+	}
+
+	abBody := `<abId>00000000-0000-0000-0000-000000000000</abId>`
+	acceptedAB := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", contactsToken, abBody)
+	acceptedAB.Body.Close()
+	if acceptedAB.StatusCode != http.StatusOK {
+		t.Fatalf("contacts token rejected by address book: %d", acceptedAB.StatusCode)
+	}
+	rejectedAB := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", clearToken, abBody)
+	rejectedAB.Body.Close()
+	if rejectedAB.StatusCode != http.StatusForbidden {
+		t.Fatalf("SSO token accepted by address book: %d", rejectedAB.StatusCode)
+	}
+	messengerSOAP := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", messengerToken, abBody)
+	messengerSOAP.Body.Close()
+	if messengerSOAP.StatusCode != http.StatusForbidden {
+		t.Fatalf("messenger token accepted in SOAP ticket auth: %d", messengerSOAP.StatusCode)
+	}
+	messengerCookie := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", abBody, messengerToken+mspAuthTicketSuffix)
+	messengerCookie.Body.Close()
+	if messengerCookie.StatusCode != http.StatusOK {
+		t.Fatalf("messenger token rejected in MSPAuth cookie auth: %d", messengerCookie.StatusCode)
+	}
+
+	readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", messengerToken, ""))
+	rejectedRSI := rsiRequest(t, cfg, "GetMetadata", contactsToken, "")
+	_, _ = io.Copy(io.Discard, rejectedRSI.Body)
+	rejectedRSI.Body.Close()
+	if rejectedRSI.StatusCode == http.StatusOK {
+		t.Fatal("contacts token accepted by RSI")
+	}
+}
+
+func extractCompactTokenForDomain(t *testing.T, text, domain string) string {
 	t.Helper()
-	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`, email, password)
+	domainIndex := strings.Index(text, `<wsa:Address>`+domain+`</wsa:Address>`)
+	if domainIndex < 0 {
+		t.Fatalf("domain %s missing from token response %s", domain, text)
+	}
+	tokenStart := strings.Index(text[domainIndex:], "BinarySecurityToken Id=\"Compact")
+	if tokenStart < 0 {
+		t.Fatalf("compact token for %s missing from %s", domain, text)
+	}
+	tokenStart += domainIndex
+	valueStart := strings.Index(text[tokenStart:], ">t=")
+	if valueStart < 0 {
+		t.Fatalf("compact token value for %s missing from %s", domain, text)
+	}
+	rest := text[tokenStart+valueStart+len(">t="):]
+	end := strings.Index(rest, "&amp;p=")
+	if end < 0 {
+		t.Fatalf("compact token terminator for %s missing from %s", domain, text)
+	}
+	return rest[:end]
+}
+
+func rstRequestBodyForDomains(email, password string, domains ...string) string {
+	var tokenRequests strings.Builder
+	for _, domain := range domains {
+		fmt.Fprintf(&tokenRequests, `<wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>%s</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken>`, domain)
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens>%s</wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`, email, password, tokenRequests.String())
+}
+
+func TestRSTLimitsServiceTokenWrites(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	duplicates := make([]string, 0, maxRSTServiceDomains+1)
+	for range maxRSTServiceDomains + 1 {
+		duplicates = append(duplicates, tokenDomainContacts)
+	}
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains("alice@example.com", "secret", duplicates...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK || strings.Contains(string(data), "FailedAuthentication") {
+		t.Fatalf("deduplicated repeated-domain RST failed: status %d body %s", response.StatusCode, data)
+	}
+	var tokenCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if tokenCount != 1 {
+		t.Fatalf("repeated domains created %d token rows, want 1", tokenCount)
+	}
+
+	excessive := make([]string, 0, maxRSTServiceDomains+1)
+	for i := range maxRSTServiceDomains + 1 {
+		excessive = append(excessive, fmt.Sprintf("service%d.example.com", i))
+	}
+	response, err = http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains("alice@example.com", "secret", excessive...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "FailedAuthentication") {
+		t.Fatalf("excessive service domains were not rejected: status %d body %s", response.StatusCode, data)
+	}
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM auth_tokens`).Scan(&tokenCount); err != nil {
+		t.Fatal(err)
+	}
+	if tokenCount != 1 {
+		t.Fatalf("rejected RST created token rows: %d", tokenCount)
+	}
+}
+
+func rstTokensAndSecret(t *testing.T, cfg Config, email, password string) (map[string]string, string) {
+	t.Helper()
+	body := rstRequestBodyForDomains(email, password, "http://Passport.NET/tb", tokenDomainMessengerClear, tokenDomainMessenger, tokenDomainContacts)
 	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -965,23 +1093,23 @@ func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string
 		t.Fatalf("RST status %d: %s", response.StatusCode, data)
 	}
 	text := string(data)
-	start := strings.Index(text, "BinarySecurityToken Id=\"Compact1\">t=")
-	if start < 0 {
-		t.Fatalf("compact token missing from %s", text)
+	tokens := make(map[string]string)
+	for _, domain := range []string{tokenDomainMessengerClear, tokenDomainMessenger, tokenDomainContacts} {
+		tokens[domain] = extractCompactTokenForDomain(t, text, domain)
 	}
-	rest := text[start+len("BinarySecurityToken Id=\"Compact1\">t="):]
-	end := strings.Index(rest, "&amp;p=")
-	if end < 0 {
-		t.Fatalf("compact token terminator missing from %s", text)
-	}
-	token := rest[:end]
 	secretStart := strings.Index(text, "<wst:BinarySecret>")
 	secretEnd := strings.Index(text, "</wst:BinarySecret>")
 	if secretStart < 0 || secretEnd < secretStart {
 		t.Fatalf("binary secret missing from %s", text)
 	}
 	secret := text[secretStart+len("<wst:BinarySecret>") : secretEnd]
-	return token, secret
+	return tokens, secret
+}
+
+func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string, string) {
+	t.Helper()
+	tokens, secret := rstTokensAndSecret(t, cfg, email, password)
+	return tokens[tokenDomainMessengerClear], secret
 }
 
 func rst2RequestBody(email, password string) string {
@@ -1017,17 +1145,13 @@ func rst2TokenAndSecret(t *testing.T, cfg Config, email, password string) (strin
 			t.Fatalf("RST2 response missing %q:\n%s", want, text)
 		}
 	}
+	token := extractCompactTokenForDomain(t, text, tokenDomainMessengerClear)
+	messengerToken := extractCompactTokenForDomain(t, text, tokenDomainMessenger)
+	contactsToken := extractCompactTokenForDomain(t, text, tokenDomainContacts)
+	if token == messengerToken || messengerToken == contactsToken || token == contactsToken {
+		t.Fatalf("RST2 reused a compact token across service domains:\n%s", text)
+	}
 	domainIndex := strings.Index(text, `<wsa:Address>messengerclear.live.com</wsa:Address>`)
-	tokenStart := strings.Index(text[domainIndex:], "BinarySecurityToken Id=\"Compact1\">t=")
-	if tokenStart < 0 {
-		t.Fatalf("RST2 compact token missing from %s", text)
-	}
-	rest := text[domainIndex+tokenStart+len("BinarySecurityToken Id=\"Compact1\">t="):]
-	end := strings.Index(rest, "&amp;p=")
-	if end < 0 {
-		t.Fatalf("RST2 compact token terminator missing from %s", text)
-	}
-	token := rest[:end]
 	secretStart := strings.Index(text[domainIndex:], "<wst:BinarySecret>")
 	if secretStart < 0 {
 		t.Fatalf("RST2 binary secret missing from %s", text)
@@ -1168,6 +1292,25 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	ok := notification.expect("USR")
 	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != "alice@example.com" || ok.Args[3] != "1" || ok.Args[4] != "0" {
 		t.Fatalf("unexpected MSNP15 SSO login response %#v", ok.Args)
+	}
+	profile := notification.expect("MSG")
+	profileText := string(profile.Payload)
+	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
+	if mspAuthStart < 0 {
+		t.Fatalf("MSNP15 profile missing MSPAuth credential %q", profileText)
+	}
+	profileTokenStart := mspAuthStart + len("MSPAuth: ")
+	if len(profileText) < profileTokenStart+authTokenLength {
+		t.Fatalf("MSNP15 profile MSPAuth credential is truncated %q", profileText)
+	}
+	profileToken := profileText[profileTokenStart : profileTokenStart+authTokenLength]
+	if profileToken == token {
+		t.Fatal("MSNP15 profile reused the SSO-only token as MSPAuth")
+	}
+	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, profileToken+mspAuthTicketSuffix)
+	cookieResponse.Body.Close()
+	if cookieResponse.StatusCode != http.StatusOK {
+		t.Fatalf("MSNP15 profile MSPAuth cookie rejected by address book: %d", cookieResponse.StatusCode)
 	}
 
 	notification.send("CHG", "5", "NLN", "1073791012")
@@ -2242,7 +2385,8 @@ func TestOIMWSStoreOfflineMessage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	token, _ := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+	tokens, _ := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	token := tokens[tokenDomainMessenger]
 	appid := "PROD0112J1LW7%NB"
 	runID := "{62554900-7F16-489B-8484-B2C49DA78FD6}"
 	content := "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\nX-OIM-Message-Type: OfflineMessage\nX-OIM-Run-Id: " + runID + "\nX-OIM-Sequence-Num: 1\n\n" + base64.StdEncoding.EncodeToString([]byte("soap hello"))
@@ -2321,7 +2465,9 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 	if _, err := store.SetPrivacy("carol@example.com", "BLP", "BL"); err != nil {
 		t.Fatal(err)
 	}
-	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceToken := aliceTokens[tokenDomainMessengerClear]
+	aliceInboxToken := aliceTokens[tokenDomainMessenger]
 	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
 
 	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobToken, bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
@@ -2365,7 +2511,7 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 		t.Fatalf("unexpected initial offline metadata %q", initialText)
 	}
 
-	metadata := string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	metadata := string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceInboxToken, "")))
 	for _, want := range []string{"<MD>", "<I>" + messageID + "</I>", "<E>bob@example.com</E>", "<RS>0</RS>"} {
 		if !strings.Contains(metadata, want) {
 			t.Fatalf("GetMetadata missing %q:\n%s", want, metadata)
@@ -2373,7 +2519,7 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 	}
 
 	messageBody := `<messageId>` + messageID + `</messageId><alsoMarkAsRead>true</alsoMarkAsRead>`
-	messageText := string(readResponseBody(t, rsiRequest(t, cfg, "GetMessage", aliceToken, messageBody)))
+	messageText := string(readResponseBody(t, rsiRequest(t, cfg, "GetMessage", aliceInboxToken, messageBody)))
 	encodedOfflineText := base64.StdEncoding.EncodeToString([]byte("offline hello"))
 	for _, want := range []string{"GetMessageResponse", "X-OIM-Message-Type: OfflineMessage", encodedOfflineText} {
 		if !strings.Contains(messageText, want) {
@@ -2381,22 +2527,22 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 		}
 	}
 
-	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceInboxToken, "")))
 	if !strings.Contains(metadata, "<RS>1</RS>") {
 		t.Fatalf("GetMessage did not mark offline message read:\n%s", metadata)
 	}
 	readStateBody := `<messageId>` + messageID + `</messageId><readState>false</readState>`
-	unreadResponse := string(readResponseBody(t, rsiRequest(t, cfg, "UpdateReadState", aliceToken, readStateBody)))
+	unreadResponse := string(readResponseBody(t, rsiRequest(t, cfg, "UpdateReadState", aliceInboxToken, readStateBody)))
 	if !strings.Contains(unreadResponse, "UpdateReadStateResponse") {
 		t.Fatalf("unexpected UpdateReadState response %s", unreadResponse)
 	}
-	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceInboxToken, "")))
 	if !strings.Contains(metadata, "<RS>0</RS>") {
 		t.Fatalf("UpdateReadState did not mark offline message unread:\n%s", metadata)
 	}
 
 	deleteBody := `<messageIds><messageId>` + messageID + `</messageId></messageIds>`
-	deleteResponse := string(readResponseBody(t, rsiRequest(t, cfg, "DeleteMessages", aliceToken, deleteBody)))
+	deleteResponse := string(readResponseBody(t, rsiRequest(t, cfg, "DeleteMessages", aliceInboxToken, deleteBody)))
 	if !strings.Contains(deleteResponse, "DeleteMessagesResponse") {
 		t.Fatalf("unexpected DeleteMessages response %s", deleteResponse)
 	}
@@ -2404,7 +2550,7 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 	if !strings.Contains(string(deletion.Payload), "text/x-msmsgsactivemailnotification") || !strings.Contains(string(deletion.Payload), "Message-Delta: 1") {
 		t.Fatalf("unexpected deletion notification %q", deletion.Payload)
 	}
-	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceInboxToken, "")))
 	if strings.Contains(metadata, "<M>") {
 		t.Fatalf("offline message remained after deletion:\n%s", metadata)
 	}
@@ -2430,7 +2576,7 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
 		t.Fatal(err)
 	}
-	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2508,9 +2654,11 @@ func TestABFindContactsPagedIssuesCircleTicketForSHA(t *testing.T) {
 	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
 		t.Fatal(err)
 	}
-	token, binarySecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	tokens, binarySecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	contactsToken := tokens[tokenDomainContacts]
+	ssoToken := tokens[tokenDomainMessengerClear]
 
-	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, `<abView>MessengerClient8</abView><extendedContent>AB AllGroups CircleResult</extendedContent>`)
+	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", contactsToken, `<abView>MessengerClient8</abView><extendedContent>AB AllGroups CircleResult</extendedContent>`)
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("ABFindContactsPaged status %d", response.StatusCode)
@@ -2533,7 +2681,7 @@ func TestABFindContactsPagedIssuesCircleTicketForSHA(t *testing.T) {
 			t.Fatalf("ABFindContactsPaged response missing %q:\n%s", want, text)
 		}
 	}
-	filtered := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, `<abView>MessengerClient8</abView><extendedContent>CircleResult</extendedContent>`)
+	filtered := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", contactsToken, `<abView>MessengerClient8</abView><extendedContent>CircleResult</extendedContent>`)
 	defer filtered.Body.Close()
 	filteredData, err := io.ReadAll(filtered.Body)
 	if err != nil {
@@ -2553,7 +2701,7 @@ func TestABFindContactsPagedIssuesCircleTicketForSHA(t *testing.T) {
 		t.Fatalf("unexpected CircleTicket content %q", ticketXML)
 	}
 
-	notification := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", token, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	notification := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", ssoToken, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
 	defer notification.conn.Close()
 	notification.expect("MSG")
 	notification.expect("UBX")
@@ -2593,7 +2741,7 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
-	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2641,7 +2789,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2818,7 +2966,7 @@ func TestSOAPMembershipMutations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
 	}

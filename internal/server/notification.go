@@ -531,7 +531,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		} else if authType == "SSO" {
 			ticket := passportTicket(args[2])
 			var binarySecret string
-			user, binarySecret, err = n.server.store.AuthenticateTokenWithSecret(n.pendingEmail, ticket)
+			user, binarySecret, err = n.server.store.AuthenticateTokenWithSecret(n.pendingEmail, ticket, tokenDomainMessengerClear)
 			challenge := n.rpsChallenge
 			n.rpsChallenge = ""
 			if err == nil && (len(args) < 4 || challenge == "" || binarySecret == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
@@ -547,7 +547,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 				}
 			}
 			if err == nil {
-				n.authToken = ticket
+				n.authToken, err = n.server.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainMessenger, "")
 			}
 		} else {
 			user, err = n.server.store.Authenticate(n.pendingEmail, args[2])

@@ -162,12 +162,14 @@ func (s *Server) authenticateSOAPRequest(r *http.Request, body []byte) (*User, s
 		return nil, info, err
 	}
 	token := passportTicket(info.ticketToken)
+	acceptedDomains := []string{tokenDomainContacts}
 	if token == "" {
 		if cookie, err := r.Cookie("MSPAuth"); err == nil {
 			token = passportTicket(cookie.Value)
+			acceptedDomains = append(acceptedDomains, tokenDomainMessenger)
 		}
 	}
-	user, err := s.store.AuthenticateTokenIdentity(token)
+	user, err := s.store.AuthenticateTokenIdentity(token, acceptedDomains...)
 	if err != nil {
 		return nil, info, err
 	}
