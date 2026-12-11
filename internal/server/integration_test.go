@@ -3218,6 +3218,12 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	if len(presence.Args) < 3 || presence.Args[0] != "BSY" || presence.Args[1] != circleAddress {
 		t.Fatalf("unexpected circle presence update %#v", presence.Args)
 	}
+	for client, name := range map[*testClient]string{alice: "alice", bob: "bob"} {
+		statusRoster := client.expect("NFY")
+		if !strings.Contains(string(statusRoster.Payload), "<roster><id>IM</id>") {
+			t.Fatalf("%s did not receive circle roster after status update: %q", name, statusRoster.Payload)
+		}
+	}
 
 	alice.sendPayload("UUX", []string{"9"}, []byte(`<Data><PSM>circle personal message</PSM><CurrentMedia></CurrentMedia></Data>`))
 	alice.expect("UUX")
