@@ -14,9 +14,9 @@
 | MSNP10 | Non-migrated address book sync, `ADC`, `SBP`, and friendly-name properties |
 | MSNP11 | Advanced challenge responses, `UUX`/`UBX` presence XML, `GCF`, and telephone contacts |
 | MSNP12 | Network IDs in synchronized contacts, `LKP`, and switchboard capabilities |
-| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, and SOAP address-book synchronization/mutations |
+| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, SOAP address-book synchronization/mutations, and OimWS offline-message storage |
 | MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and local `FQY` responses |
-| MSNP15 | SSO/RST proof-key authentication, MSNP15 challenge keys, and Windows Live Messenger 8.1 version responses |
+| MSNP15 | SSO/RST proof-key authentication, MSNP15 challenge keys, OimWS `Store2`, and Windows Live Messenger 8.1 version responses |
 | MSNP16 | MPOP endpoint login, endpoint-aware presence XML and switchboards, extended capabilities, endpoint-targeted `UUN`, `VAS`, and Windows Live Messenger 8.5 version responses |
 | MSNP17 | MSNP16-compatible fallback negotiation, MPOP behavior, and presence framing |
 | MSNP18 | Network-ID-prefixed presence identities, asynchronous initial presence, MSNP18 challenge key, WLM 2009 version responses, SOAP 1.2 `RST2` authentication, paged address-book bootstrap, signed CircleTicket validation, and offline-message storage, notification, retrieval, read state, and deletion |
@@ -27,7 +27,7 @@
 | Configuration | `config.yaml` |
 | MSNP19 through MSNP21 | Planned |
 
-MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, and the server-side Pending List are not implemented yet. MSNP16 currently covers TCP/SSO MPOP; HTTP Gateway `WEB` authentication, MPOP notification-server transfers, endpoint limits, and spam-vote enforcement are not implemented yet. MSNP18 currently covers core notification framing, `RST2`, `ABFindContactsPaged` bootstrap, and signed CircleTicket validation. Circle roster commands and circle presence are not implemented yet. Offline-message storage and retrieval are implemented for MSNP18 `UUM` messages and the RSI SOAP inbox; the separate OimWS store endpoint is not implemented yet.
+MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, and the server-side Pending List are not implemented yet. MSNP16 currently covers TCP/SSO MPOP; HTTP Gateway `WEB` authentication, MPOP notification-server transfers, endpoint limits, and spam-vote enforcement are not implemented yet. MSNP18 currently covers core notification framing, `RST2`, `ABFindContactsPaged` bootstrap, and signed CircleTicket validation. Circle roster commands and circle presence are not implemented yet. Offline-message storage and retrieval are implemented through the OimWS `Store`/`Store2` SOAP endpoint, MSNP18 `UUM` messages, and the RSI SOAP inbox.
 
 ## Build
 
@@ -76,7 +76,7 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP18, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST/RST2, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, MSNP18 presence identity framing, signed CircleTicket authentication, offline-message storage and RSI retrieval/read-state/deletion, open endpoint-aware switchboard sessions, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP18, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST/RST2, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, MSNP18 presence identity framing, signed CircleTicket authentication, OimWS lock-key offline-message storage and RSI retrieval/read-state/deletion, open endpoint-aware switchboard sessions, and relay messages.
 
 ## Security
 

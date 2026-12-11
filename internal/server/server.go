@@ -25,10 +25,13 @@ type Server struct {
 
 	circleKeyMu sync.Mutex
 	circleKey   *rsa.PrivateKey
+
+	oimChallengeMu sync.Mutex
+	oimChallenges  map[string]oimLockKeyChallenge
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), boundAddrs: make(map[string]string)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge)}
 }
 
 func (s *Server) setBoundAddr(name, addr string) {

@@ -136,10 +136,10 @@ func TestOfflineMailboxQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	largeBody := strings.Repeat("a", offlineMailboxByteLimit-1024)
-	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", largeBody, ""); err != nil {
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", largeBody, "", 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", strings.Repeat("a", 2048), ""); err != ErrOfflineMailboxFull {
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", strings.Repeat("a", 2048), "", 1); err != ErrOfflineMailboxFull {
 		t.Fatalf("expected mailbox quota failure, got %v", err)
 	}
 	messages, err := store.OfflineMessages("alice@example.com")
@@ -290,6 +290,46 @@ func TestPrivacyListAdditionPreservesContactDisplayName(t *testing.T) {
 	}
 	if contact.DisplayName != "Bobby" {
 		t.Fatalf("display name %q, want Bobby", contact.DisplayName)
+	}
+}
+
+func TestStoreMigratesOfflineMessageSequence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "msnpd.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE offline_messages (
+		id TEXT PRIMARY KEY,
+		sender_email TEXT NOT NULL COLLATE NOCASE,
+		sender_name TEXT NOT NULL,
+		recipient_email TEXT NOT NULL COLLATE NOCASE,
+		body TEXT NOT NULL,
+		run_id TEXT NOT NULL,
+		sent_at INTEGER NOT NULL,
+		read_state INTEGER NOT NULL DEFAULT 0
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state) VALUES ('message-id', 'bob@example.com', 'Bob', 'alice@example.com', 'hello', 'run-id', 1, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	messages, err := store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].Sequence != 1 {
+		t.Fatalf("migrated offline messages %#v", messages)
 	}
 }
 

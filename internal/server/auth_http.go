@@ -38,6 +38,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/abservice/abservice.asmx", s.handleABService)
 	mux.HandleFunc("/abservice/SharingService.asmx", s.handleSharingService)
 	mux.HandleFunc("/rsi/rsi.asmx", s.handleRSI)
+	mux.HandleFunc("/OimWS/oim.asmx", s.handleOIMWS)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/" {
 			w.WriteHeader(http.StatusOK)

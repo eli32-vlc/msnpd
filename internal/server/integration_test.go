@@ -2167,6 +2167,57 @@ func rsiRequest(t *testing.T, cfg Config, action, token, bodyXML string) *http.R
 	return response
 }
 
+func oimStoreRequest(t *testing.T, cfg Config, action, token, appid, lockkey, sequenceNumber, content string) *http.Response {
+	t.Helper()
+	body := `<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><From memberName="bob@example.com" friendlyName="` + xmlEscape(rfc2047("Bobby")) + `" xml:lang="en-us" proxy="MSNMSGR" xmlns="http://messenger.msn.com/ws/2004/09/oim/" msnpVer="MSNP14" buildVer="8.0.0787"/><To memberName="alice@example.com" xmlns="http://messenger.msn.com/ws/2004/09/oim/"/><Ticket passport="t=` + token + `&amp;p=" appid="` + xmlEscape(appid) + `" lockkey="` + xmlEscape(lockkey) + `" xmlns="http://messenger.msn.com/ws/2004/09/oim/"/><Sequence xmlns="http://schemas.xmlsoap.org/ws/2003/03/rm"><Identifier xmlns="http://schemas.xmlsoap.org/ws/2002/07/utility">http://messenger.msn.com</Identifier><MessageNumber>` + sequenceNumber + `</MessageNumber></Sequence></soap:Header><soap:Body><MessageType xmlns="http://messenger.msn.com/ws/2004/09/oim/">text</MessageType><Content xmlns="http://messenger.msn.com/ws/2004/09/oim/">` + xmlEscape(content) + `</Content></soap:Body></soap:Envelope>`
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/OimWS/oim.asmx", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	request.Header.Set("SOAPAction", action)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func readRawResponseBody(t *testing.T, response *http.Response) []byte {
+	t.Helper()
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func extractOIMLockKeyChallenge(t *testing.T, faultBody []byte) string {
+	t.Helper()
+	text := string(faultBody)
+	start := strings.Index(text, "<LockKeyChallenge")
+	if start < 0 {
+		t.Fatalf("lock-key challenge missing from %s", text)
+	}
+	start += strings.Index(text[start:], ">") + 1
+	end := strings.Index(text[start:], "</LockKeyChallenge>")
+	if end < 0 {
+		t.Fatalf("lock-key challenge terminator missing from %s", text)
+	}
+	challenge := text[start : start+end]
+	if len(challenge) != 20 {
+		t.Fatalf("unexpected lock-key challenge %q", challenge)
+	}
+	for _, c := range challenge {
+		if c < '0' || c > '9' {
+			t.Fatalf("non-numeric lock-key challenge %q", challenge)
+		}
+	}
+	return challenge
+}
+
 func readResponseBody(t *testing.T, response *http.Response) []byte {
 	t.Helper()
 	defer response.Body.Close()
@@ -2179,6 +2230,81 @@ func readResponseBody(t *testing.T, response *http.Response) []byte {
 	}
 	assertSOAPXMLWellFormed(t, data)
 	return data
+}
+
+func TestOIMWSStoreOfflineMessage(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, _ := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+	appid := "PROD0112J1LW7%NB"
+	runID := "{62554900-7F16-489B-8484-B2C49DA78FD6}"
+	content := "MIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: base64\nX-OIM-Message-Type: OfflineMessage\nX-OIM-Run-Id: " + runID + "\nX-OIM-Sequence-Num: 1\n\n" + base64.StdEncoding.EncodeToString([]byte("soap hello"))
+
+	first := oimStoreRequest(t, cfg, "https://messenger.msn.com/ws/2004/09/oim/Store", token, appid, "", "1", content)
+	if first.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("unexpected unauthenticated OimWS status %d", first.StatusCode)
+	}
+	faultBody := readRawResponseBody(t, first)
+	assertSOAPXMLWellFormed(t, faultBody)
+	faultText := string(faultBody)
+	if !strings.Contains(faultText, "q0:AuthenticationFailed") || !strings.Contains(faultText, "TweenerChallenge") {
+		t.Fatalf("unexpected OimWS authentication fault %s", faultText)
+	}
+	challenge := extractOIMLockKeyChallenge(t, faultBody)
+	lockkey := solveMSNP11Challenge(appid, msnp6ChallengeKeys[appid], challenge)
+
+	second := oimStoreRequest(t, cfg, "https://messenger.msn.com/ws/2004/09/oim/Store", token, appid, lockkey, "1", content)
+	responseBody := readResponseBody(t, second)
+	responseText := string(responseBody)
+	for _, expected := range []string{"SequenceAcknowledgment", `Upper="1"`, `Lower="1"`, `StoreResponse xmlns="http://messenger.msn.com/ws/2004/09/oim/"`, "<PointsConsumed>0</PointsConsumed>"} {
+		if !strings.Contains(responseText, expected) {
+			t.Fatalf("OimWS response missing %s: %s", expected, responseText)
+		}
+	}
+	messages, err := store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].Body != "soap hello" || messages[0].SenderEmail != "bob@example.com" || messages[0].SenderName != "Bobby" || messages[0].RunID != strings.ToLower(strings.Trim(runID, "{}")) {
+		t.Fatalf("unexpected stored OimWS messages %#v", messages)
+	}
+
+	content2 := strings.Replace(content, "X-OIM-Sequence-Num: 1", "X-OIM-Sequence-Num: 2", 1)
+	firstStore2 := oimStoreRequest(t, cfg, "http://messenger.live.com/ws/2006/09/oim/Store2", token, appid, "", "2", content2)
+	if firstStore2.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("unexpected Store2 challenge status %d", firstStore2.StatusCode)
+	}
+	store2Challenge := extractOIMLockKeyChallenge(t, readRawResponseBody(t, firstStore2))
+	store2Lockkey := solveMSNP11Challenge(appid, msnp6ChallengeKeys[appid], store2Challenge)
+	secondStore2 := oimStoreRequest(t, cfg, "http://messenger.live.com/ws/2006/09/oim/Store2", token, appid, store2Lockkey, "2", content2)
+	store2Response := string(readResponseBody(t, secondStore2))
+	if !strings.Contains(store2Response, `StoreResponse xmlns="http://messenger.live.com/ws/2006/09/oim/"`) || !strings.Contains(store2Response, `Upper="2"`) {
+		t.Fatalf("unexpected Store2 response %s", store2Response)
+	}
+	messages, err = store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 2 {
+		t.Fatalf("Store2 message was not stored: %#v", messages)
+	}
+	sequences := make(map[int]bool)
+	for _, message := range messages {
+		sequences[message.Sequence] = true
+		if message.Sequence == 2 && !strings.Contains(formatOfflineMessage(&message), "X-OIM-Sequence-Num: 2\r\n") {
+			t.Fatalf("formatted OimWS message lost sequence number: %#v", message)
+		}
+	}
+	if !sequences[1] || !sequences[2] {
+		t.Fatalf("unexpected stored OimWS sequences %#v", messages)
+	}
 }
 
 func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
