@@ -45,7 +45,7 @@ The default listeners are:
 | Switchboard server | `127.0.0.1:1865` |
 | Passport HTTP auth | `127.0.0.1:1866` |
 
-Set `public_host` in `config.yaml` to the address clients use to reach the server. The dispatch server refers clients to the notification and switchboard addresses through MSNP `XFR` responses. MSNP8/MSNP9 clients also need access to the Passport HTTP auth listener; because original clients expect Microsoft HTTPS endpoints, use a TLS-terminating reverse proxy, hosts/DNS redirection, or a patched client for real-client interoperability.
+Set `public_host` in `config.yaml` to the address clients use to reach the server. The dispatch server refers clients to the notification and switchboard addresses through MSNP `XFR` responses. MSNP8/MSNP9 clients also need access to the Passport HTTP auth listener; because original clients expect Microsoft HTTPS endpoints, use a TLS-terminating reverse proxy, hosts/DNS redirection, or a patched client for real-client interoperability. Non-loopback Passport listeners refuse to start unless `http_auth_tls_cert` and `http_auth_tls_key` are configured.
 
 ## Capture MSNP traffic
 
