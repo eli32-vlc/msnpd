@@ -156,14 +156,14 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
-		if err != nil || !allowed {
+		if err != nil {
 			continue
 		}
 		changedUser, err := h.store.GetUser(changedEmail)
 		if err != nil {
 			continue
 		}
-		if visibleStatus(status) {
+		if allowed && visibleStatus(status) {
 			viewer.send("NLN", status, changedUser.Email, changedUser.DisplayName)
 		} else {
 			viewer.send("FLN", changedUser.Email)

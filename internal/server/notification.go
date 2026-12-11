@@ -127,6 +127,9 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		}
 		n.user.Revision = revision
 		n.send(command, trid, fmt.Sprint(revision), strings.ToUpper(args[1]))
+		if command == "BLP" {
+			n.server.hub.broadcastPresence(n.user.Email)
+		}
 
 	case "LST":
 		if n.user == nil || len(args) < 2 {
@@ -297,6 +300,8 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
 			reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
 		}
+	} else {
+		n.server.hub.broadcastPresence(n.user.Email)
 	}
 }
 
@@ -319,6 +324,8 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string) {
 		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
 			reverse.send("REM", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email)
 		}
+	} else {
+		n.server.hub.broadcastPresence(n.user.Email)
 	}
 }
 

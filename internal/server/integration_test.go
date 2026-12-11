@@ -251,6 +251,36 @@ func TestSecondLoginDisconnectsFirstMSNP2Session(t *testing.T) {
 	}
 }
 
+func TestBlockingContactBroadcastsOffline(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNP2(t, cfg, store, "bob@example.com", "secret")
+	bob.send("ADD", "1", "FL", "alice@example.com", "Alice")
+	bob.expect("ADD")
+	bob.send("CHG", "2", "NLN")
+	bob.expect("CHG")
+
+	alice := loginMSNP2(t, cfg, store, "alice@example.com", "secret")
+	alice.send("CHG", "1", "NLN")
+	alice.expect("CHG")
+	bob.expect("NLN")
+
+	alice.send("ADD", "2", "BL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	fln := bob.expect("FLN")
+	if len(fln.Args) == 0 || fln.Args[0] != "alice@example.com" {
+		t.Fatalf("unexpected FLN args %#v", fln.Args)
+	}
+}
+
 func TestConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := WriteDefaultConfig(path); err != nil {
