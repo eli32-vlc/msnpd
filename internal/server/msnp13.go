@@ -138,7 +138,12 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 }
 
 func (n *notificationSession) validateMembershipOperations(operations []membershipOperation, adding bool) string {
+	plannedBits := make(map[string]int)
 	for _, operation := range operations {
+		plannedBits[operation.email] |= operation.bits
+		if adding && plannedBits[operation.email]&(mlAllow|mlBlock) == mlAllow|mlBlock {
+			return "219"
+		}
 		if !operation.telephone {
 			if _, err := n.server.store.GetUser(operation.email); err != nil {
 				if adding {

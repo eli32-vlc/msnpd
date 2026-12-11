@@ -1220,6 +1220,29 @@ func TestMSNP13MembershipPayloadErrors(t *testing.T) {
 	}
 }
 
+func TestMSNP13ADLConflictingEntriesAreRejected(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	payload := []byte(`<ml><d n="example.com"><c n="bob" l="2" t="1"/><c n="bob" l="4" t="1"/></d></ml>`)
+	alice.sendPayload("ADL", []string{"4"}, payload)
+	response := alice.expect("219")
+	if len(response.Args) == 0 || response.Args[0] != "4" {
+		t.Fatalf("unexpected conflict response %#v", response.Args)
+	}
+	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
+		t.Fatalf("conflicting batch partially mutated the contact: %v", err)
+	}
+}
+
 func TestMSNP13UUNRelay(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
