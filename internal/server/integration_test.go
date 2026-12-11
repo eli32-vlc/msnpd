@@ -604,6 +604,8 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -619,6 +621,15 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 	if _, err := store.AddContact("carol@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.AddContact("alice@example.com", "AL", "dave@example.com", "Dave"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "erin@example.com", "Erin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserProperty("dave@example.com", "PHH", "1 (555) 3333"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.SetUserProperty("bob@example.com", "PHH", "1 (222) 3333"); err != nil {
 		t.Fatal(err)
 	}
@@ -626,7 +637,7 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 	alice := loginMSNPTWN(t, cfg, "MSNP8", "alice@example.com", "secret")
 	alice.send("SYN", "4", "0")
 	syn := alice.expect("SYN")
-	if len(syn.Args) < 4 || syn.Args[2] != "2" || syn.Args[3] != "2" {
+	if len(syn.Args) < 4 || syn.Args[2] != "4" || syn.Args[3] != "2" {
 		t.Fatalf("unexpected MSNP8 SYN args %#v", syn.Args)
 	}
 	gtc := alice.expect("GTC")
@@ -648,5 +659,20 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 	carolEntry := alice.expect("LST")
 	if len(carolEntry.Args) < 4 || carolEntry.Args[0] != "carol@example.com" || carolEntry.Args[2] != "8" || carolEntry.Args[3] != "0" {
 		t.Fatalf("unexpected MSNP8 reverse LST args %#v", carolEntry.Args)
+	}
+	daveEntry := alice.expect("LST")
+	if len(daveEntry.Args) < 4 || daveEntry.Args[0] != "dave@example.com" || daveEntry.Args[2] != "2" {
+		t.Fatalf("unexpected MSNP8 allow-only LST args %#v", daveEntry.Args)
+	}
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	next, err := msnp.ReadMessage(alice.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Command == "BPR" {
+		t.Fatalf("allow-only contact property leaked in BPR args %#v", next.Args)
+	}
+	if next.Command != "LST" || len(next.Args) == 0 || next.Args[0] != "erin@example.com" {
+		t.Fatalf("unexpected frame after allow-only sync: %s %#v", next.Command, next.Args)
 	}
 }

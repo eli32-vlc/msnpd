@@ -565,7 +565,9 @@ func (n *notificationSession) sendMSNP8Sync(trid string, user *User) {
 			displayName = contact.Email
 		}
 		n.send("LST", contact.Email, displayName, fmt.Sprint(contactListMask(contact)), n.contactGroupList(contact.Email))
-		n.sendMSNP8ContactProperties(contact.Email)
+		if contact.Forward {
+			n.sendMSNP8ContactProperties(contact.Email)
+		}
 	}
 }
 
