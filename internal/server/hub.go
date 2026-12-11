@@ -356,11 +356,23 @@ func (h *hub) joinCircle(circleID string, ns *notificationSession) {
 	if alreadyJoined || ns.user == nil {
 		return
 	}
+	h.sendCircleProps(circleID, ns)
+	seenMembers := make(map[string]bool)
+	for _, session := range h.circleSessionsCopy(circleID) {
+		if session == ns || session.user == nil {
+			continue
+		}
+		email := NormalizeEmail(session.user.Email)
+		if email == NormalizeEmail(ns.user.Email) || seenMembers[email] {
+			continue
+		}
+		seenMembers[email] = true
+		h.sendCircleOnlinePresence(circleID, email, ns)
+	}
 	status, _, online := h.presenceSession(ns.user.Email)
 	if online && visibleStatus(status) && !h.circleHasOtherUserSession(circleID, ns.user.Email, ns) {
 		h.broadcastCirclePresence(circleID, ns.user.Email)
 	}
-	h.sendCircleProps(circleID, ns)
 	h.broadcastCircleRoster(circleID)
 }
 
@@ -439,6 +451,29 @@ func circleFLNArgs(circleID, email string, dialect int) []string {
 		args = append(args, capabilities)
 	}
 	return args
+}
+
+func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *notificationSession) {
+	changedEmail = NormalizeEmail(changedEmail)
+	membership, err := h.store.CircleMembership(circleID, changedEmail)
+	if err != nil || membership.Blocking {
+		return
+	}
+	status, observed, online := h.presenceSession(changedEmail)
+	if !online || !visibleStatus(status) {
+		return
+	}
+	changedUser, err := h.store.GetUser(changedEmail)
+	if err != nil {
+		return
+	}
+	args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
+	viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+	if viewer.dialect >= 11 && observed != nil {
+		if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
+			viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
+		}
+	}
 }
 
 func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {

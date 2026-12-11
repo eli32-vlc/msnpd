@@ -3178,6 +3178,11 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	bob.sendPayload("ADL", []string{"8"}, adlPayload)
 	bob.expect("ADL")
 	bob.expect("NFY")
+	initialPresence := bob.expect("NLN")
+	aliceCircleAddress := "1:alice@example.com;via=9:" + guid + "@live.com"
+	if len(initialPresence.Args) < 3 || initialPresence.Args[0] != "NLN" || initialPresence.Args[1] != aliceCircleAddress || initialPresence.Args[2] != "Alice" {
+		t.Fatalf("missing initial circle member presence %#v", initialPresence.Args)
+	}
 	bobRoster := bob.expect("NFY")
 	for _, want := range []string{"<id>1:alice@example.com</id>", "<id>1:bob@example.com</id>"} {
 		if !strings.Contains(string(bobRoster.Payload), want) {
