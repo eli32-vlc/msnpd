@@ -15,6 +15,7 @@ var payloadCommands = map[string]bool{
 	"UUX": true,
 	"UBX": true,
 	"UBN": true,
+	"UBM": true,
 	"GCF": true,
 	"NOT": true,
 	"ADL": true,
@@ -64,6 +65,8 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 	switch msg.Command {
 	case "GCF":
 		expectPayload = len(fields) > 3 || (len(fields) == 3 && numericArgument(fields[2]))
+	case "QRY":
+		expectPayload = len(fields) > 2
 	case "ADL", "RML", "UUN":
 		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
 	}
@@ -187,11 +190,13 @@ func Decode(s string) (string, error) {
 			continue
 		}
 		if i+2 >= len(s) {
-			return "", errors.New("truncated percent escape")
+			out = append(out, s[i])
+			continue
 		}
 		v, err := strconv.ParseUint(s[i+1:i+3], 16, 8)
 		if err != nil {
-			return "", errors.New("invalid percent escape")
+			out = append(out, s[i])
+			continue
 		}
 		out = append(out, byte(v))
 		i += 2

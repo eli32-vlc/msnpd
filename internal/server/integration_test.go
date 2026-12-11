@@ -1125,6 +1125,71 @@ func TestMSNP13LoginPoliciesXFRAndProfile(t *testing.T) {
 	}
 }
 
+func TestMSNP14PresenceNetworkIDsFQYAndXFR(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP14", "bob@example.com", "secret")
+	bob.expect("SBS")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+	challenge := bob.expect("CHL")
+	response := solveMSNP11Challenge("PROD01065C%ZFN6F", "O4BG@C7BWLYQX?5G", challenge.Args[1])
+	bob.sendPayload("QRY", []string{"5", "PROD01065C%ZFN6F"}, []byte(response))
+	bob.expect("QRY")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP14", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.send("CHG", "4", "NLN", "1073791012")
+	alice.expect("CHG")
+	alice.expect("CHL")
+	alice.sendPayload("ADL", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
+	iln := alice.expect("ILN")
+	alice.expect("ADL")
+	if len(iln.Args) < 7 || iln.Args[1] != "NLN" || iln.Args[2] != "bob@example.com" || iln.Args[3] != "1" || iln.Args[4] != "Bob" || iln.Args[5] != "1073791012" {
+		t.Fatalf("unexpected MSNP14 ILN args %#v", iln.Args)
+	}
+
+	uuxPayload := []byte("<Data><PSM>hello msnp14</PSM><CurrentMedia></CurrentMedia></Data>")
+	bob.sendPayload("UUX", []string{"6"}, uuxPayload)
+	bob.expect("UUX")
+	ubx := alice.expect("UBX")
+	if len(ubx.Args) != 2 || ubx.Args[0] != "bob@example.com" || ubx.Args[1] != "1" || string(ubx.Payload) != string(uuxPayload) {
+		t.Fatalf("unexpected MSNP14 UBX args %#v payload %q", ubx.Args, ubx.Payload)
+	}
+
+	alice.sendPayload("FQY", []string{"6"}, []byte(`<ml><d n="example.com"><c n="bob"/></d></ml>`))
+	fqy := alice.expect("FQY")
+	if len(fqy.Args) != 1 || fqy.Args[0] != "6" || !strings.Contains(string(fqy.Payload), `<c n="bob" t="1" />`) {
+		t.Fatalf("unexpected MSNP14 FQY args %#v payload %q", fqy.Args, fqy.Payload)
+	}
+
+	alice.send("XFR", "7", "SB")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) != 8 || xfr.Args[5] != "U" || xfr.Args[6] != "messenger.msn.com" || xfr.Args[7] != "1" {
+		t.Fatalf("unexpected MSNP14 XFR args %#v", xfr.Args)
+	}
+
+	alice.sendPayload("UUM", []string{"8", "friend@yahoo.com", "32", "1"}, []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nhello"))
+	uumError := alice.expect("217")
+	if len(uumError.Args) != 1 || uumError.Args[0] != "8" {
+		t.Fatalf("unexpected MSNP14 UUM error args %#v", uumError.Args)
+	}
+
+	bob.conn.Close()
+	fln := alice.expect("FLN")
+	if len(fln.Args) != 3 || fln.Args[0] != "bob@example.com" || fln.Args[1] != "1" || fln.Args[2] != "0" {
+		t.Fatalf("unexpected MSNP14 FLN args %#v", fln.Args)
+	}
+}
+
 func TestMSNP13ADLAndRML(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

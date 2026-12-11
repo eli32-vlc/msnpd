@@ -375,6 +375,18 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 		n.handleUUN(trid, args[1], args[2], payload)
 
+	case "FQY":
+		if n.user == nil || n.dialect < 14 || len(payload) == 0 {
+			return false
+		}
+		return n.handleFQY(trid, payload)
+
+	case "UUM":
+		if n.user == nil || n.dialect < 14 || len(args) < 4 {
+			return false
+		}
+		return n.handleUUM(trid, args[2], args[3])
+
 	case "RFS":
 		return false
 
@@ -395,6 +407,9 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		xfrArgs := []string{trid, "SB", publicAddress(n.server.cfg.PublicHost, n.server.cfg.SwitchboardAddr), "CKI", token}
 		if n.dialect >= 13 {
 			xfrArgs = append(xfrArgs, "U", "messenger.msn.com")
+		}
+		if n.dialect >= 14 {
+			xfrArgs = append(xfrArgs, "1")
 		}
 		n.send("XFR", xfrArgs...)
 
@@ -582,6 +597,8 @@ var msnp6ChallengeKeys = map[string]string{
 	"PROD00974#MT*RC2":    "LMCVO*18PQJ3H!K3",
 	"PROD0101{0RM?UBW":    "CFHUR$52U_{VIX5T",
 	"PROD0104U6VVM{UJ":    "VK67B}379XYM5}$T",
+	"PROD01065C%ZFN6F":    "O4BG@C7BWLYQX?5G",
+	"PROD0112J1LW7%NB":    "RH96F{PHI8PPX_TJ",
 }
 
 func (n *notificationSession) handleQRY(trid, publicKey string, payload []byte) bool {

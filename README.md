@@ -14,13 +14,14 @@
 | MSNP10 | Non-migrated address book sync, `ADC`, `SBP`, and friendly-name properties |
 | MSNP11 | Advanced challenge responses, `UUX`/`UBX` presence XML, `GCF`, and telephone contacts |
 | MSNP12 | Network IDs in synchronized contacts, `LKP`, and switchboard capabilities |
-| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, and SOAP address-book bootstrap |
+| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, and SOAP address-book synchronization/mutations |
+| MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and local `FQY` responses |
 | Accounts | SQLite storage, legacy salted MD5 authentication |
 | Contacts | FL, AL, BL, and RL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
 | Messaging | Switchboard invitations and text message relay |
 | Configuration | `config.yaml` |
-| MSNP14 through MSNP21 | Planned |
+| MSNP15 through MSNP21 | Planned |
 
 MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, the server-side Pending List, and offline-message services are not implemented yet.
 
@@ -71,7 +72,7 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP13, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, and notification relay, open switchboard sessions, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP14, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, and notification relay, open switchboard sessions, and relay messages.
 
 ## Security
 
