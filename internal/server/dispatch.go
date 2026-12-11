@@ -44,7 +44,9 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			address := publicAddress(s.cfg.PublicHost, s.cfg.NotificationAddr)
-			if dialect >= 7 {
+			if dialect >= 13 {
+				c.send("XFR", trid, "NS", address, "U", "D")
+			} else if dialect >= 7 {
 				c.send("XFR", trid, "NS", address, "0", publicAddress(s.cfg.PublicHost, s.cfg.DispatchAddr))
 			} else if dialect >= 3 {
 				c.send("XFR", trid, "NS", address, "0")

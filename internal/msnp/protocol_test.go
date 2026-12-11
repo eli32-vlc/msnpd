@@ -88,3 +88,35 @@ func TestReadGCFResponseWithPayload(t *testing.T) {
 		t.Fatalf("unexpected GCF response %#v payload %q", msg.Args, msg.Payload)
 	}
 }
+
+func TestReadMSNP13GCFWithPayload(t *testing.T) {
+	payload := []byte("<Policies/>")
+	raw := append([]byte("GCF 0 11\r\n"), payload...)
+	msg, err := ReadMessage(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 1 || msg.Args[0] != "0" || string(msg.Payload) != string(payload) {
+		t.Fatalf("unexpected MSNP13 GCF %#v payload %q", msg.Args, msg.Payload)
+	}
+}
+
+func TestReadADLResponseWithoutPayload(t *testing.T) {
+	msg, err := ReadMessage(bufio.NewReader(strings.NewReader("ADL 4 OK\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 2 || len(msg.Payload) != 0 {
+		t.Fatalf("unexpected ADL response %#v payload %q", msg.Args, msg.Payload)
+	}
+}
+
+func TestReadUUNResponseWithoutPayload(t *testing.T) {
+	msg, err := ReadMessage(bufio.NewReader(strings.NewReader("UUN 4 OK\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 2 || len(msg.Payload) != 0 {
+		t.Fatalf("unexpected UUN response %#v payload %q", msg.Args, msg.Payload)
+	}
+}

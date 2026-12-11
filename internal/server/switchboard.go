@@ -184,10 +184,14 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		return
 	}
 	for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
-		ns.send(
-			"RNG", fmt.Sprint(s.chat.id), publicAddress(s.server.cfg.PublicHost, s.server.cfg.SwitchboardAddr),
+		rngArgs := []string{
+			fmt.Sprint(s.chat.id), publicAddress(s.server.cfg.PublicHost, s.server.cfg.SwitchboardAddr),
 			"CKI", token, s.user.Email, s.user.DisplayName,
-		)
+		}
+		if ns.dialect >= 13 {
+			rngArgs = append(rngArgs, "U", "messenger.msn.com")
+		}
+		ns.send("RNG", rngArgs...)
 	}
 	s.send("CAL", trid, "RINGING", fmt.Sprint(s.chat.id))
 }
