@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 )
@@ -264,5 +265,35 @@ func TestPrivacyListAdditionPreservesContactDisplayName(t *testing.T) {
 	}
 	if contact.DisplayName != "Bobby" {
 		t.Fatalf("display name %q, want Bobby", contact.DisplayName)
+	}
+}
+
+func TestStoreMigratesAuthTokenBinarySecret(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "msnpd.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE auth_tokens (
+		token TEXT PRIMARY KEY,
+		user_id INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var columnName string
+	err = store.db.QueryRow(`SELECT name FROM pragma_table_info('auth_tokens') WHERE name = 'binary_secret'`).Scan(&columnName)
+	if err != nil {
+		t.Fatalf("binary_secret column missing: %v", err)
 	}
 }

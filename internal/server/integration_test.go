@@ -946,6 +946,93 @@ func TestRSTAuthenticatesMSNP11User(t *testing.T) {
 	}
 }
 
+func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string, string) {
+	t.Helper()
+	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`, email, password)
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("RST status %d: %s", response.StatusCode, data)
+	}
+	text := string(data)
+	start := strings.Index(text, "BinarySecurityToken Id=\"Compact1\">t=")
+	if start < 0 {
+		t.Fatalf("compact token missing from %s", text)
+	}
+	rest := text[start+len("BinarySecurityToken Id=\"Compact1\">t="):]
+	end := strings.Index(rest, "&amp;p=")
+	if end < 0 {
+		t.Fatalf("compact token terminator missing from %s", text)
+	}
+	token := rest[:end]
+	secretStart := strings.Index(text, "<wst:BinarySecret>")
+	secretEnd := strings.Index(text, "</wst:BinarySecret>")
+	if secretStart < 0 || secretEnd < secretStart {
+		t.Fatalf("binary secret missing from %s", text)
+	}
+	secret := text[secretStart+len("<wst:BinarySecret>") : secretEnd]
+	return token, secret
+}
+
+func TestMSNP15SSOLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, binarySecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP15", "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.1.0178", "msmsgs", "alice@example.com")
+	cvr := dispatch.expect("CVR")
+	if len(cvr.Args) < 3 || cvr.Args[1] != "8.1.0178" {
+		t.Fatalf("unexpected MSNP15 CVR %#v", cvr.Args)
+	}
+	dispatch.send("USR", "3", "SSO", "I", "alice@example.com")
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected MSNP15 dispatch XFR args %#v", xfr.Args)
+	}
+	dispatch.conn.Close()
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", "MSNP15", "CVR0")
+	notification.expect("VER")
+	notification.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.1.0178", "msmsgs", "alice@example.com")
+	notification.expect("CVR")
+	notification.send("USR", "3", "SSO", "I", "alice@example.com")
+	notification.expect("GCF")
+	challenge := notification.expect("USR")
+	if len(challenge.Args) != 5 || challenge.Args[1] != "SSO" || challenge.Args[2] != "S" || challenge.Args[3] != "MBI_KEY_OLD" || challenge.Args[4] == "" {
+		t.Fatalf("unexpected MSNP15 SSO challenge %#v", challenge.Args)
+	}
+	rpsResponse, err := testRPSResponse(challenge.Args[4], binarySecret, make([]byte, 8))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notification.send("USR", "4", "SSO", "S", "t="+token+"&p=", rpsResponse)
+	ok := notification.expect("USR")
+	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != "alice@example.com" || ok.Args[3] != "1" || ok.Args[4] != "0" {
+		t.Fatalf("unexpected MSNP15 SSO login response %#v", ok.Args)
+	}
+
+	notification.send("CHG", "5", "NLN", "1073791012")
+	notification.expect("CHG")
+	chl := notification.expect("CHL")
+	response := solveMSNP11Challenge("PROD0113H11T8$X_", "RG@XY*28Q5QHS%Q5", chl.Args[1])
+	notification.sendPayload("QRY", []string{"6", "PROD0113H11T8$X_"}, []byte(response))
+	notification.expect("QRY")
+}
+
 func TestMSNP12SwitchboardCapabilities(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

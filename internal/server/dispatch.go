@@ -34,7 +34,13 @@ func (s *Server) serveDispatch(c *wireConn) {
 			latest, minimum, downloadURL := clientVersionInfo(dialect)
 			c.send("CVR", trid, latest, latest, minimum, downloadURL, "http://messenger.msn.com/")
 		case "USR":
-			if len(msg.Args) < 4 || !strings.EqualFold(msg.Args[2], "I") || (!strings.EqualFold(msg.Args[1], "MD5") && !strings.EqualFold(msg.Args[1], "TWN")) || (strings.EqualFold(msg.Args[1], "MD5") && dialect >= 8) || (strings.EqualFold(msg.Args[1], "TWN") && dialect < 8) {
+			if len(msg.Args) < 4 {
+				c.send("911", trid)
+				return
+			}
+			authType := strings.ToUpper(msg.Args[1])
+			validAuthType := (authType == "MD5" && dialect < 8) || (authType == "TWN" && dialect >= 8 && dialect < 15) || (authType == "SSO" && dialect >= 15)
+			if !validAuthType || !strings.EqualFold(msg.Args[2], "I") {
 				c.send("911", trid)
 				return
 			}
