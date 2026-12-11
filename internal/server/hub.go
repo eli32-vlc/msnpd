@@ -27,6 +27,7 @@ type hub struct {
 	chats                 map[uint64]*chat
 	tokens                map[string]chatToken
 	circleSessions        map[string]map[*notificationSession]struct{}
+	multiparties          map[string]*multiparty
 	nextChatID            atomic.Uint64
 	nextNotificationOrder uint64
 }
@@ -56,6 +57,7 @@ func newHub(store *Store) *hub {
 		chats:          make(map[uint64]*chat),
 		tokens:         make(map[string]chatToken),
 		circleSessions: make(map[string]map[*notificationSession]struct{}),
+		multiparties:   make(map[string]*multiparty),
 	}
 	h.nextChatID.Store(100000000)
 	return h
@@ -65,6 +67,7 @@ func (h *hub) removeNotification(ns *notificationSession) {
 	email := NormalizeEmail(ns.user.Email)
 	beforeStatus, beforeSession, _ := h.presenceSession(email)
 	leftCircles := make([]string, 0)
+	leftMultiparties := make([]multipartyDeparture, 0)
 	h.mu.Lock()
 	if sessions := h.notifications[email]; sessions != nil {
 		delete(sessions, ns)
@@ -72,6 +75,28 @@ func (h *hub) removeNotification(ns *notificationSession) {
 			delete(h.notifications, email)
 			delete(h.userUUX, email)
 			delete(h.userUUXPending, email)
+		}
+	}
+	hasMSNP21Endpoint := false
+	for session := range h.notifications[email] {
+		if session.dialect >= 21 {
+			hasMSNP21Endpoint = true
+			break
+		}
+	}
+	if !hasMSNP21Endpoint {
+		for groupID, group := range h.multiparties {
+			state, ok := group.members[email]
+			if !ok {
+				continue
+			}
+			delete(group.members, email)
+			if state == multipartyStateAccepted {
+				leftMultiparties = append(leftMultiparties, multipartyDeparture{groupID: groupID, email: email})
+			}
+			if len(group.members) == 0 || (group.activated && !multipartyHasAcceptedMember(group)) {
+				delete(h.multiparties, groupID)
+			}
 		}
 	}
 	for circleID, sessions := range h.circleSessions {
@@ -85,6 +110,9 @@ func (h *hub) removeNotification(ns *notificationSession) {
 		}
 	}
 	h.mu.Unlock()
+	for _, departure := range leftMultiparties {
+		h.broadcastMultipartyUserLeft(departure.groupID, departure.email, nil)
+	}
 	for _, circleID := range leftCircles {
 		if !h.circleHasUser(circleID, email) {
 			h.broadcastCirclePresence(circleID, email)
