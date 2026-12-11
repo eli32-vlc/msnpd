@@ -530,8 +530,9 @@ func TestMSNP7ContactGroups(t *testing.T) {
 	alice.expect("ADD")
 	alice.send("RMG", "12", groupID)
 	alice.expect("RMG")
-	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
-		t.Fatalf("exclusive group contact flags error %v, want %v", err, ErrContactMissing)
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("group deletion removed forward contact: %#v %v", flags, err)
 	}
 }
 
@@ -1447,6 +1448,10 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 		}
 	}
 
+	if strings.Contains(text, "<name>Other Contacts</name>") {
+		t.Fatalf("ABFindAll exposes the implicit default group as a SOAP group:\n%s", text)
+	}
+
 	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, token+mspAuthTicketSuffix)
 	defer cookieResponse.Body.Close()
 	if cookieResponse.StatusCode != http.StatusOK {
@@ -1528,5 +1533,236 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 	}
 	if !strings.Contains(text, "<CreatorPassportName>alice@example.com</CreatorPassportName>") {
 		t.Fatalf("FindMembership missing owner namespace:\n%s", text)
+	}
+}
+
+func TestSOAPContactAndGroupMutations(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
+
+	addContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactAdd", token, abID+`<contacts><Contact><contactInfo><passportName>bob@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts><options><EnableAllowListManagement>true</EnableAllowListManagement></options>`)
+	defer addContact.Body.Close()
+	addContactBody, err := io.ReadAll(addContact.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addContact.StatusCode != http.StatusOK || !strings.Contains(string(addContactBody), "<guid>"+userUUID("bob@example.com")+"</guid>") {
+		t.Fatalf("ABContactAdd status %d response %s", addContact.StatusCode, addContactBody)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("contact was not added forward: %#v %v", flags, err)
+	}
+
+	addGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupAdd", token, abID+`<groupInfo><GroupInfo><name>Friends</name></GroupInfo></groupInfo>`)
+	defer addGroup.Body.Close()
+	addGroupBody, err := io.ReadAll(addGroup.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := store.Groups("alice@example.com")
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("groups after ABGroupAdd: %#v %v", groups, err)
+	}
+	var addedGroup Group
+	for _, group := range groups {
+		if group.Name == "Friends" {
+			addedGroup = group
+		}
+	}
+	if addedGroup.ID == 0 {
+		t.Fatalf("added group missing: %#v", groups)
+	}
+	groupGUID := groupUUID("alice@example.com", addedGroup.ID)
+	if addGroup.StatusCode != http.StatusOK || !strings.Contains(string(addGroupBody), "<guid>"+groupGUID+"</guid>") {
+		t.Fatalf("ABGroupAdd status %d response %s", addGroup.StatusCode, addGroupBody)
+	}
+
+	groupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactInfo><passportName>carol@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts>`)
+	defer groupContactAdd.Body.Close()
+	if groupContactAdd.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(groupContactAdd.Body)
+		t.Fatalf("ABGroupContactAdd status %d response %s", groupContactAdd.StatusCode, body)
+	}
+	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+		contactGroups, err := store.ContactGroups("alice@example.com", email)
+		if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
+			t.Fatalf("contact groups after add for %s: %#v %v", email, contactGroups, err)
+		}
+	}
+
+	unwrappedGroupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contactInfo><passportName>dave@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo>`)
+	defer unwrappedGroupContactAdd.Body.Close()
+	if unwrappedGroupContactAdd.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(unwrappedGroupContactAdd.Body)
+		t.Fatalf("unwrapped ABGroupContactAdd status %d response %s", unwrappedGroupContactAdd.StatusCode, body)
+	}
+
+	emptyGroupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts></contacts><contactId></contactId>`)
+	defer emptyGroupContactAdd.Body.Close()
+	if emptyGroupContactAdd.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(emptyGroupContactAdd.Body)
+		t.Fatalf("empty ABGroupContactAdd status %d response %s", emptyGroupContactAdd.StatusCode, body)
+	}
+	contactGroups, err := store.ContactGroups("alice@example.com", "dave@example.com")
+	if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
+		t.Fatalf("contact groups after unwrapped add: %#v %v", contactGroups, err)
+	}
+
+	updateContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId><contactInfo><quickName>Bobby</quickName></contactInfo><propertiesChanged>ContactQuickName</propertiesChanged></Contact></contacts>`)
+	defer updateContact.Body.Close()
+	if updateContact.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(updateContact.Body)
+		t.Fatalf("ABContactUpdate status %d response %s", updateContact.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || flags.DisplayName != "Bobby" {
+		t.Fatalf("contact nickname after update: %#v %v", flags, err)
+	}
+
+	updateSelf := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, abID+`<contacts><Contact><contactId>`+userUUID("alice@example.com")+`</contactId><contactInfo><annotations><Annotation><Name>MSN.IM.GTC</Name><Value>2</Value></Annotation><Annotation><Name>MSN.IM.BLP</Name><Value>2</Value></Annotation></annotations></contactInfo><propertiesChanged>Annotation</propertiesChanged></Contact></contacts>`)
+	defer updateSelf.Body.Close()
+	if updateSelf.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(updateSelf.Body)
+		t.Fatalf("self ABContactUpdate status %d response %s", updateSelf.StatusCode, body)
+	}
+	privacyUser, err := store.GetUser("alice@example.com")
+	if err != nil || privacyUser.GTC != "N" || privacyUser.BLP != "BL" {
+		t.Fatalf("privacy after self update: %#v %v", privacyUser, err)
+	}
+
+	updateGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupUpdate", token, abID+`<groups><Group><groupId>`+groupGUID+`</groupId><groupInfo><name>Close Friends</name></groupInfo><propertiesChanged>GroupName</propertiesChanged></Group></groups>`)
+	defer updateGroup.Body.Close()
+	if updateGroup.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(updateGroup.Body)
+		t.Fatalf("ABGroupUpdate status %d response %s", updateGroup.StatusCode, body)
+	}
+	groups, err = store.Groups("alice@example.com")
+	if err != nil || len(groups) != 2 {
+		t.Fatalf("group after rename: %#v %v", groups, err)
+	}
+	renamed := false
+	for _, group := range groups {
+		renamed = renamed || group.Name == "Close Friends"
+	}
+	if !renamed {
+		t.Fatalf("group after rename: %#v", groups)
+	}
+
+	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("carol@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("dave@example.com")+`</contactId><contactInfo><quickName>Davey</quickName></contactInfo></Contact></contacts>`)
+	defer groupContactDelete.Body.Close()
+	if groupContactDelete.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(groupContactDelete.Body)
+		t.Fatalf("ABGroupContactDelete status %d response %s", groupContactDelete.StatusCode, body)
+	}
+	for _, email := range []string{"bob@example.com", "carol@example.com", "dave@example.com"} {
+		contactGroups, err := store.ContactGroups("alice@example.com", email)
+		if err != nil || len(contactGroups) != 0 {
+			t.Fatalf("contact groups after delete for %s: %#v %v", email, contactGroups, err)
+		}
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("ungrouped contact lost forward membership: %#v %v", flags, err)
+	}
+
+	deleteContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactDelete", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact></contacts>`)
+	defer deleteContact.Body.Close()
+	if deleteContact.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteContact.Body)
+		t.Fatalf("ABContactDelete status %d response %s", deleteContact.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err == nil && flags.Forward {
+		t.Fatalf("contact after delete: %#v %v", flags, err)
+	}
+
+	deleteGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter>`)
+	defer deleteGroup.Body.Close()
+	if deleteGroup.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteGroup.Body)
+		t.Fatalf("ABGroupDelete status %d response %s", deleteGroup.StatusCode, body)
+	}
+	groups, err = store.Groups("alice@example.com")
+	if err != nil || len(groups) != 1 || groups[0].ID != 0 {
+		t.Fatalf("groups after delete: %#v %v", groups, err)
+	}
+
+	addTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactAdd", token, abID+`<contacts><Contact><contactInfo><phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>+15551234567</number><isMessengerEnabled>true</isMessengerEnabled></ContactPhone></phones><isSmtp>true</isSmtp><contactType>Regular</contactType></contactInfo></Contact></contacts>`)
+	defer addTelephone.Body.Close()
+	if addTelephone.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(addTelephone.Body)
+		t.Fatalf("telephone ABContactAdd status %d response %s", addTelephone.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "tel:+15551234567")
+	if err != nil || !flags.Forward {
+		t.Fatalf("telephone contact after add: %#v %v", flags, err)
+	}
+}
+
+func TestSOAPMembershipMutations(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := store.CreateAuthToken("alice@example.com", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	membershipBody := func(role, email string) string {
+		return `<memberships><Membership><MemberRole>` + role + `</MemberRole><Members><Member xsi:type="PassportMember"><Type>Passport</Type><State>Accepted</State><Deleted>false</Deleted><PassportName>` + email + `</PassportName></Member></Members></Membership></memberships>`
+	}
+
+	addAllow := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, membershipBody("Allow", "bob@example.com"))
+	defer addAllow.Body.Close()
+	if addAllow.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(addAllow.Body)
+		t.Fatalf("AddMember Allow status %d response %s", addAllow.StatusCode, body)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || !flags.Allow {
+		t.Fatalf("allow member after AddMember: %#v %v", flags, err)
+	}
+
+	addBlock := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, membershipBody("Block", "carol@example.com"))
+	defer addBlock.Body.Close()
+	if addBlock.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(addBlock.Body)
+		t.Fatalf("AddMember Block status %d response %s", addBlock.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err != nil || !flags.Block {
+		t.Fatalf("block member after AddMember: %#v %v", flags, err)
+	}
+
+	deleteBlock := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "DeleteMember", token, membershipBody("Block", "carol@example.com"))
+	defer deleteBlock.Body.Close()
+	if deleteBlock.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteBlock.Body)
+		t.Fatalf("DeleteMember Block status %d response %s", deleteBlock.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err == nil && flags.Block {
+		t.Fatalf("block member after DeleteMember: %#v %v", flags, err)
 	}
 }

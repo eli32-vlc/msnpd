@@ -210,6 +210,36 @@ func TestRemoveGroupAllowsTelephoneOnlyContact(t *testing.T) {
 	if _, err := store.RemoveGroup("alice@example.com", group.ID); err != nil {
 		t.Fatalf("removing group with telephone contact: %v", err)
 	}
+	flags, err := store.ContactFlags("alice@example.com", "tel:+15551111222")
+	if err != nil || !flags.Forward {
+		t.Fatalf("group deletion removed forward contact: %#v %v", flags, err)
+	}
+}
+
+func TestGroupAdditionPreservesContactDisplayName(t *testing.T) {
+	store := openTestStore(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bobby"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || flags.DisplayName != "Bobby" {
+		t.Fatalf("group addition changed nickname: %#v %v", flags, err)
+	}
 }
 
 func TestPrivacyListAdditionPreservesContactDisplayName(t *testing.T) {
