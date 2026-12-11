@@ -1,6 +1,9 @@
 package server
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 func (s *Server) serveDispatch(c *wireConn) {
 	defer c.close()
@@ -38,7 +41,9 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			address := publicAddress(s.cfg.PublicHost, s.cfg.NotificationAddr)
-			if dialect >= 3 {
+			if dialect >= 7 {
+				c.send("XFR", trid, "NS", address, "0", publicAddress(s.cfg.PublicHost, s.cfg.DispatchAddr))
+			} else if dialect >= 3 {
 				c.send("XFR", trid, "NS", address, "0")
 			} else {
 				c.send("XFR", trid, "NS", address)
@@ -53,8 +58,5 @@ func (s *Server) serveDispatch(c *wireConn) {
 }
 
 func msnpVersion(dialect int) string {
-	if dialect == 3 {
-		return "MSNP3"
-	}
-	return "MSNP2"
+	return "MSNP" + strconv.Itoa(dialect)
 }

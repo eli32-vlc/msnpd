@@ -159,3 +159,35 @@ func TestLegacySaltProbeUsesPersistentServerSecret(t *testing.T) {
 		t.Fatal("probe salt should stay stable across restarts")
 	}
 }
+
+func TestUserPropertiesPersistAndRevise(t *testing.T) {
+	store := openTestStore(t)
+	user, err := store.CreateUser("alice@example.com", "Alice", "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := store.SetUserProperty(user.Email, "PHH", "1 (222) 3333")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if revision != user.Revision+1 {
+		t.Fatalf("revision %d, want %d", revision, user.Revision+1)
+	}
+	properties, err := store.UserProperties(user.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if properties["PHH"] != "1 (222) 3333" {
+		t.Fatalf("properties %#v", properties)
+	}
+	if _, err := store.SetUserProperty(user.Email, "PHH", ""); err != nil {
+		t.Fatal(err)
+	}
+	properties, err = store.UserProperties(user.Email)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := properties["PHH"]; ok {
+		t.Fatalf("property not removed %#v", properties)
+	}
+}

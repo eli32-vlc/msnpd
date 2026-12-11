@@ -15,11 +15,17 @@ import (
 )
 
 var (
-	ErrUserExists       = errors.New("user already exists")
-	ErrUserNotFound     = errors.New("user not found")
-	ErrContactExists    = errors.New("contact already in list")
-	ErrContactMissing   = errors.New("contact not in list")
-	ErrConflictingLists = errors.New("contact cannot be in both allow and block lists")
+	ErrUserExists             = errors.New("user already exists")
+	ErrUserNotFound           = errors.New("user not found")
+	ErrContactExists          = errors.New("contact already in list")
+	ErrContactMissing         = errors.New("contact not in list")
+	ErrConflictingLists       = errors.New("contact cannot be in both allow and block lists")
+	ErrGroupNotFound          = errors.New("group not found")
+	ErrGroupExists            = errors.New("group already exists")
+	ErrGroupLimit             = errors.New("group limit reached")
+	ErrGroupNameTooLong       = errors.New("group name too long")
+	ErrCannotRemoveOtherGroup = errors.New("cannot remove other contacts group")
+	ErrContactNotInGroup      = errors.New("contact not in group")
 )
 
 type User struct {
@@ -92,6 +98,28 @@ func (s *Store) migrate() error {
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS user_properties (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			PRIMARY KEY (user_id, key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_groups (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			group_id INTEGER NOT NULL,
+			name TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (user_id, group_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS contact_group_memberships (
+			user_id INTEGER NOT NULL,
+			contact_email TEXT NOT NULL COLLATE NOCASE,
+			group_id INTEGER NOT NULL,
+			PRIMARY KEY (user_id, contact_email, group_id),
+			FOREIGN KEY (user_id, contact_email) REFERENCES contacts(user_id, contact_email) ON DELETE CASCADE
+		)`,
+		`INSERT OR IGNORE INTO user_groups (user_id, group_id, name, sort_order)
+		 SELECT id, 0, 'Other Contacts', 0 FROM users`,
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -148,6 +176,9 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		return nil, err
+	}
+	if _, err := s.db.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, 0, 'Other Contacts', 0)`, id); err != nil {
 		return nil, err
 	}
 	return &User{ID: id, Email: email, DisplayName: displayName, Salt: salt, MD5Hash: hash, Revision: 1, GTC: "A", BLP: "AL"}, nil
@@ -214,9 +245,18 @@ func (s *Store) bumpRevision(tx *sql.Tx, userID int64) (int, error) {
 type ContactMutation struct {
 	Revision        int
 	ReverseRevision int
+	ForwardAdded    bool
 }
 
 func (s *Store) AddContact(ownerEmail, list, targetEmail, displayName string) (*ContactMutation, error) {
+	return s.addContact(ownerEmail, list, targetEmail, displayName, nil)
+}
+
+func (s *Store) AddContactToGroup(ownerEmail, targetEmail, displayName string, groupID int) (*ContactMutation, error) {
+	return s.addContact(ownerEmail, "FL", targetEmail, displayName, &groupID)
+}
+
+func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, groupID *int) (*ContactMutation, error) {
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
 		return nil, err
@@ -231,6 +271,15 @@ func (s *Store) AddContact(ownerEmail, list, targetEmail, displayName string) (*
 	}
 	if displayName == "" {
 		displayName = target.DisplayName
+	}
+	if groupID != nil && *groupID != 0 {
+		exists, err := s.groupExists(owner.ID, *groupID)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			return nil, ErrGroupNotFound
+		}
 	}
 
 	tx, err := s.db.Begin()
@@ -254,7 +303,7 @@ func (s *Store) AddContact(ownerEmail, list, targetEmail, displayName string) (*
 	switch upperList {
 	case "FL":
 		column = "forward"
-		if forward {
+		if forward && (groupID == nil || *groupID == 0) {
 			return nil, ErrContactExists
 		}
 		forward = true
@@ -289,10 +338,24 @@ func (s *Store) AddContact(ownerEmail, list, targetEmail, displayName string) (*
 	if err != nil {
 		return nil, err
 	}
-	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList)
+	forwardAdded := upperList == "FL" && !forwardIntToBool(forwardInt)
+	if groupID != nil && *groupID != 0 {
+		_, err = tx.Exec(
+			`INSERT INTO contact_group_memberships (user_id, contact_email, group_id) VALUES (?, ?, ?)`,
+			owner.ID, targetEmail, *groupID,
+		)
+		if err != nil {
+			if strings.Contains(err.Error(), "UNIQUE") {
+				return nil, ErrContactExists
+			}
+			return nil, err
+		}
+	}
+	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList, forwardAdded)
 	if err != nil {
 		return nil, err
 	}
+	mutation.ForwardAdded = forwardAdded
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -341,8 +404,13 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 	if affected == 0 {
 		return nil, ErrContactMissing
 	}
+	if upperList == "FL" {
+		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
+			return nil, err
+		}
+	}
 	_, _ = tx.Exec(`DELETE FROM contacts WHERE user_id = ? AND contact_email = ? AND forward = 0 AND allow = 0 AND block = 0`, owner.ID, targetEmail)
-	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList)
+	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList, upperList == "FL")
 	if err != nil {
 		return nil, err
 	}
@@ -352,13 +420,13 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 	return mutation, nil
 }
 
-func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string) (*ContactMutation, error) {
+func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string, reverseChanged bool) (*ContactMutation, error) {
 	revision, err := s.bumpRevision(tx, owner.ID)
 	if err != nil {
 		return nil, err
 	}
-	mutation := &ContactMutation{Revision: revision}
-	if list == "FL" {
+	mutation := &ContactMutation{Revision: revision, ForwardAdded: reverseChanged}
+	if list == "FL" && reverseChanged {
 		if target.ID == owner.ID {
 			mutation.ReverseRevision = revision
 		} else {
@@ -369,6 +437,10 @@ func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list strin
 		}
 	}
 	return mutation, nil
+}
+
+func forwardIntToBool(v int) bool {
+	return v != 0
 }
 
 func boolInt(v bool) int {
@@ -427,6 +499,371 @@ func (s *Store) Contacts(ownerEmail, list string) ([]Contact, error) {
 		contacts = append(contacts, c)
 	}
 	return contacts, rows.Err()
+}
+
+type RemovedReverseContact struct {
+	Email           string
+	ReverseRevision int
+}
+
+type GroupRemoval struct {
+	Revision        int
+	RemovedContacts []RemovedReverseContact
+}
+
+type Group struct {
+	ID    int
+	Name  string
+	Order int
+}
+
+func encodedWireLength(text string) int {
+	length := 0
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c <= 0x20 || c == '%' || c >= 0x7f {
+			length += 3
+		} else {
+			length++
+		}
+	}
+	return length
+}
+
+func validGroupName(name string, maxEncodedLength int) bool {
+	return name != "" && encodedWireLength(name) <= maxEncodedLength
+}
+
+func (s *Store) groupExists(userID int64, groupID int) (bool, error) {
+	var exists int
+	err := s.db.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ?`, userID, groupID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *Store) Groups(ownerEmail string) ([]Group, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT group_id, name, sort_order FROM user_groups WHERE user_id = ? ORDER BY group_id`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var groups []Group
+	for rows.Next() {
+		var group Group
+		if err := rows.Scan(&group.ID, &group.Name, &group.Order); err != nil {
+			return nil, err
+		}
+		groups = append(groups, group)
+	}
+	return groups, rows.Err()
+}
+
+func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !validGroupName(name, 61) {
+		return nil, 0, ErrGroupNameTooLong
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM user_groups WHERE user_id = ? AND group_id != 0`, owner.ID).Scan(&count); err != nil {
+		return nil, 0, err
+	}
+	if count >= 29 {
+		return nil, 0, ErrGroupLimit
+	}
+	var duplicate int
+	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND name = ?`, owner.ID, name).Scan(&duplicate)
+	if err == nil {
+		return nil, 0, ErrGroupExists
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, 0, err
+	}
+	used := make(map[int]bool)
+	rows, err := tx.Query(`SELECT group_id FROM user_groups WHERE user_id = ?`, owner.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		used[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	rows.Close()
+	id := 1
+	for used[id] {
+		id++
+	}
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, ?, ?, 0)`, owner.ID, id, name); err != nil {
+		return nil, 0, err
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, 0, err
+	}
+	return &Group{ID: id, Name: name}, revision, nil
+}
+
+func (s *Store) RenameGroup(ownerEmail string, groupID int, name string) (int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	if !validGroupName(name, 127) {
+		return 0, ErrGroupNameTooLong
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var duplicate int
+	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id != ? AND name = ?`, owner.ID, groupID, name).Scan(&duplicate)
+	if err == nil {
+		return 0, ErrGroupExists
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE user_groups SET name = ? WHERE user_id = ? AND group_id = ?`, name, owner.ID, groupID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrGroupNotFound
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}
+
+func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	if groupID == 0 {
+		return nil, ErrCannotRemoveOtherGroup
+	}
+	exists, err := s.groupExists(owner.ID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrGroupNotFound
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT contact_email FROM contact_group_memberships WHERE user_id = ? AND group_id = ?`, owner.ID, groupID)
+	if err != nil {
+		return nil, err
+	}
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		emails = append(emails, email)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	removal := &GroupRemoval{}
+	for _, email := range emails {
+		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, email, groupID); err != nil {
+			return nil, err
+		}
+		var remaining int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, email).Scan(&remaining); err != nil {
+			return nil, err
+		}
+		if remaining == 0 {
+			if _, err := tx.Exec(`UPDATE contacts SET forward = 0 WHERE user_id = ? AND contact_email = ?`, owner.ID, email); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`DELETE FROM contacts WHERE user_id = ? AND contact_email = ? AND forward = 0 AND allow = 0 AND block = 0`, owner.ID, email); err != nil {
+				return nil, err
+			}
+			var targetID int64
+			if err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, email).Scan(&targetID); err != nil {
+				return nil, err
+			}
+			reverseRevision, err := s.bumpRevision(tx, targetID)
+			if err != nil {
+				return nil, err
+			}
+			removal.RemovedContacts = append(removal.RemovedContacts, RemovedReverseContact{Email: email, ReverseRevision: reverseRevision})
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, groupID); err != nil {
+		return nil, err
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	removal.Revision = revision
+	return removal, nil
+}
+
+func (s *Store) RemoveContactFromGroup(ownerEmail, targetEmail string, groupID int) (int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	targetEmail = NormalizeEmail(targetEmail)
+	if _, err := s.GetUser(targetEmail); err != nil {
+		return 0, ErrUserNotFound
+	}
+	exists, err := s.groupExists(owner.ID, groupID)
+	if err != nil {
+		return 0, err
+	}
+	if !exists {
+		return 0, ErrGroupNotFound
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, targetEmail, groupID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrContactNotInGroup
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}
+
+func (s *Store) ContactGroups(ownerEmail, targetEmail string) ([]int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT group_id FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? ORDER BY group_id`, owner.ID, NormalizeEmail(targetEmail))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var groups []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		groups = append(groups, id)
+	}
+	return groups, rows.Err()
+}
+
+func (s *Store) SetUserProperty(email, key, value string) (int, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return 0, err
+	}
+	key = strings.ToUpper(key)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if value == "" {
+		if _, err := tx.Exec(`DELETE FROM user_properties WHERE user_id = ? AND key = ?`, u.ID, key); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := tx.Exec(
+			`INSERT INTO user_properties (user_id, key, value) VALUES (?, ?, ?)
+			 ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value`,
+			u.ID, key, value,
+		); err != nil {
+			return 0, err
+		}
+	}
+	revision, err := s.bumpRevision(tx, u.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}
+
+func (s *Store) UserProperties(email string) (map[string]string, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT key, value FROM user_properties WHERE user_id = ? ORDER BY key`, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	properties := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		properties[key] = value
+	}
+	return properties, rows.Err()
 }
 
 func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {

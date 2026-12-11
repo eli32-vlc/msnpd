@@ -7,12 +7,15 @@
 | Area | Status |
 | --- | --- |
 | MSNP2/MSNP3 | Dispatch, notification, and switchboard login flow |
+| MSNP4/MSNP5 | Version responses, user properties, paging and mobile-command frames |
+| MSNP6 | Challenge-response authentication command support |
+| MSNP7 | Contact groups and group-aware list synchronization |
 | Accounts | SQLite storage, legacy salted MD5 authentication |
 | Contacts | FL, AL, BL, and RL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
 | Messaging | Switchboard invitations and text message relay |
 | Configuration | `config.yaml` |
-| MSNP4 through MSNP21 | Planned |
+| MSNP8 through MSNP21 | Planned |
 
 ## Build
 
@@ -60,7 +63,7 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration test starts all three server components, logs in two users, synchronizes contacts, opens a switchboard session, and relays a message.
+The integration tests start all three server components, log in users across MSNP2 through MSNP7, synchronize contacts and groups, verify challenge responses and user properties, open a switchboard session, and relay a message.
 
 ## Security
 

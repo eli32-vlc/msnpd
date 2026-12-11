@@ -1,7 +1,11 @@
 package server
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
 	"fmt"
+	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +30,7 @@ type notificationSession struct {
 	user         *User
 	pendingEmail string
 	registered   bool
+	challenge    string
 
 	statusMu sync.RWMutex
 	status   string
@@ -57,7 +62,7 @@ func (s *Server) serveNotification(c *wireConn) {
 		if err != nil {
 			return
 		}
-		if !ns.handleMessage(msg.Command, msg.Args) {
+		if !ns.handleMessage(msg.Command, msg.Args, msg.Payload) {
 			return
 		}
 	}
@@ -75,7 +80,7 @@ func (n *notificationSession) sendPayload(command string, args []string, payload
 	}
 }
 
-func (n *notificationSession) handleMessage(command string, args []string) bool {
+func (n *notificationSession) handleMessage(command string, args []string, payload []byte) bool {
 	if command == "PNG" {
 		n.send("QNG")
 		return true
@@ -101,14 +106,42 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		n.send("INF", trid, "MD5")
 
 	case "CVR":
-		clientVersion := "1.0.0863"
-		if len(args) >= 7 {
-			clientVersion = args[6]
-		}
-		n.send("CVR", trid, clientVersion, clientVersion, clientVersion, "https://github.com/eli32-vlc/msnpd", "https://github.com/eli32-vlc/msnpd")
+		latest, minimum, downloadURL := clientVersionInfo(n.dialect)
+		n.send("CVR", trid, latest, latest, minimum, downloadURL, "http://messenger.msn.com/")
 
 	case "USR":
 		return n.handleUSR(trid, args[1:])
+
+	case "SND":
+		if n.user == nil || len(args) < 2 {
+			return false
+		}
+		n.send("SND", trid, "OK")
+
+	case "SDC":
+		if n.user == nil || n.dialect < 5 || len(args) < 8 {
+			return false
+		}
+		n.send("SDC", trid, "OK")
+
+	case "PAG":
+		if n.user == nil || n.dialect < 5 || len(args) < 2 {
+			return false
+		}
+
+	case "CHL":
+		if n.user == nil || n.dialect < 6 {
+			return false
+		}
+		if !n.sendChallenge() {
+			return false
+		}
+
+	case "QRY":
+		if n.user == nil || n.dialect < 6 || len(args) < 2 {
+			return false
+		}
+		return n.handleQRY(trid, args[1], payload)
 
 	case "SYN":
 		if n.user == nil || len(args) < 2 {
@@ -147,6 +180,18 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 			}
 		}
 
+	case "PRP":
+		if n.user == nil || n.dialect < 5 || len(args) < 2 {
+			return false
+		}
+		value := ""
+		if len(args) >= 3 {
+			value = args[2]
+		}
+		if !n.handlePRP(trid, strings.ToUpper(args[1]), value) {
+			return false
+		}
+
 	case "LST":
 		if n.user == nil || len(args) < 2 {
 			return false
@@ -157,13 +202,61 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		if n.user == nil || len(args) < 4 {
 			return false
 		}
-		n.handleAdd(trid, strings.ToUpper(args[1]), args[2], args[3])
+		groupID := -1
+		if n.dialect >= 7 && strings.ToUpper(args[1]) == "FL" && len(args) >= 5 {
+			var ok bool
+			groupID, ok = parseGroupID(args[4])
+			if !ok {
+				return false
+			}
+		}
+		n.handleAdd(trid, strings.ToUpper(args[1]), args[2], args[3], groupID)
 
 	case "REM":
 		if n.user == nil || len(args) < 3 {
 			return false
 		}
-		n.handleRemove(trid, strings.ToUpper(args[1]), args[2])
+		groupID := -1
+		if n.dialect >= 7 && strings.ToUpper(args[1]) == "FL" && len(args) >= 4 {
+			var ok bool
+			groupID, ok = parseGroupID(args[3])
+			if !ok {
+				return false
+			}
+		}
+		n.handleRemove(trid, strings.ToUpper(args[1]), args[2], groupID)
+
+	case "LSG":
+		if n.user == nil || n.dialect < 7 {
+			return false
+		}
+		n.sendGroups(trid)
+
+	case "ADG":
+		if n.user == nil || n.dialect < 7 || len(args) < 2 {
+			return false
+		}
+		n.handleAddGroup(trid, args[1])
+
+	case "REG":
+		if n.user == nil || n.dialect < 7 || len(args) < 3 {
+			return false
+		}
+		groupID, ok := parseGroupID(args[1])
+		if !ok {
+			return false
+		}
+		n.handleRenameGroup(trid, groupID, args[2])
+
+	case "RMG":
+		if n.user == nil || n.dialect < 7 || len(args) < 2 {
+			return false
+		}
+		groupID, ok := parseGroupID(args[1])
+		if !ok {
+			return false
+		}
+		n.handleRemoveGroup(trid, groupID)
 
 	case "REA":
 		if n.user == nil || len(args) < 3 {
@@ -181,6 +274,9 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 		n.send("CHG", trid, status)
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
+			if n.dialect >= 6 {
+				n.sendChallenge()
+			}
 		}
 		n.server.hub.broadcastPresence(n.user.Email)
 
@@ -246,7 +342,11 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		n.pendingEmail = ""
 		closeSupersededNotifications(n.server.hub.replaceNotification(n))
 		n.registered = true
-		n.send("USR", trid, "OK", user.Email, user.DisplayName)
+		if n.dialect >= 6 {
+			n.send("USR", trid, "OK", user.Email, user.DisplayName, "1")
+		} else {
+			n.send("USR", trid, "OK", user.Email, user.DisplayName)
+		}
 		n.sendProfile()
 		return true
 	default:
@@ -263,6 +363,59 @@ func (n *notificationSession) sendProfile() {
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }
 
+func clientVersionInfo(dialect int) (latest, minimum, downloadURL string) {
+	switch {
+	case dialect >= 7:
+		return "4.6.0083", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/4.6/win98me/en-us/mmssetup.exe"
+	case dialect >= 5:
+		return "3.6.0039", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/3.0/Win98me/EN-US/mmssetup.exe"
+	default:
+		return "2.2.1053", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/2.0/Win98/EN-US/mmssetup.exe"
+	}
+}
+
+func (n *notificationSession) sendChallenge() bool {
+	challenge, err := randomChallenge()
+	if err != nil {
+		return false
+	}
+	n.challenge = challenge
+	n.send("CHL", "0", challenge)
+	return true
+}
+
+func randomChallenge() (string, error) {
+	var b strings.Builder
+	for b.Len() < 20 {
+		n, err := rand.Int(rand.Reader, big.NewInt(10))
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte(byte('0' + n.Int64()))
+	}
+	return b.String(), nil
+}
+
+var msnp6ChallengeKeys = map[string]string{
+	"msmsgs@msnmsgr.com": "Q1P7W2E4J9R8U3S5",
+}
+
+func (n *notificationSession) handleQRY(trid, publicKey string, payload []byte) bool {
+	privateKey, ok := msnp6ChallengeKeys[publicKey]
+	expected := ""
+	if ok && n.challenge != "" {
+		expected = LegacyMD5(n.challenge, privateKey)
+	}
+	provided := strings.ToLower(string(payload))
+	if expected == "" || len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+		n.send("540", trid)
+		return false
+	}
+	n.challenge = ""
+	n.send("QRY", trid)
+	return true
+}
+
 func (n *notificationSession) handleSYN(trid string) {
 	user, err := n.server.store.GetUser(n.user.Email)
 	if err != nil {
@@ -272,8 +425,81 @@ func (n *notificationSession) handleSYN(trid string) {
 	n.send("SYN", trid, fmt.Sprint(user.Revision))
 	n.send("GTC", trid, fmt.Sprint(user.Revision), user.GTC)
 	n.send("BLP", trid, fmt.Sprint(user.Revision), user.BLP)
+	if n.dialect >= 5 {
+		n.sendOwnProperties(trid, user.Revision)
+	}
+	if n.dialect >= 7 {
+		n.sendGroups(trid)
+	}
 	for _, list := range []string{"FL", "AL", "BL", "RL"} {
 		n.sendList(trid, list)
+	}
+}
+
+func (n *notificationSession) handlePRP(trid, key, value string) bool {
+	if len(key) > 3 {
+		return false
+	}
+	valid := map[string]bool{"PHH": true, "PHW": true, "PHM": true, "MOB": true, "MBE": true}
+	if !valid[key] {
+		n.send("715", trid)
+		return true
+	}
+	if strings.HasPrefix(key, "PH") && len(value) > 95 {
+		return false
+	}
+	if (key == "MOB" || key == "MBE") && value != "" && value != "Y" && value != "N" {
+		n.send("715", trid)
+		return true
+	}
+	revision, err := n.server.store.SetUserProperty(n.user.Email, key, value)
+	if err != nil {
+		n.send("715", trid)
+		return true
+	}
+	n.user.Revision = revision
+	response := []string{trid, fmt.Sprint(revision), key}
+	if value != "" {
+		response = append(response, value)
+	}
+	n.send("PRP", response...)
+	n.server.hub.broadcastProperty(n.user.Email, key, value, revision)
+	return true
+}
+
+func (n *notificationSession) sendOwnProperties(trid string, revision int) {
+	properties, err := n.server.store.UserProperties(n.user.Email)
+	if err != nil {
+		return
+	}
+	for _, key := range []string{"PHH", "PHW", "PHM", "MOB", "MBE"} {
+		value := properties[key]
+		if (key == "MOB" || key == "MBE") && value == "" {
+			value = "N"
+		}
+		args := []string{"PRP", trid, fmt.Sprint(revision), key}
+		if value != "" {
+			args = append(args, value)
+		}
+		n.send(args[0], args[1:]...)
+	}
+}
+
+func (n *notificationSession) sendContactProperties(email string, revision int) {
+	properties, err := n.server.store.UserProperties(email)
+	if err != nil {
+		return
+	}
+	for _, key := range []string{"PHH", "PHM", "PHW", "MOB"} {
+		value := properties[key]
+		if key == "MOB" && value == "" {
+			value = "N"
+		}
+		args := []string{fmt.Sprint(revision), NormalizeEmail(email), key}
+		if value != "" {
+			args = append(args, value)
+		}
+		n.send("BPR", args...)
 	}
 }
 
@@ -291,16 +517,120 @@ func (n *notificationSession) sendList(trid, list string) {
 		return
 	}
 	for i, contact := range contacts {
-		n.send("LST", trid, list, fmt.Sprint(user.Revision), fmt.Sprint(i+1), fmt.Sprint(len(contacts)), contact.Email, contact.DisplayName)
+		response := []string{trid, list, fmt.Sprint(user.Revision), fmt.Sprint(i + 1), fmt.Sprint(len(contacts)), contact.Email, contact.DisplayName}
+		if n.dialect >= 7 && list == "FL" {
+			response = append(response, n.contactGroupList(contact.Email))
+		}
+		n.send("LST", response...)
+		if n.dialect >= 5 && list == "FL" {
+			n.sendContactProperties(contact.Email, user.Revision)
+		}
 	}
 }
 
-func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName string) {
+func parseGroupID(text string) (int, bool) {
+	id, err := strconv.Atoi(text)
+	return id, err == nil && id >= 0 && id <= 29
+}
+
+func (n *notificationSession) contactGroupList(email string) string {
+	groups, err := n.server.store.ContactGroups(n.user.Email, email)
+	if err != nil || len(groups) == 0 {
+		return "0"
+	}
+	parts := make([]string, len(groups))
+	for i, id := range groups {
+		parts[i] = fmt.Sprint(id)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (n *notificationSession) sendGroups(trid string) {
+	groups, err := n.server.store.Groups(n.user.Email)
+	if err != nil {
+		return
+	}
+	user, err := n.server.store.GetUser(n.user.Email)
+	if err != nil {
+		return
+	}
+	for i, group := range groups {
+		n.send("LSG", trid, fmt.Sprint(user.Revision), fmt.Sprint(i+1), fmt.Sprint(len(groups)), fmt.Sprint(group.ID), group.Name, fmt.Sprint(group.Order))
+	}
+}
+
+func (n *notificationSession) handleAddGroup(trid, name string) {
+	group, revision, err := n.server.store.AddGroup(n.user.Email, name)
+	if err != nil {
+		switch err {
+		case ErrGroupLimit:
+			n.send("223", trid)
+		case ErrGroupExists:
+			n.send("228", trid)
+		case ErrGroupNameTooLong:
+			n.send("229", trid)
+		default:
+			n.send("201", trid)
+		}
+		return
+	}
+	n.user.Revision = revision
+	n.send("ADG", trid, fmt.Sprint(revision), name, fmt.Sprint(group.ID), "0")
+}
+
+func (n *notificationSession) handleRenameGroup(trid string, groupID int, name string) {
+	revision, err := n.server.store.RenameGroup(n.user.Email, groupID, name)
+	if err != nil {
+		switch err {
+		case ErrGroupNotFound:
+			n.send("224", trid)
+		case ErrGroupExists:
+			n.send("228", trid)
+		case ErrGroupNameTooLong:
+			n.send("229", trid)
+		default:
+			n.send("201", trid)
+		}
+		return
+	}
+	n.user.Revision = revision
+	n.send("REG", trid, fmt.Sprint(revision), fmt.Sprint(groupID), name, "0")
+}
+
+func (n *notificationSession) handleRemoveGroup(trid string, groupID int) {
+	removal, err := n.server.store.RemoveGroup(n.user.Email, groupID)
+	if err != nil {
+		switch err {
+		case ErrCannotRemoveOtherGroup:
+			n.send("230", trid)
+		case ErrGroupNotFound:
+			n.send("224", trid)
+		default:
+			n.send("201", trid)
+		}
+		return
+	}
+	n.user.Revision = removal.Revision
+	n.send("RMG", trid, fmt.Sprint(removal.Revision), fmt.Sprint(groupID))
+	for _, removed := range removal.RemovedContacts {
+		for _, reverse := range n.server.hub.notificationSessions(removed.Email) {
+			reverse.send("REM", "0", "RL", fmt.Sprint(removed.ReverseRevision), n.user.Email)
+		}
+	}
+}
+
+func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName string, groupID int) {
 	if list == "RL" {
 		return
 	}
 	wasAllowed, beforeErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
-	mutation, err := n.server.store.AddContact(n.user.Email, list, targetEmail, displayName)
+	var mutation *ContactMutation
+	var err error
+	if list == "FL" && groupID >= 0 {
+		mutation, err = n.server.store.AddContactToGroup(n.user.Email, targetEmail, displayName, groupID)
+	} else {
+		mutation, err = n.server.store.AddContact(n.user.Email, list, targetEmail, displayName)
+	}
 	if err != nil {
 		switch err {
 		case ErrUserNotFound:
@@ -309,17 +639,25 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 			n.send("215", trid)
 		case ErrConflictingLists:
 			n.send("219", trid)
+		case ErrGroupNotFound:
+			n.send("224", trid)
 		default:
 			n.send("201", trid)
 		}
 		return
 	}
 	n.user.Revision = mutation.Revision
-	n.send("ADD", trid, list, fmt.Sprint(mutation.Revision), NormalizeEmail(targetEmail), displayName)
+	response := []string{trid, list, fmt.Sprint(mutation.Revision), NormalizeEmail(targetEmail), displayName}
+	if groupID >= 0 {
+		response = append(response, fmt.Sprint(groupID))
+	}
+	n.send("ADD", response...)
 	if list == "FL" {
-		n.server.hub.sendContactPresence(n, trid, targetEmail)
-		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
-			reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
+		if mutation.ForwardAdded {
+			n.server.hub.sendContactPresence(n, trid, targetEmail)
+			for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
+				reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
+			}
 		}
 	} else {
 		allowed, afterErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
@@ -329,23 +667,40 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 	}
 }
 
-func (n *notificationSession) handleRemove(trid, list, targetEmail string) {
+func (n *notificationSession) handleRemove(trid, list, targetEmail string, groupID int) {
 	if list == "RL" {
 		return
 	}
 	wasAllowed, beforeErr := n.server.store.AllowsContact(n.user.Email, targetEmail)
-	mutation, err := n.server.store.RemoveContact(n.user.Email, list, targetEmail)
+	var mutation *ContactMutation
+	var err error
+	if list == "FL" && groupID >= 0 {
+		var revision int
+		revision, err = n.server.store.RemoveContactFromGroup(n.user.Email, targetEmail, groupID)
+		mutation = &ContactMutation{Revision: revision}
+	} else {
+		mutation, err = n.server.store.RemoveContact(n.user.Email, list, targetEmail)
+	}
 	if err != nil {
-		if err == ErrContactMissing {
+		switch err {
+		case ErrContactMissing:
 			n.send("216", trid)
-		} else {
+		case ErrGroupNotFound:
+			n.send("224", trid)
+		case ErrContactNotInGroup:
+			n.send("225", trid)
+		default:
 			n.send("205", trid)
 		}
 		return
 	}
 	n.user.Revision = mutation.Revision
-	n.send("REM", trid, list, fmt.Sprint(mutation.Revision), NormalizeEmail(targetEmail))
-	if list == "FL" {
+	response := []string{trid, list, fmt.Sprint(mutation.Revision), NormalizeEmail(targetEmail)}
+	if groupID >= 0 {
+		response = append(response, fmt.Sprint(groupID))
+	}
+	n.send("REM", response...)
+	if list == "FL" && groupID < 0 {
 		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
 			reverse.send("REM", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email)
 		}
