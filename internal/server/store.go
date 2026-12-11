@@ -272,21 +272,22 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	if displayName == "" {
 		displayName = target.DisplayName
 	}
-	if groupID != nil && *groupID != 0 {
-		exists, err := s.groupExists(owner.ID, *groupID)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			return nil, ErrGroupNotFound
-		}
-	}
-
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	if groupID != nil && *groupID != 0 {
+		var exists int
+		err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, *groupID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrGroupNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	var forwardInt, allowInt, blockInt int
 	err = tx.QueryRow(
