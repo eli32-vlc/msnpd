@@ -993,3 +993,11 @@ func TestMSNP12SwitchboardCapabilities(t *testing.T) {
 		t.Fatalf("unexpected MSNP12 JOI args %#v", joi.Args)
 	}
 }
+
+func TestParseRSTRequestPreservesPasswordWhitespace(t *testing.T) {
+	body := []byte(`<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><wsse:Username xmlns:wsse="urn:test">alice@example.com</wsse:Username><wsse:Password xmlns:wsse="urn:test"> secret </wsse:Password><wsa:Address xmlns:wsa="urn:test">messengerclear.live.com</wsa:Address></S:Body></S:Envelope>`)
+	email, password, domains, ok := parseRSTRequest(body)
+	if !ok || email != "alice@example.com" || password != " secret " || len(domains) != 1 {
+		t.Fatalf("unexpected parsed RST request %q %q %#v %v", email, password, domains, ok)
+	}
+}

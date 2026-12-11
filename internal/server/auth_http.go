@@ -201,7 +201,10 @@ func parseRSTRequest(body []byte) (email, password string, domains []string, ok 
 			if capturing != element.Name.Local {
 				continue
 			}
-			value := strings.TrimSpace(text.String())
+			value := text.String()
+			if capturing != "Password" {
+				value = strings.TrimSpace(value)
+			}
 			switch capturing {
 			case "Username":
 				if email == "" {
