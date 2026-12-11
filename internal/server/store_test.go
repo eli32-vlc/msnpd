@@ -3,6 +3,7 @@ package server
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -123,6 +124,30 @@ func TestAllowsContactPrivacyModes(t *testing.T) {
 	}
 	if allowed {
 		t.Fatal("explicit BL entry should block viewer")
+	}
+}
+
+func TestOfflineMailboxQuota(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	largeBody := strings.Repeat("a", offlineMailboxByteLimit-1024)
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", largeBody, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", strings.Repeat("a", 2048), ""); err != ErrOfflineMailboxFull {
+		t.Fatalf("expected mailbox quota failure, got %v", err)
+	}
+	messages, err := store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("over-quota message was stored: %#v", messages)
 	}
 }
 

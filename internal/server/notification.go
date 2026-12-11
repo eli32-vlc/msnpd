@@ -351,6 +351,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("CHG", response...)
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
+			n.sendInitialOIMMetadata()
 			if n.dialect >= 6 {
 				n.sendChallenge()
 			}
@@ -411,7 +412,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || n.dialect < 14 || len(args) < 4 {
 			return false
 		}
-		return n.handleUUM(trid, args[2], args[3])
+		return n.handleUUM(trid, args[1], args[2], args[3], payload)
 
 	case "RFS":
 		return false
@@ -563,12 +564,17 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 }
 
 func passportTicket(text string) string {
+	ticket := text
 	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '&' }) {
 		if strings.HasPrefix(part, "t=") {
-			return part[2:]
+			ticket = part[2:]
+			break
 		}
 	}
-	return text
+	if len(ticket) > authTokenLength {
+		return ticket[:authTokenLength]
+	}
+	return ticket
 }
 
 func (n *notificationSession) completeLogin(trid string, user *User) bool {

@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1267,9 +1266,18 @@ func TestMSNP18PrefixedPresenceAndNoILN(t *testing.T) {
 	}
 
 	offlinePayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nDest-Agent: client\r\n\r\nhello")
-	bob.sendPayload("UUM", []string{"7", "alice@example.com", "1", "1", strconv.Itoa(len(offlinePayload))}, offlinePayload)
-	if nak := bob.expectAny(); nak.Command != "217" {
-		t.Fatalf("unexpected unsupported offline-message acknowledgement %#v", nak)
+	bob.sendPayload("UUM", []string{"7", "alice@example.com", "1", "1"}, offlinePayload)
+	notification := bob.expect("MSG")
+	notificationText := string(notification.Payload)
+	if !strings.Contains(notificationText, "text/x-msmsgsoimnotification") || !strings.Contains(notificationText, "<E>bob@example.com</E>") || !strings.Contains(notificationText, "<F>.!!OIM</F>") {
+		t.Fatalf("unexpected offline-message sender notification %q", notificationText)
+	}
+	messages, err := store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].Body != "hello" || messages[0].SenderEmail != "bob@example.com" {
+		t.Fatalf("unexpected offline messages %#v", messages)
 	}
 }
 
@@ -2140,6 +2148,140 @@ func soapServiceRequestWithCookie(t *testing.T, cfg Config, path, action, token,
 		t.Fatal(err)
 	}
 	return response
+}
+
+func rsiRequest(t *testing.T, cfg Config, action, token, bodyXML string) *http.Response {
+	t.Helper()
+	body := `<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><PassportCookie xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi"><t>` + xmlEscape(token+mspAuthTicketSuffix) + `</t><p></p></PassportCookie></soap:Header><soap:Body><` + action + ` xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/rsi/rsi.asmx", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "text/xml")
+	request.Header.Set("SOAPAction", "http://www.hotmail.msn.com/ws/2004/09/oim/rsi/"+action)
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func readResponseBody(t *testing.T, response *http.Response) []byte {
+	t.Helper()
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("unexpected HTTP status %d: %s", response.StatusCode, data)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	return data
+}
+
+func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SetPrivacy("carol@example.com", "BLP", "BL"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobToken, bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	bob.expect("MSG")
+	bob.expect("UBX")
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+	offlinePayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nDest-Agent: client\r\n\r\noffline hello")
+	bob.sendPayload("UUM", []string{"6", "carol@example.com", "1", "1"}, offlinePayload)
+	if nak := bob.expect("217"); nak.Args[0] != "6" {
+		t.Fatalf("unexpected blocked offline-message acknowledgement %#v", nak)
+	}
+	if messages, err := store.OfflineMessages("carol@example.com"); err != nil || len(messages) != 0 {
+		t.Fatalf("blocked offline message was stored: %#v, %v", messages, err)
+	}
+	bob.sendPayload("UUM", []string{"7", "alice@example.com", "1", "1"}, offlinePayload)
+	sentNotification := bob.expect("MSG")
+	if !strings.Contains(string(sentNotification.Payload), "text/x-msmsgsoimnotification") {
+		t.Fatalf("unexpected offline send notification %q", sentNotification.Payload)
+	}
+	bob.conn.Close()
+
+	messages, err := store.OfflineMessages("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("expected one offline message, got %#v", messages)
+	}
+	messageID := messages[0].ID
+
+	alice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", aliceToken, aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+	alice.expect("MSG")
+	alice.expect("UBX")
+	alice.send("CHG", "5", "NLN", "2788999228:48")
+	alice.expect("CHG")
+	initial := alice.expect("MSG")
+	initialText := string(initial.Payload)
+	if !strings.Contains(initialText, "text/x-msmsgsinitialmdatanotification") || !strings.Contains(initialText, "<I>"+messageID+"</I>") || !strings.Contains(initialText, "<E>bob@example.com</E>") {
+		t.Fatalf("unexpected initial offline metadata %q", initialText)
+	}
+
+	metadata := string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	for _, want := range []string{"<MD>", "<I>" + messageID + "</I>", "<E>bob@example.com</E>", "<RS>0</RS>"} {
+		if !strings.Contains(metadata, want) {
+			t.Fatalf("GetMetadata missing %q:\n%s", want, metadata)
+		}
+	}
+
+	messageBody := `<messageId>` + messageID + `</messageId><alsoMarkAsRead>true</alsoMarkAsRead>`
+	messageText := string(readResponseBody(t, rsiRequest(t, cfg, "GetMessage", aliceToken, messageBody)))
+	encodedOfflineText := base64.StdEncoding.EncodeToString([]byte("offline hello"))
+	for _, want := range []string{"GetMessageResponse", "X-OIM-Message-Type: OfflineMessage", encodedOfflineText} {
+		if !strings.Contains(messageText, want) {
+			t.Fatalf("GetMessage missing %q:\n%s", want, messageText)
+		}
+	}
+
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	if !strings.Contains(metadata, "<RS>1</RS>") {
+		t.Fatalf("GetMessage did not mark offline message read:\n%s", metadata)
+	}
+	readStateBody := `<messageId>` + messageID + `</messageId><readState>false</readState>`
+	unreadResponse := string(readResponseBody(t, rsiRequest(t, cfg, "UpdateReadState", aliceToken, readStateBody)))
+	if !strings.Contains(unreadResponse, "UpdateReadStateResponse") {
+		t.Fatalf("unexpected UpdateReadState response %s", unreadResponse)
+	}
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	if !strings.Contains(metadata, "<RS>0</RS>") {
+		t.Fatalf("UpdateReadState did not mark offline message unread:\n%s", metadata)
+	}
+
+	deleteBody := `<messageIds><messageId>` + messageID + `</messageId></messageIds>`
+	deleteResponse := string(readResponseBody(t, rsiRequest(t, cfg, "DeleteMessages", aliceToken, deleteBody)))
+	if !strings.Contains(deleteResponse, "DeleteMessagesResponse") {
+		t.Fatalf("unexpected DeleteMessages response %s", deleteResponse)
+	}
+	deletion := alice.expect("MSG")
+	if !strings.Contains(string(deletion.Payload), "text/x-msmsgsactivemailnotification") || !strings.Contains(string(deletion.Payload), "Message-Delta: 1") {
+		t.Fatalf("unexpected deletion notification %q", deletion.Payload)
+	}
+	metadata = string(readResponseBody(t, rsiRequest(t, cfg, "GetMetadata", aliceToken, "")))
+	if strings.Contains(metadata, "<M>") {
+		t.Fatalf("offline message remained after deletion:\n%s", metadata)
+	}
 }
 
 func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {

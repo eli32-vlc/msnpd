@@ -50,6 +50,17 @@ type Contact struct {
 	Reverse     bool
 }
 
+type OfflineMessage struct {
+	ID             string
+	SenderEmail    string
+	SenderName     string
+	RecipientEmail string
+	Body           string
+	RunID          string
+	SentAt         time.Time
+	Read           bool
+}
+
 type Store struct {
 	db *sql.DB
 }
@@ -120,6 +131,17 @@ func (s *Store) migrate() error {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, group_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS offline_messages (
+			id TEXT PRIMARY KEY,
+			sender_email TEXT NOT NULL COLLATE NOCASE,
+			sender_name TEXT NOT NULL,
+			recipient_email TEXT NOT NULL COLLATE NOCASE,
+			body TEXT NOT NULL,
+			run_id TEXT NOT NULL,
+			sent_at INTEGER NOT NULL,
+			read_state INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS offline_messages_recipient ON offline_messages(recipient_email, sent_at)`,
 		`CREATE TABLE IF NOT EXISTS contact_group_memberships (
 			user_id INTEGER NOT NULL,
 			contact_email TEXT NOT NULL COLLATE NOCASE,
@@ -1040,6 +1062,150 @@ func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {
 		return true, nil
 	}
 	return observed.BLP != "BL", nil
+}
+
+var (
+	ErrOfflineMessageMissing = errors.New("offline message not found")
+	ErrOfflineMailboxFull    = errors.New("offline mailbox full")
+)
+
+const (
+	offlineMailboxMessageLimit = 100
+	offlineMailboxByteLimit    = 409600
+)
+
+func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID string) (*OfflineMessage, error) {
+	sender, err := s.GetUser(senderEmail)
+	if err != nil {
+		return nil, err
+	}
+	recipient, err := s.GetUser(recipientEmail)
+	if err != nil {
+		return nil, err
+	}
+	message := &OfflineMessage{
+		ID:             randomUUID(),
+		SenderEmail:    sender.Email,
+		SenderName:     senderName,
+		RecipientEmail: recipient.Email,
+		Body:           body,
+		RunID:          strings.ToLower(strings.Trim(runID, "{}")),
+		SentAt:         time.Now().UTC(),
+	}
+	if message.RunID == "" {
+		message.RunID = randomUUID()
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var messageCount, bodyBytes int
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) FROM offline_messages WHERE recipient_email = ?`, recipient.Email).Scan(&messageCount, &bodyBytes); err != nil {
+		return nil, err
+	}
+	if messageCount >= offlineMailboxMessageLimit || bodyBytes+len(body) > offlineMailboxByteLimit {
+		return nil, ErrOfflineMailboxFull
+	}
+	_, err = tx.Exec(
+		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.SentAt.UnixNano(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return message, nil
+}
+
+func scanOfflineMessage(row interface{ Scan(...any) error }) (*OfflineMessage, error) {
+	message := &OfflineMessage{}
+	var sentAt int64
+	var readState int
+	err := row.Scan(&message.ID, &message.SenderEmail, &message.SenderName, &message.RecipientEmail, &message.Body, &message.RunID, &sentAt, &readState)
+	if err != nil {
+		return nil, err
+	}
+	message.SentAt = time.Unix(0, sentAt).UTC()
+	message.Read = readState != 0
+	return message, nil
+}
+
+const offlineMessageColumns = `id, sender_email, sender_name, recipient_email, body, run_id, sent_at, read_state`
+
+func (s *Store) OfflineMessages(recipientEmail string) ([]OfflineMessage, error) {
+	rows, err := s.db.Query(`SELECT `+offlineMessageColumns+` FROM offline_messages WHERE recipient_email = ? ORDER BY sent_at, id`, NormalizeEmail(recipientEmail))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var messages []OfflineMessage
+	for rows.Next() {
+		message, err := scanOfflineMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, *message)
+	}
+	return messages, rows.Err()
+}
+
+func (s *Store) OfflineMessage(recipientEmail, id string) (*OfflineMessage, error) {
+	message, err := scanOfflineMessage(s.db.QueryRow(`SELECT `+offlineMessageColumns+` FROM offline_messages WHERE recipient_email = ? AND id = ?`, NormalizeEmail(recipientEmail), id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrOfflineMessageMissing
+	}
+	return message, err
+}
+
+func (s *Store) MarkOfflineMessageRead(recipientEmail, id string, read bool) error {
+	state := 0
+	if read {
+		state = 1
+	}
+	result, err := s.db.Exec(`UPDATE offline_messages SET read_state = ? WHERE recipient_email = ? AND id = ?`, state, NormalizeEmail(recipientEmail), id)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrOfflineMessageMissing
+	}
+	return nil
+}
+
+func (s *Store) DeleteOfflineMessages(recipientEmail string, ids []string) (int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	deleted := 0
+	for _, id := range ids {
+		result, err := tx.Exec(`DELETE FROM offline_messages WHERE recipient_email = ? AND id = ?`, NormalizeEmail(recipientEmail), id)
+		if err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			tx.Rollback()
+			return 0, err
+		}
+		if affected == 0 {
+			tx.Rollback()
+			return 0, ErrOfflineMessageMissing
+		}
+		deleted += int(affected)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return deleted, nil
 }
 
 func (s *Store) LegacySaltProbe(email string) (string, error) {

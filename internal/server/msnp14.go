@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 )
@@ -41,7 +42,7 @@ func (n *notificationSession) handleFQY(trid string, payload []byte) bool {
 	return true
 }
 
-func (n *notificationSession) handleUUM(trid, networkIDValue, notificationType string) bool {
+func (n *notificationSession) handleUUM(trid, recipientEmail, networkIDValue, notificationType string, payload []byte) bool {
 	networkID, err := strconv.Atoi(networkIDValue)
 	if err != nil {
 		return false
@@ -52,11 +53,40 @@ func (n *notificationSession) handleUUM(trid, networkIDValue, notificationType s
 	}
 	switch networkID {
 	case 1:
-		if n.dialect >= 18 {
+		if n.dialect < 18 {
+			return false
+		}
+		if typeNumber != 1 || strings.EqualFold(NormalizeEmail(recipientEmail), n.user.Email) {
 			n.send("217", trid)
 			return true
 		}
-		return false
+		recipient, err := n.server.store.GetUser(recipientEmail)
+		_, recipientVisible := n.server.hub.presence(recipientEmail)
+		if err != nil || recipientVisible {
+			n.send("217", trid)
+			return true
+		}
+		allowed, err := n.server.store.AllowsContact(recipient.Email, n.user.Email)
+		if err != nil || !allowed {
+			n.send("217", trid)
+			return true
+		}
+		headers, body, ok := splitMIMEHeaders(payload)
+		if !ok || !validOfflineMessageType(headers) {
+			n.send("217", trid)
+			return true
+		}
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID())
+		if err != nil {
+			if errors.Is(err, ErrOfflineMailboxFull) {
+				n.send("217", trid)
+			} else {
+				n.send("500", trid)
+			}
+			return true
+		}
+		n.sendOIMSentNotification(message)
+		return true
 	case 2, 4, 8, 9, 16, 32:
 		n.send("217", trid)
 		return true

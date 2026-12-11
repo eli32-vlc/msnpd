@@ -165,9 +165,6 @@ func (s *Server) authenticateSOAPRequest(r *http.Request, body []byte) (*User, s
 	if token == "" {
 		if cookie, err := r.Cookie("MSPAuth"); err == nil {
 			token = passportTicket(cookie.Value)
-			if len(token) > authTokenLength {
-				token = token[:authTokenLength]
-			}
 		}
 	}
 	user, err := s.store.AuthenticateTokenIdentity(token)
