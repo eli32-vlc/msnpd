@@ -445,10 +445,17 @@ func insertIntoDataPayload(base []byte, addition string) []byte {
 
 func (h *hub) broadcastUUX(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
-	_, observed, online := h.presenceSession(changedEmail)
-	if !online || observed == nil {
+	sessions := h.notificationSessions(changedEmail)
+	if len(sessions) == 0 {
 		return
 	}
+	observed := sessions[0]
+	for _, session := range sessions[1:] {
+		if session.notificationOrder < observed.notificationOrder {
+			observed = session
+		}
+	}
+	_, _, online := h.presenceSession(changedEmail)
 	for _, viewer := range h.onlineSessions() {
 		if viewer.dialect < 11 {
 			continue
@@ -457,11 +464,10 @@ func (h *hub) broadcastUUX(changedEmail string) {
 		if selfEndpoint && viewer.dialect < 16 {
 			continue
 		}
-		payload := h.composedUUXPayload(observed, viewer)
-		if len(payload) == 0 {
-			continue
-		}
 		if !selfEndpoint {
+			if !online {
+				continue
+			}
 			flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
 			if err != nil || !flags.Forward {
 				continue
@@ -470,6 +476,10 @@ func (h *hub) broadcastUUX(changedEmail string) {
 			if err != nil || !allowed {
 				continue
 			}
+		}
+		payload := h.composedUUXPayload(observed, viewer)
+		if len(payload) == 0 {
+			continue
 		}
 		viewer.sendPayload("UBX", ubxArgs(changedEmail, viewer.dialect), payload)
 	}

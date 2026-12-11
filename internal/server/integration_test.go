@@ -1257,6 +1257,33 @@ func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {
 	}
 }
 
+func TestMSNP16HiddenEndpointSynchronizesPrivateData(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer aliceA.conn.Close()
+	aliceA.send("CHG", "5", "HDN", "2522660900:0")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer aliceB.conn.Close()
+
+	aliceA.sendPayload("UUX", []string{"6"}, []byte(`<PrivateEndpointData><EpName>HIDDEN-A</EpName><Idle>false</Idle><State>HDN</State></PrivateEndpointData>`))
+	aliceA.expect("UUX")
+	synchronized := ""
+	for i := 0; i < 4; i++ {
+		synchronized = string(aliceB.expect("UBX").Payload)
+		if strings.Contains(synchronized, `<EpName>HIDDEN-A</EpName>`) {
+			break
+		}
+	}
+	if !strings.Contains(synchronized, `<EpName>HIDDEN-A</EpName>`) || !strings.Contains(synchronized, `<State>HDN</State>`) {
+		t.Fatalf("hidden endpoint private data missing from UBX %s", synchronized)
+	}
+}
+
 func TestMSNP16OldestEndpointSignoutRefreshesPresence(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

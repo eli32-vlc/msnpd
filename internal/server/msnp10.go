@@ -73,9 +73,7 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 		return false
 	}
 	n.send("UUX", trid, "0")
-	if visibleStatus(n.currentStatus()) {
-		n.server.hub.broadcastUUX(n.user.Email)
-	}
+	n.server.hub.broadcastUUX(n.user.Email)
 	return true
 }
 
