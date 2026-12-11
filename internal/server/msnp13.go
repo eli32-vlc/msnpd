@@ -310,10 +310,16 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 		n.send("217", trid)
 		return
 	}
+	delivered := false
 	for _, session := range sessions {
 		if session.dialect >= 13 {
 			session.sendPayload("UBN", []string{n.user.Email, notificationType}, payload)
+			delivered = true
 		}
+	}
+	if !delivered {
+		n.send("217", trid)
+		return
 	}
 	n.send("UUN", trid, "OK")
 }

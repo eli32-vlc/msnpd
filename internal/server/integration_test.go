@@ -1272,3 +1272,27 @@ func TestMSNP13UUNRelay(t *testing.T) {
 		t.Fatalf("unexpected UBN %#v payload %q", ubn.Args, ubn.Payload)
 	}
 }
+
+func TestMSNP13UUNRejectsOlderOnlyRecipient(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := loginMSNPTWN(t, cfg, "MSNP12", "bob@example.com", "secret")
+	bob.expect("SBS")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.sendPayload("UUN", []string{"4", "bob@example.com", "1"}, []byte(`<SNM/>`))
+	response := alice.expect("217")
+	if len(response.Args) == 0 || response.Args[0] != "4" {
+		t.Fatalf("unexpected older-recipient UUN response %#v", response.Args)
+	}
+}
