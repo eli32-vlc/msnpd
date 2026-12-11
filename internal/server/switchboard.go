@@ -299,7 +299,7 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	}
 	for i, ns := range recipients {
 		rngArgs := []string{
-			fmt.Sprint(s.chat.id), publicAddress(s.server.cfg.PublicHost, s.server.cfg.SwitchboardAddr),
+			fmt.Sprint(s.chat.id), s.server.publicServiceAddr("switchboard", s.server.cfg.SwitchboardAddr),
 			"CKI", tokens[i], s.user.Email, s.user.DisplayName,
 		}
 		if ns.dialect >= 13 {

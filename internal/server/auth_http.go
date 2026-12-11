@@ -27,6 +27,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.setBoundAddr("httpauth", ln.Addr().String())
 	mux := http.NewServeMux()
 	mux.HandleFunc("/nexus-mock", s.handlePassportNexus)
 	mux.HandleFunc("/rdr/pprdr.asp", s.handlePassportNexus)
@@ -78,7 +79,7 @@ func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header()["PassportURLs"] = []string{"DALogin=" + publicAddress(s.cfg.PublicHost, s.cfg.HTTPAuthAddr) + "/login"}
+	w.Header()["PassportURLs"] = []string{"DALogin=" + s.publicServiceAddr("httpauth", s.cfg.HTTPAuthAddr) + "/login"}
 	w.WriteHeader(http.StatusOK)
 }
 

@@ -429,7 +429,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			n.send("500", trid)
 			return true
 		}
-		xfrArgs := []string{trid, "SB", publicAddress(n.server.cfg.PublicHost, n.server.cfg.SwitchboardAddr), "CKI", token}
+		xfrArgs := []string{trid, "SB", n.server.publicServiceAddr("switchboard", n.server.cfg.SwitchboardAddr), "CKI", token}
 		if n.dialect >= 13 {
 			xfrArgs = append(xfrArgs, "U", "messenger.msn.com")
 		}

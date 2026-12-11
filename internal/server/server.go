@@ -18,10 +18,32 @@ type Server struct {
 	cfg   Config
 	store *Store
 	hub   *hub
+
+	boundMu    sync.RWMutex
+	boundAddrs map[string]string
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), boundAddrs: make(map[string]string)}
+}
+
+func (s *Server) setBoundAddr(name, addr string) {
+	s.boundMu.Lock()
+	s.boundAddrs[name] = addr
+	s.boundMu.Unlock()
+}
+
+func (s *Server) boundAddr(name string) string {
+	s.boundMu.RLock()
+	defer s.boundMu.RUnlock()
+	return s.boundAddrs[name]
+}
+
+func (s *Server) publicServiceAddr(name, configured string) string {
+	if addr := s.boundAddr(name); addr != "" {
+		configured = addr
+	}
+	return publicAddress(s.cfg.PublicHost, configured)
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -49,7 +71,7 @@ func (s *Server) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := s.listen(ctx, listener.addr, listener.handler); err != nil {
+			if err := s.listen(ctx, listener.name, listener.addr, listener.handler); err != nil {
 				errCh <- fmt.Errorf("%s listener %s: %w", listener.name, listener.addr, err)
 				cancel()
 			}
@@ -78,12 +100,13 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Server) listen(ctx context.Context, addr string, handler func(*wireConn)) error {
+func (s *Server) listen(ctx context.Context, name, addr string, handler func(*wireConn)) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}
+	s.setBoundAddr(name, ln.Addr().String())
 	defer ln.Close()
 	go func() {
 		<-ctx.Done()

@@ -75,24 +75,14 @@ func (c *testClient) expectAny() *msnp.Message {
 	return msg
 }
 
-func freeAddress(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	return ln.Addr().String()
-}
-
 func startTestServer(t *testing.T) (Config, *Store) {
 	t.Helper()
 	cfg := DefaultConfig()
 	cfg.PublicHost = "127.0.0.1"
-	cfg.DispatchAddr = freeAddress(t)
-	cfg.NotificationAddr = freeAddress(t)
-	cfg.SwitchboardAddr = freeAddress(t)
-	cfg.HTTPAuthAddr = freeAddress(t)
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
@@ -101,27 +91,28 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	t.Cleanup(func() { store.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
+	server := New(cfg, store)
 	go func() {
-		_ = New(cfg, store).Run(ctx)
+		_ = server.Run(ctx)
 	}()
-	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr, cfg.HTTPAuthAddr} {
-		waitForListener(t, address)
-	}
+	cfg.DispatchAddr = waitForServerListener(t, server, "dispatch")
+	cfg.NotificationAddr = waitForServerListener(t, server, "notification")
+	cfg.SwitchboardAddr = waitForServerListener(t, server, "switchboard")
+	cfg.HTTPAuthAddr = waitForServerListener(t, server, "httpauth")
 	return cfg, store
 }
 
-func waitForListener(t *testing.T, address string) {
+func waitForServerListener(t *testing.T, server *Server, name string) string {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", address, 100*time.Millisecond)
-		if err == nil {
-			conn.Close()
-			return
+		if address := server.boundAddr(name); address != "" {
+			return address
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("listener %s did not start", address)
+	t.Fatalf("%s listener did not start", name)
+	return ""
 }
 
 func loginMSNP2(t *testing.T, cfg Config, store *Store, email, password string) *testClient {
