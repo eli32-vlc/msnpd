@@ -548,7 +548,7 @@ func (s *Server) renderCircleABFindContactsPaged(user *User, circleID, extendedC
 	if err != nil {
 		return "", err
 	}
-	if membership.Role == circleRoleEmpty && membership.State == circleStateEmpty {
+	if membership.State != circleStateAccepted && membership.State != circleStateWaitingResponse {
 		return "", ErrCirclePermissionDenied
 	}
 	circle, err := s.store.Circle(circleID)

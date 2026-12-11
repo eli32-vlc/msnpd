@@ -3207,3 +3207,43 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		t.Fatalf("unexpected circle offline FLN %#v", offline.Args)
 	}
 }
+
+func TestCircleRosterRejectsDeclinedInvitee(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceTokens, _ := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	carolTokens, _ := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
+	created := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "CreateCircle", aliceTokens[tokenDomainContacts], `<Domain>1</Domain><HostedDomain>live.com</HostedDomain><Type>2</Type><IsPresenceEnabled>true</IsPresenceEnabled><MembershipAccess>0</MembershipAccess><DisplayName>Circle One</DisplayName><PublicDisplayName>Alice</PublicDisplayName>`)
+	createdData, err := io.ReadAll(created.Body)
+	created.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdXML, err := parseXMLTree(createdData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guid := xmlText(xmlFind(createdXML, "Id"))
+	circleID := guid[len(guid)-12:]
+	if err := store.AddCircleMember(circleID, "carol@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InviteCircleMember(circleID, "alice@example.com", "carol@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeclineCircleInvite(circleID, "carol@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	response := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", carolTokens[tokenDomainContacts], `<abId>`+guid+`</abId><abView>MessengerClient8</abView><extendedContent>AB</extendedContent>`)
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("declined invitee circle roster status %d", response.StatusCode)
+	}
+}
