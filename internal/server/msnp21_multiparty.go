@@ -7,9 +7,10 @@ import (
 )
 
 const (
-	multipartyStatePending  = "pending"
-	multipartyStateAccepted = "accepted"
-	multipartyEmptyGUID     = "00000000-0000-0000-0000-000000000000"
+	multipartyStatePending       = "pending"
+	multipartyStateAccepted      = "accepted"
+	multipartyEmptyGUID          = "00000000-0000-0000-0000-000000000000"
+	multipartyMaxGroupsPerMember = 32
 )
 
 type multiparty struct {
@@ -109,15 +110,24 @@ func msnp21CircleNFYPayload(to, from, uri, notifType, contentType string, body [
 	return []byte("Routing: 1.0\r\nTo: " + to + "\r\nFrom: " + from + "\r\n\r\nReliability: 1.0\r\nStream: 0\r\n\r\nNotification: 1.0\r\nNotifNum: 0\r\nUri: " + uri + "\r\nNotifType: " + notifType + "\r\nContent-Type: " + contentType + "\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + string(body))
 }
 
-func (h *hub) createMultiparty(groupID, creatorEmail string) bool {
+func (h *hub) createMultiparty(groupID, creatorEmail string) (created, limited bool) {
 	creatorEmail = NormalizeEmail(creatorEmail)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	memberships := 0
+	for _, group := range h.multiparties {
+		if _, ok := group.members[creatorEmail]; ok {
+			memberships++
+		}
+	}
+	if memberships >= multipartyMaxGroupsPerMember {
+		return false, true
+	}
 	if _, exists := h.multiparties[groupID]; exists {
-		return false
+		return false, false
 	}
 	h.multiparties[groupID] = &multiparty{members: map[string]string{creatorEmail: multipartyStatePending}}
-	return true
+	return true, false
 }
 
 func (h *hub) multipartyMemberState(groupID, email string) (string, bool) {
@@ -300,12 +310,22 @@ func (n *notificationSession) handleMultipartyCreate(trid string, body []byte) {
 		return
 	}
 	var groupID string
+	limited := false
 	for i := 0; i < 8; i++ {
-		groupID = randomUUID()
-		if n.server.hub.createMultiparty(groupID, n.user.Email) {
+		candidate := randomUUID()
+		created, limit := n.server.hub.createMultiparty(candidate, n.user.Email)
+		if created {
+			groupID = candidate
 			break
 		}
-		groupID = ""
+		if limit {
+			limited = true
+			break
+		}
+	}
+	if limited {
+		n.send("217", trid)
+		return
 	}
 	if groupID == "" {
 		n.send("500", trid)

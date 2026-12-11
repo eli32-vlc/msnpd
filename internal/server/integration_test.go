@@ -1562,6 +1562,30 @@ func joinMSNP21Multiparty(t *testing.T, client *testClient, email, endpoint, gro
 	}
 }
 
+func TestMSNP21MultipartyCreationLimit(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	create := msnp21PublicationPayload("10:00000000-0000-0000-0000-000000000000@live.com", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", "")
+	for i := 0; i < multipartyMaxGroupsPerMember; i++ {
+		trid := fmt.Sprint(20 + i)
+		alice.sendPayload("PUT", []string{trid}, create)
+		created := alice.expect("PUT")
+		if len(created.Args) != 2 || created.Args[0] != trid || created.Args[1] != "OK" {
+			t.Fatalf("multiparty create %d failed %#v", i, created.Args)
+		}
+	}
+	alice.sendPayload("PUT", []string{"99"}, create)
+	if denied := alice.expect("217"); len(denied.Args) == 0 || denied.Args[0] != "99" {
+		t.Fatalf("unexpected multiparty creation-limit response %#v", denied.Args)
+	}
+}
+
 func TestMSNP21MultipartyConversations(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
