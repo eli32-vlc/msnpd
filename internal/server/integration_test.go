@@ -985,10 +985,14 @@ func rstTokenAndSecret(t *testing.T, cfg Config, email, password string) (string
 	return token, secret
 }
 
+func rst2RequestBody(email, password string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wst="http://schemas.xmlsoap.org/ws/2005/02/trust" xmlns:ps="http://schemas.microsoft.com/Passport/SoapServices/PPCRL"><soap12:Header><wsa:Action soap12:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/02/trust/RST/Issue</wsa:Action><wsa:To soap12:mustUnderstand="1">HTTPS://login.live.com:443//RST2.srf</wsa:To><wsse:Security><wsse:UsernameToken Id="user"><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></soap12:Header><soap12:Body><ps:RequestMultipleSecurityTokens Id="RSTS"><wst:RequestSecurityToken Id="RST0"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST1"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI_KEY_OLD"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST2"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messenger.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="?id=507"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST3"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>contacts.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI"></wsp:PolicyReference></wst:RequestSecurityToken></ps:RequestMultipleSecurityTokens></soap12:Body></soap12:Envelope>`, email, password)
+}
+
 func rst2TokenAndSecret(t *testing.T, cfg Config, email, password string) (string, string) {
 	t.Helper()
-	body := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wst="http://schemas.xmlsoap.org/ws/2005/02/trust" xmlns:ps="http://schemas.microsoft.com/Passport/SoapServices/PPCRL"><soap12:Header><wsa:Action soap12:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/02/trust/RST/Issue</wsa:Action><wsa:To soap12:mustUnderstand="1">HTTPS://login.live.com:443//RST2.srf</wsa:To><wsse:Security><wsse:UsernameToken Id="user"><wsse:Username>%s</wsse:Username><wsse:Password>%s</wsse:Password></wsse:UsernameToken></wsse:Security></soap12:Header><soap12:Body><ps:RequestMultipleSecurityTokens Id="RSTS"><wst:RequestSecurityToken Id="RST0"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST1"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI_KEY_OLD"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST2"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messenger.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="?id=507"></wsp:PolicyReference></wst:RequestSecurityToken><wst:RequestSecurityToken Id="RST3"><wst:RequestType>http://schemas.xmlsoap.org/ws/2005/02/trust/Issue</wst:RequestType><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>contacts.msn.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wsp:PolicyReference URI="MBI"></wsp:PolicyReference></wst:RequestSecurityToken></ps:RequestMultipleSecurityTokens></soap12:Body></soap12:Envelope>`, email, password)
+	body := rst2RequestBody(email, password)
 	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST2.srf", "application/soap+xml", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -1090,6 +1094,23 @@ func TestRST2AuthenticatesMSNP18User(t *testing.T) {
 		t.Fatal(err)
 	}
 	token, binarySecret := rst2TokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	badResponse, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST2.srf", "application/soap+xml", strings.NewReader(rst2RequestBody("alice@example.com", "wrong")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badData, err := io.ReadAll(badResponse.Body)
+	badResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, badData)
+	for _, want := range []string{`<S:Text xml:lang="en-US">Authentication Failure</S:Text>`, `<S:Value>wst:FailedAuthentication</S:Value>`, `<psf:value>0x80048821</psf:value>`} {
+		if !strings.Contains(string(badData), want) {
+			t.Fatalf("RST2 authentication fault missing %q:\n%s", want, badData)
+		}
+	}
+
 	notification := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", token, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
 	defer notification.conn.Close()
 	notification.expect("MSG")
