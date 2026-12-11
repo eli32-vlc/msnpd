@@ -1,8 +1,10 @@
 package server
 
 import (
+	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
@@ -85,6 +87,10 @@ func (s *Store) migrate() error {
 			allow INTEGER NOT NULL DEFAULT 0,
 			block INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, contact_email)
+		)`,
+		`CREATE TABLE IF NOT EXISTS server_settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
 		)`,
 	}
 	for _, statement := range statements {
@@ -442,6 +448,36 @@ func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {
 		return true, nil
 	}
 	return observed.BLP != "BL", nil
+}
+
+func (s *Store) LegacySaltProbe(email string) (string, error) {
+	secret, err := s.serverSetting("legacy_salt_secret", 32)
+	if err != nil {
+		return "", err
+	}
+	key, err := hex.DecodeString(secret)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(NormalizeEmail(email)))
+	return hex.EncodeToString(mac.Sum(nil))[:15], nil
+}
+
+func (s *Store) serverSetting(key string, randomBytes int) (string, error) {
+	buf := make([]byte, randomBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	generated := hex.EncodeToString(buf)
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES (?, ?)`, key, generated); err != nil {
+		return "", err
+	}
+	var value string
+	if err := s.db.QueryRow(`SELECT value FROM server_settings WHERE key = ?`, key).Scan(&value); err != nil {
+		return "", err
+	}
+	return value, nil
 }
 
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {

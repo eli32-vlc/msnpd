@@ -124,3 +124,38 @@ func TestAllowsContactPrivacyModes(t *testing.T) {
 		t.Fatal("explicit BL entry should block viewer")
 	}
 }
+
+func TestLegacySaltProbeUsesPersistentServerSecret(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.LegacySaltProbe("missing@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.LegacySaltProbe("other@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("different accounts should receive different probe salts")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	again, err := reopened.LegacySaltProbe("missing@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again != first {
+		t.Fatal("probe salt should stay stable across restarts")
+	}
+}

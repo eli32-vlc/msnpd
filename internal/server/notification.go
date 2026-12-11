@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 	"sync"
@@ -184,11 +182,6 @@ func (n *notificationSession) handleMessage(command string, args []string) bool 
 	return true
 }
 
-func legacySaltProbe(email string) string {
-	sum := sha256.Sum256([]byte("msnpd-md5-salt\x00" + NormalizeEmail(email)))
-	return hex.EncodeToString(sum[:])[:15]
-}
-
 func (n *notificationSession) handleUSR(trid string, args []string) bool {
 	if len(args) < 2 || !strings.EqualFold(args[0], "MD5") {
 		n.send("911", trid)
@@ -207,7 +200,10 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			return false
 		}
 		n.pendingEmail = email
-		salt := legacySaltProbe(email)
+		salt, err := n.server.store.LegacySaltProbe(email)
+		if err != nil {
+			return false
+		}
 		if user, err := n.server.store.GetUser(email); err == nil {
 			salt = user.Salt
 		}
