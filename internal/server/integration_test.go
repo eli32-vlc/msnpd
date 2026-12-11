@@ -3033,6 +3033,7 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	for _, user := range []struct{ email, name string }{
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -3040,6 +3041,7 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	}
 	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
 	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	carolTokens, _ := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
 
 	createBody := `<Domain>1</Domain><HostedDomain>live.com</HostedDomain><Type>2</Type><IsPresenceEnabled>true</IsPresenceEnabled><MembershipAccess>0</MembershipAccess><DisplayName>Circle One</DisplayName><PublicDisplayName>Alice</PublicDisplayName>`
 	created := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "CreateCircle", aliceTokens[tokenDomainContacts], createBody)
@@ -3127,6 +3129,16 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 		if !strings.Contains(string(data), `<Circle Id="`+guid+`" HostedDomain="live.com" />`) {
 			t.Fatalf("%s ticket does not include circle %s: %s", email, guid, data)
 		}
+	}
+
+	if err := store.AddCircleMember(circleID, "carol@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InviteCircleMember(circleID, "alice@example.com", "carol@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AcceptCircleInvite(circleID, "carol@example.com"); err != nil {
+		t.Fatal(err)
 	}
 
 	alice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", aliceTokens[tokenDomainMessengerClear], aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
@@ -3298,6 +3310,21 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	leftRoster := alice.expect("NFY")
 	if strings.Contains(string(leftRoster.Payload), "<id>1:bob@example.com</id>") {
 		t.Fatalf("circle leave roster still contains bob: %q", leftRoster.Payload)
+	}
+
+	carolBreakBody := `<abHandle><abId>` + guid + `</abId><Puid>0</Puid><Cid>0</Cid></abHandle><contactId>` + userUUID("carol@example.com") + `</contactId><deleteContact>true</deleteContact><blockContact>false</blockContact>`
+	carolBreakResponse := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "BreakConnection", carolTokens[tokenDomainContacts], carolBreakBody)
+	carolBreakData, err := io.ReadAll(carolBreakResponse.Body)
+	carolBreakResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if carolBreakResponse.StatusCode != http.StatusOK || !strings.Contains(string(carolBreakData), "<BreakConnectionResponse") {
+		t.Fatalf("unsubscribed circle BreakConnection status %d: %s", carolBreakResponse.StatusCode, carolBreakData)
+	}
+	unsubscribedNotification := alice.expect("NFY")
+	if len(unsubscribedNotification.Args) != 1 || unsubscribedNotification.Args[0] != "DEL" || !strings.Contains(string(unsubscribedNotification.Payload), "Uri: /circle/roster(IM)/user(1:carol@example.com)") {
+		t.Fatalf("unsubscribed circle leave did not notify deletion %#v %q", unsubscribedNotification.Args, unsubscribedNotification.Payload)
 	}
 	bob.conn.Close()
 }

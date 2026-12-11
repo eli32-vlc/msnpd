@@ -430,10 +430,9 @@ func (h *hub) leaveCircleForUser(circleID, email string) {
 		}
 	}
 	h.mu.Unlock()
-	if !removed {
-		return
+	if removed {
+		h.broadcastCirclePresence(circleID, email)
 	}
-	h.broadcastCirclePresence(circleID, email)
 	h.broadcastCircleUserDeleted(circleID, email)
 	h.broadcastCircleRoster(circleID)
 }
