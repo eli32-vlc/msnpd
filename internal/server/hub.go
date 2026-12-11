@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -9,7 +10,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+var switchboardTokenTTL = 2 * time.Minute
+var switchboardSweepInterval = 30 * time.Second
 
 type hub struct {
 	store *Store
@@ -22,8 +27,9 @@ type hub struct {
 }
 
 type chatToken struct {
-	chat  *chat
-	email string
+	chat      *chat
+	email     string
+	createdAt time.Time
 }
 
 type chat struct {
@@ -31,6 +37,8 @@ type chat struct {
 
 	mu           sync.Mutex
 	participants map[*switchboardSession]struct{}
+	pendingJoins int
+	emptySince   time.Time
 }
 
 func newHub(store *Store) *hub {
@@ -174,11 +182,11 @@ func (h *hub) createChat(email string) (*chat, string, error) {
 		return nil, "", err
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{})}
+	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
 	token := fmt.Sprintf("%d.%s", id, secret)
 	h.mu.Lock()
 	h.chats[id] = c
-	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email)}
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
 	return c, token, nil
 }
@@ -190,7 +198,7 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 	}
 	token := fmt.Sprintf("%d.%s", c.id, secret)
 	h.mu.Lock()
-	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email)}
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
 	return token, nil
 }
@@ -203,6 +211,9 @@ func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error)
 		return nil, errors.New("invalid switchboard token")
 	}
 	delete(h.tokens, token)
+	entry.chat.mu.Lock()
+	entry.chat.pendingJoins++
+	entry.chat.mu.Unlock()
 	return entry.chat, nil
 }
 
@@ -216,9 +227,22 @@ func (h *hub) peekToken(token, email string) (*chat, error) {
 	return entry.chat, nil
 }
 
+func (c *chat) cancelJoin() {
+	c.mu.Lock()
+	if c.pendingJoins > 0 {
+		c.pendingJoins--
+	}
+	c.noteEmptyLocked()
+	c.mu.Unlock()
+}
+
 func (c *chat) join(ss *switchboardSession) {
 	c.mu.Lock()
+	if c.pendingJoins > 0 {
+		c.pendingJoins--
+	}
 	c.participants[ss] = struct{}{}
+	c.emptySince = time.Time{}
 	c.mu.Unlock()
 }
 
@@ -226,6 +250,7 @@ func (c *chat) leave(ss *switchboardSession) {
 	c.mu.Lock()
 	_, existed := c.participants[ss]
 	delete(c.participants, ss)
+	c.noteEmptyLocked()
 	remaining := make([]*switchboardSession, 0, len(c.participants))
 	for participant := range c.participants {
 		remaining = append(remaining, participant)
@@ -236,6 +261,50 @@ func (c *chat) leave(ss *switchboardSession) {
 	}
 	for _, participant := range remaining {
 		participant.send("BYE", ss.user.Email)
+	}
+}
+
+func (c *chat) noteEmptyLocked() {
+	if len(c.participants) == 0 && c.pendingJoins == 0 && c.emptySince.IsZero() {
+		c.emptySince = time.Now()
+	}
+}
+
+func (h *hub) expireLoop(ctx context.Context) {
+	ticker := time.NewTicker(switchboardSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			h.expireSwitchboardState(now)
+		}
+	}
+}
+
+func (h *hub) expireSwitchboardState(now time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for token, entry := range h.tokens {
+		if now.Sub(entry.createdAt) >= switchboardTokenTTL {
+			delete(h.tokens, token)
+		}
+	}
+	for id, c := range h.chats {
+		c.mu.Lock()
+		emptySince := c.emptySince
+		expired := len(c.participants) == 0 && c.pendingJoins == 0 && !emptySince.IsZero() && now.Sub(emptySince) >= switchboardTokenTTL
+		c.mu.Unlock()
+		if !expired {
+			continue
+		}
+		delete(h.chats, id)
+		for token, entry := range h.tokens {
+			if entry.chat == c {
+				delete(h.tokens, token)
+			}
+		}
 	}
 }
 

@@ -69,6 +69,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		}
 		user, err := s.server.store.GetUser(email)
 		if err != nil {
+			chat.cancelJoin()
 			s.send("911", trid)
 			return false
 		}
@@ -95,6 +96,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		}
 		user, err := s.server.store.GetUser(email)
 		if err != nil {
+			chat.cancelJoin()
 			s.send("911", trid)
 			return false
 		}

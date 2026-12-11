@@ -39,6 +39,11 @@ func (s *Server) Run(ctx context.Context) error {
 	defer cancel()
 	errCh := make(chan error, len(listeners))
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.hub.expireLoop(ctx)
+	}()
 	for _, listener := range listeners {
 		listener := listener
 		wg.Add(1)
