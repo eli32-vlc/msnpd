@@ -26,6 +26,7 @@ var payloadCommands = map[string]bool{
 	"PUT": true,
 	"DEL": true,
 	"SDG": true,
+	"NFY": true,
 	"VAS": true,
 	"SDC": true,
 	"PAG": true,

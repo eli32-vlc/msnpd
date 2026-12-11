@@ -206,22 +206,39 @@ func (h *hub) presenceSession(email string) (string, *notificationSession, bool)
 	return selected.currentStatus(), selected, true
 }
 
+func networkIDForAddress(email string) string {
+	if ValidTelephoneAddress(email) {
+		return "4"
+	}
+	return "1"
+}
+
 func presenceUserArgs(email, displayName string, dialect int) []string {
+	if dialect >= 18 {
+		return []string{networkIDForAddress(email) + ":" + email, displayName}
+	}
 	args := []string{email}
 	if dialect >= 14 {
-		args = append(args, "1")
+		args = append(args, networkIDForAddress(email))
 	}
 	return append(args, displayName)
 }
 
 func flnArgs(email string, dialect int) []string {
 	args := []string{email}
+	if dialect >= 18 {
+		args[0] = networkIDForAddress(email) + ":" + email
+	}
 	if dialect >= 14 {
 		capabilities := "0"
 		if dialect >= 16 {
 			capabilities = "0:0"
 		}
-		args = append(args, "1", capabilities)
+		if dialect >= 18 {
+			args = append(args, capabilities)
+		} else {
+			args = append(args, networkIDForAddress(email), capabilities)
+		}
 	}
 	return args
 }
@@ -231,9 +248,12 @@ func sendFLN(session *notificationSession, email string) {
 }
 
 func ubxArgs(email string, dialect int) []string {
+	if dialect >= 18 {
+		return []string{networkIDForAddress(email) + ":" + email}
+	}
 	args := []string{email}
 	if dialect >= 14 {
-		args = append(args, "1")
+		args = append(args, networkIDForAddress(email))
 	}
 	return args
 }
@@ -531,8 +551,13 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	if err != nil {
 		return
 	}
-	args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
-	ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
+	if ns.dialect >= 18 {
+		args := append([]string{status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
+		ns.send("NLN", appendPresenceDetails(args, ns.dialect, observed)...)
+	} else {
+		args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
+		ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
+	}
 	if ns.dialect >= 11 && observed != nil {
 		if payload := h.composedUUXPayload(observed, ns); len(payload) > 0 {
 			ns.sendPayload("UBX", ubxArgs(contactUser.Email, ns.dialect), payload)

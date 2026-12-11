@@ -18,14 +18,16 @@
 | MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and local `FQY` responses |
 | MSNP15 | SSO/RST proof-key authentication, MSNP15 challenge keys, and Windows Live Messenger 8.1 version responses |
 | MSNP16 | MPOP endpoint login, endpoint-aware presence XML and switchboards, extended capabilities, endpoint-targeted `UUN`, `VAS`, and Windows Live Messenger 8.5 version responses |
+| MSNP17 | MSNP16-compatible fallback negotiation, MPOP behavior, and presence framing |
+| MSNP18 | Network-ID-prefixed presence identities, asynchronous initial presence, MSNP18 challenge key, Windows Live Messenger 2009 version responses, and negative acknowledgement for unsupported offline `UUM` messages |
 | Accounts | SQLite storage, legacy salted MD5 authentication |
 | Contacts | FL, AL, BL, and RL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
 | Messaging | Switchboard invitations and text message relay |
 | Configuration | `config.yaml` |
-| MSNP17 through MSNP21 | Planned |
+| MSNP19 through MSNP21 | Planned |
 
-MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, the server-side Pending List, and offline-message services are not implemented yet. MSNP16 currently covers TCP/SSO MPOP; HTTP Gateway `WEB` authentication, MPOP notification-server transfers, endpoint limits, and spam-vote enforcement are not implemented yet.
+MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The MSNP13 SOAP services support full-sync `ABFindAll` and `FindMembership` bootstrap responses with deterministic GUIDs and CIDs, plus core contact, group, and Allow/Block membership mutations. Delta synchronization, richer contact-profile updates, the server-side Pending List, and offline-message services are not implemented yet. MSNP16 currently covers TCP/SSO MPOP; HTTP Gateway `WEB` authentication, MPOP notification-server transfers, endpoint limits, and spam-vote enforcement are not implemented yet. MSNP18 currently covers core notification framing; RST2, `ABFindContactsPaged`, Circle tickets and Circle commands, and offline-message storage/retrieval are not implemented yet.
 
 ## Build
 
@@ -74,8 +76,8 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP16, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, open endpoint-aware switchboard sessions, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP18, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap and mutation responses, membership synchronization and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, MSNP18 presence identity framing, unsupported offline-message negative acknowledgement, open endpoint-aware switchboard sessions, and relay messages.
 
 ## Security
 
-MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 through MSNP14 use Passport authentication, while MSNP15 and MSNP16 use SOAP/RST SSO with proof-key validation; both send the password to the configured authentication endpoint before the server returns a token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.
+MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 through MSNP14 use Passport authentication, while MSNP15 through MSNP18 use SOAP/RST SSO with proof-key validation; both send the password to the configured authentication endpoint before the server returns a token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.
