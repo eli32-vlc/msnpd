@@ -191,3 +191,23 @@ func TestUserPropertiesPersistAndRevise(t *testing.T) {
 		t.Fatalf("property not removed %#v", properties)
 	}
 }
+
+func TestRemoveGroupAllowsTelephoneOnlyContact(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "tel:+15551111222", "John"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "tel:+15551111222", "John", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveGroup("alice@example.com", group.ID); err != nil {
+		t.Fatalf("removing group with telephone contact: %v", err)
+	}
+}
