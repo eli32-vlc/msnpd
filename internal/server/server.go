@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/eli32-vlc/msnpd/internal/msnp"
 )
@@ -88,6 +89,8 @@ func (s *Server) listen(ctx context.Context, addr string, handler func(*wireConn
 	}
 }
 
+var writeTimeout = 10 * time.Second
+
 type wireConn struct {
 	conn   net.Conn
 	reader *bufio.Reader
@@ -107,12 +110,14 @@ func (c *wireConn) read() (*msnp.Message, error) {
 func (c *wireConn) send(command string, args ...string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return msnp.WriteMessage(bufio.NewWriter(c.conn), command, args...)
 }
 
 func (c *wireConn) sendPayload(command string, args []string, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return msnp.WritePayload(bufio.NewWriter(c.conn), command, args, payload)
 }
 
