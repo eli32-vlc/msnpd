@@ -1469,6 +1469,15 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	if err != nil || len(offlineMessages) != 1 || offlineMessages[0].Body != offlineBody {
 		t.Fatalf("unexpected stored MSNP21 offline messages %#v: %v", offlineMessages, err)
 	}
+	for i := len(offlineMessages); i < offlineMailboxMessageLimit; i++ {
+		if _, err := store.SaveOfflineMessage("alice@example.com", "Alice", "carol@example.com", "quota fill", randomUUID(), 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alice.sendPayload("SDG", []string{"12"}, offlinePayload)
+	if full := alice.expect("217"); len(full.Args) == 0 || full.Args[0] != "12" {
+		t.Fatalf("unexpected full offline mailbox response %#v", full.Args)
+	}
 
 	alice.conn.Close()
 	var offline *msnp.Message

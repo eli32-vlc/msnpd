@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -219,6 +220,10 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {
 			n.sendOIMSentNotification(message)
+		} else if errors.Is(err, ErrOfflineMailboxFull) {
+			n.send("217", trid)
+		} else {
+			n.send("500", trid)
 		}
 	}
 }
