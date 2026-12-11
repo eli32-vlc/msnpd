@@ -31,6 +31,7 @@ type notificationSession struct {
 	pendingEmail string
 	registered   bool
 	challenge    string
+	authToken    string
 
 	statusMu     sync.RWMutex
 	status       string
@@ -450,7 +451,11 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		var user *User
 		var err error
 		if authType == "TWN" {
-			user, err = n.server.store.AuthenticateToken(n.pendingEmail, passportTicket(args[2]))
+			ticket := passportTicket(args[2])
+			user, err = n.server.store.AuthenticateToken(n.pendingEmail, ticket)
+			if err == nil {
+				n.authToken = ticket
+			}
 		} else {
 			user, err = n.server.store.Authenticate(n.pendingEmail, args[2])
 		}
@@ -497,6 +502,8 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 	return true
 }
 
+const mspAuthTicketSuffix = "Y6+H31sTUOFkqjNTDYqAAFLr5Ote7BMrMnUIzpg860jh084QMgs5djRQLLQP0TVOFkKdWDwAJdEWcfsI9YL8otN9kSfhTaPHR1njHmG0H98O2NE/Ck6zrog3UJFmYlCnHidZk1g3AzUNVXmjZoyMSyVvoHLjQSzoGRpgHg3hHdi7zrFhcYKWD8XeNYdoz9wfA2YAAAgZIgF9kFvsy2AC0Fl/ezc/fSo6YgB9TwmXyoK0wm0F9nz5EfhHQLu2xxgsvMOiXUSFSpN1cZaNzEk/KGVa3Z33Mcu0qJqvXoLyv2VjQyI0VLH6YlW5E+GMwWcQurXB9hT/DnddM5Ggzk3nX8uMSV4kV+AgF1EWpiCdLViRI6DmwwYDtUJU6W6wQXsfyTm6CNMv0eE0wFXmZvoKaL24fggkp99dX+m1vgMQJ39JblVH9cmnnkBQcKkV8lnQJ003fd6iIFzGpgPBW5Z3T1Bp7uzSGMWnHmrEw8eOpKC5ny4x8uoViXDmA2UId23xYSoJ/GQrMjqB+NslqnuVsOBE1oWpNrmfSKhGU1X0kR4Eves56t5i5n3XU+7ne0MkcUzlrMi89n2j8aouf0zeuD7o+ngqvfRCsOqjaU71XWtuD4ogu2X7/Ajtwkxg/UJDFGAnCxFTTd4dqrrEpKyMK8eWBMaartFxwwrH39HMpx1T9JgknJ1hFWELzG8b302sKy64nCseOTGaZrdH63pjGkT7vzyIxVH/b+yJwDRmy/PlLz7fmUj6zpTBNmCtl1EGFOEFdtI2R04EprIkLXbtpoIPA7m0TPZURpnWufCSsDtD91ChxR8j/FnQ/gOOyKg/EJrTcHvM1e50PMRmoRZGlltBRRwBV+ArPO64On6zygr5zud5o/aADF1laBjkuYkjvUVsXwgnaIKbTLN2+sr/WjogxT1Yins79jPa1+3dDenxZtE/rHA/6qsdJmo5BJZqNYQUFrnpkU428LryMnBaNp2BW51JRsWXPAA7yCi0wDlHzEDxpqaOnhI4Ol87ra+VAg==&p="
+
 func (n *notificationSession) sendProfile() {
 	abchMigrated := "0"
 	nickname := ""
@@ -504,9 +511,13 @@ func (n *notificationSession) sendProfile() {
 		abchMigrated = "1"
 		nickname = "Nickname: " + n.user.DisplayName + "\r\n"
 	}
+	mspAuth := ""
+	if n.authToken != "" {
+		mspAuth = n.authToken + mspAuthTicketSuffix
+	}
 	payload := []byte(fmt.Sprintf(
-		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth:\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: 0\r\n%s\r\n",
-		time.Now().Unix(), n.user.ID, abchMigrated, nickname,
+		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: 0\r\n%s\r\n",
+		time.Now().Unix(), n.user.ID, mspAuth, abchMigrated, nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }

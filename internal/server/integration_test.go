@@ -1108,6 +1108,9 @@ func TestMSNP13LoginPoliciesXFRAndProfile(t *testing.T) {
 		t.Fatalf("unexpected MSNP13 login response %#v", ok.Args)
 	}
 	profile := notification.expect("MSG")
+	if !strings.Contains(string(profile.Payload), "MSPAuth: "+token) {
+		t.Fatalf("MSNP13 profile missing MSPAuth credential %q", profile.Payload)
+	}
 	if !strings.Contains(string(profile.Payload), "ABCHMigrated: 1") || !strings.Contains(string(profile.Payload), "Nickname: Alice") {
 		t.Fatalf("unexpected MSNP13 profile %q", profile.Payload)
 	}
@@ -1372,9 +1375,22 @@ func assertSOAPXMLWellFormed(t *testing.T, data []byte) {
 
 func soapServiceRequest(t *testing.T, cfg Config, path, action, token, bodyXML string) *http.Response {
 	t.Helper()
+	return soapServiceRequestWithCookie(t, cfg, path, action, token, bodyXML, "")
+}
+
+func soapServiceRequestWithCookie(t *testing.T, cfg Config, path, action, token, bodyXML, mspAuthCookie string) *http.Response {
+	t.Helper()
 	body := `<?xml version="1.0" encoding="utf-8"?>
 <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><ABApplicationHeader xmlns="http://www.msn.com/webservices/AddressBook"><ApplicationID>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationID><IsMigration>false</IsMigration><PartnerScenario>Initial</PartnerScenario></ABApplicationHeader><ABAuthHeader xmlns="http://www.msn.com/webservices/AddressBook"><ManagedGroupRequest>false</ManagedGroupRequest><TicketToken>t=` + token + `&amp;p=</TicketToken></ABAuthHeader></soap:Header><soap:Body><` + action + ` xmlns="http://www.msn.com/webservices/AddressBook">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
-	response, err := http.Post("http://"+cfg.HTTPAuthAddr+path, "text/xml", strings.NewReader(body))
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "text/xml")
+	if mspAuthCookie != "" {
+		request.AddCookie(&http.Cookie{Name: "MSPAuth", Value: mspAuthCookie})
+	}
+	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1429,6 +1445,12 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("ABFindAll response missing %q:\n%s", want, text)
 		}
+	}
+
+	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, token+mspAuthTicketSuffix)
+	defer cookieResponse.Body.Close()
+	if cookieResponse.StatusCode != http.StatusOK {
+		t.Fatalf("cookie-authenticated ABFindAll status %d", cookieResponse.StatusCode)
 	}
 
 	bad := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "bad-token", `<abId>00000000-0000-0000-0000-000000000000</abId>`)

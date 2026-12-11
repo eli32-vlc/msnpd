@@ -18,6 +18,8 @@ import (
 
 const zeroABID = "00000000-0000-0000-0000-000000000000"
 
+const authTokenLength = authTokenBytes * 2
+
 type soapRequestInfo struct {
 	action      string
 	ticketToken string
@@ -91,6 +93,9 @@ func (s *Server) authenticateSOAPRequest(r *http.Request, body []byte) (*User, s
 	if token == "" {
 		if cookie, err := r.Cookie("MSPAuth"); err == nil {
 			token = passportTicket(cookie.Value)
+			if len(token) > authTokenLength {
+				token = token[:authTokenLength]
+			}
 		}
 	}
 	user, err := s.store.AuthenticateTokenIdentity(token)
