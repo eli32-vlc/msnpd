@@ -26,6 +26,11 @@ var payloadCommands = map[string]bool{
 	"SDC": true,
 }
 
+const (
+	MaxCommandLineBytes = 16 * 1024
+	MaxPayloadBytes     = 4 * 1024 * 1024
+)
+
 type Message struct {
 	Command string
 	Args    []string
@@ -37,11 +42,10 @@ func HasPayload(command string) bool {
 }
 
 func ReadMessage(r *bufio.Reader) (*Message, error) {
-	line, err := r.ReadString('\n')
+	line, err := readCommandLine(r)
 	if err != nil {
 		return nil, err
 	}
-	line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
 	if line == "" {
 		return nil, errors.New("empty MSNP command line")
 	}
@@ -59,6 +63,9 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 		if err != nil || length < 0 {
 			return nil, fmt.Errorf("%s has invalid payload length", msg.Command)
 		}
+		if length > MaxPayloadBytes {
+			return nil, fmt.Errorf("%s payload too large", msg.Command)
+		}
 		msg.Args = msg.Args[:len(msg.Args)-1]
 		msg.Payload = make([]byte, length)
 		if _, err := io.ReadFull(r, msg.Payload); err != nil {
@@ -74,6 +81,26 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 		msg.Args[i] = decoded
 	}
 	return msg, nil
+}
+
+func readCommandLine(r *bufio.Reader) (string, error) {
+	var line []byte
+	for {
+		part, err := r.ReadSlice('\n')
+		line = append(line, part...)
+		if len(line) > MaxCommandLineBytes {
+			return "", errors.New("MSNP command line too large")
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		break
+	}
+	text := strings.TrimSuffix(strings.TrimSuffix(string(line), "\n"), "\r")
+	return text, nil
 }
 
 func WriteMessage(w *bufio.Writer, command string, args ...string) error {

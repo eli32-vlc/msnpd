@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -49,5 +50,19 @@ func TestWritePayloadMessage(t *testing.T) {
 	want := "MSG user@example.com User%20Name 5\r\nhello"
 	if out.String() != want {
 		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestReadMessageRejectsOversizedPayload(t *testing.T) {
+	raw := "MSG 1 A 4194305\r\n"
+	if _, err := ReadMessage(bufio.NewReader(strings.NewReader(raw))); err == nil {
+		t.Fatal("expected oversized payload to fail")
+	}
+}
+
+func TestReadMessageRejectsOversizedCommandLine(t *testing.T) {
+	raw := "VER " + strings.Repeat("A", MaxCommandLineBytes) + "\r\n"
+	if _, err := ReadMessage(bufio.NewReader(strings.NewReader(raw))); err == nil {
+		t.Fatal("expected oversized command line to fail")
 	}
 }
