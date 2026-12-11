@@ -1542,6 +1542,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -1604,6 +1605,17 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		}
 	}
 
+	unwrappedGroupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contactInfo><passportName>dave@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo>`)
+	defer unwrappedGroupContactAdd.Body.Close()
+	if unwrappedGroupContactAdd.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(unwrappedGroupContactAdd.Body)
+		t.Fatalf("unwrapped ABGroupContactAdd status %d response %s", unwrappedGroupContactAdd.StatusCode, body)
+	}
+	contactGroups, err := store.ContactGroups("alice@example.com", "dave@example.com")
+	if err != nil || len(contactGroups) != 1 || contactGroups[0] != addedGroup.ID {
+		t.Fatalf("contact groups after unwrapped add: %#v %v", contactGroups, err)
+	}
+
 	updateContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId><contactInfo><quickName>Bobby</quickName></contactInfo><propertiesChanged>ContactQuickName</propertiesChanged></Contact></contacts>`)
 	defer updateContact.Body.Close()
 	if updateContact.StatusCode != http.StatusOK {
@@ -1644,13 +1656,13 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("group after rename: %#v", groups)
 	}
 
-	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("carol@example.com")+`</contactId></Contact></contacts>`)
+	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("carol@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("dave@example.com")+`</contactId><contactInfo><quickName>Davey</quickName></contactInfo></Contact></contacts>`)
 	defer groupContactDelete.Body.Close()
 	if groupContactDelete.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(groupContactDelete.Body)
 		t.Fatalf("ABGroupContactDelete status %d response %s", groupContactDelete.StatusCode, body)
 	}
-	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+	for _, email := range []string{"bob@example.com", "carol@example.com", "dave@example.com"} {
 		contactGroups, err := store.ContactGroups("alice@example.com", email)
 		if err != nil || len(contactGroups) != 0 {
 			t.Fatalf("contact groups after delete for %s: %#v %v", email, contactGroups, err)

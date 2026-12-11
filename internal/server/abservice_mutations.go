@@ -446,28 +446,39 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 	}
 	if contactsXML := xmlChild(action, "contacts"); contactsXML != nil {
 		for _, contactXML := range xmlChildren(contactsXML, "Contact") {
-			if contactInfo := xmlChild(contactXML, "contactInfo"); contactInfo != nil {
-				if err := addContact(soapContactInfoAddress(contactInfo), xmlText(xmlChild(contactInfo, "quickName"))); err != nil {
+			contactID := xmlText(xmlChild(contactXML, "contactId"))
+			contactInfo := xmlChild(contactXML, "contactInfo")
+			if contactID != "" {
+				email, err := s.contactEmailForUUID(user, contactID, true)
+				if err != nil {
+					return nil, err
+				}
+				if err := addContact(email, ""); err != nil {
 					return nil, err
 				}
 				continue
 			}
-			email, err := s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+			if contactInfo == nil {
+				return nil, errors.New("missing contact")
+			}
+			if err := addContact(soapContactInfoAddress(contactInfo), xmlText(xmlChild(contactInfo, "quickName"))); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(contacts) == 0 {
+		if contactID := xmlText(xmlFind(action, "contactId")); contactID != "" {
+			email, err := s.contactEmailForUUID(user, contactID, true)
 			if err != nil {
 				return nil, err
 			}
 			if err := addContact(email, ""); err != nil {
 				return nil, err
 			}
-		}
-	}
-	if len(contacts) == 0 {
-		email, err := s.contactEmailForUUID(user, xmlText(xmlFind(action, "contactId")), true)
-		if err != nil {
-			return nil, err
-		}
-		if err := addContact(email, ""); err != nil {
-			return nil, err
+		} else if contactInfo := xmlFind(action, "contactInfo"); contactInfo != nil {
+			if err := addContact(soapContactInfoAddress(contactInfo), xmlText(xmlChild(contactInfo, "quickName"))); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return contacts, nil
