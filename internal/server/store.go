@@ -9,7 +9,9 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -45,6 +47,7 @@ type Contact struct {
 	Forward     bool
 	Allow       bool
 	Block       bool
+	Reverse     bool
 }
 
 type Store struct {
@@ -97,6 +100,11 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS server_settings (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS auth_tokens (
+			token TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			expires_at INTEGER NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_properties (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -220,6 +228,52 @@ func (s *Store) Authenticate(email, md5Hash string) (*User, error) {
 	provided := strings.ToLower(md5Hash)
 	if len(provided) != len(u.MD5Hash) || subtle.ConstantTimeCompare([]byte(provided), []byte(strings.ToLower(u.MD5Hash))) != 1 {
 		return nil, errors.New("invalid credentials")
+	}
+	return u, nil
+}
+
+func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return nil, err
+	}
+	return s.Authenticate(email, LegacyMD5(u.Salt, password))
+}
+
+func (s *Store) CreateAuthToken(email string, lifetime time.Duration) (string, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return "", err
+	}
+	token, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	_, err = s.db.Exec(
+		`INSERT INTO auth_tokens (token, user_id, expires_at) VALUES (?, ?, ?)`,
+		token, u.ID, time.Now().Add(lifetime).Unix(),
+	)
+	return token, err
+}
+
+func (s *Store) AuthenticateToken(email, token string) (*User, error) {
+	if token == "" {
+		return nil, errors.New("invalid credentials")
+	}
+	email = NormalizeEmail(email)
+	now := time.Now().Unix()
+	_, _ = s.db.Exec(`DELETE FROM auth_tokens WHERE expires_at <= ?`, now)
+	u, err := scanUser(s.db.QueryRow(
+		`SELECT u.id, u.email, u.display_name, u.salt, u.md5_hash, u.revision, u.gtc, u.blp
+		 FROM users u JOIN auth_tokens t ON t.user_id = u.id
+		 WHERE u.email = ? AND t.token = ? AND t.expires_at > ?`,
+		email, token, now,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("invalid credentials")
+	}
+	if err != nil {
+		return nil, err
 	}
 	return u, nil
 }
@@ -937,6 +991,56 @@ func (s *Store) serverSetting(key string, randomBytes int) (string, error) {
 	return value, nil
 }
 
+func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(
+		`SELECT contact_email, display_name, forward, allow, block FROM contacts WHERE user_id = ? ORDER BY contact_email`,
+		owner.ID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	combined := make(map[string]Contact)
+	for rows.Next() {
+		contact, err := scanContact(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		combined[contact.Email] = contact
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	reverse, err := s.reverseContacts(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	for _, reverseContact := range reverse {
+		contact := combined[reverseContact.Email]
+		if contact.Email == "" {
+			contact = Contact{Email: reverseContact.Email, DisplayName: reverseContact.DisplayName}
+		}
+		contact.Reverse = true
+		combined[reverseContact.Email] = contact
+	}
+	emails := make([]string, 0, len(combined))
+	for email := range combined {
+		emails = append(emails, email)
+	}
+	sort.Strings(emails)
+	contacts := make([]Contact, 0, len(emails))
+	for _, email := range emails {
+		contacts = append(contacts, combined[email])
+	}
+	return contacts, nil
+}
+
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 	rows, err := s.db.Query(
 		`SELECT u.email, u.display_name, c.forward, c.allow, c.block
@@ -954,6 +1058,7 @@ func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 		if err != nil {
 			return nil, err
 		}
+		c.Reverse = true
 		contacts = append(contacts, c)
 	}
 	return contacts, rows.Err()

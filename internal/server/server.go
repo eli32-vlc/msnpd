@@ -37,7 +37,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errCh := make(chan error, len(listeners))
+	errCh := make(chan error, len(listeners)+1)
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -55,6 +55,14 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := s.listenHTTPAuth(ctx); err != nil {
+			errCh <- fmt.Errorf("HTTP auth listener %s: %w", s.cfg.HTTPAuthAddr, err)
+			cancel()
+		}
+	}()
 
 	select {
 	case <-ctx.Done():
@@ -139,7 +147,7 @@ func negotiateDialect(args []string) int {
 			continue
 		}
 		n, err := strconv.Atoi(strings.TrimPrefix(arg, "MSNP"))
-		if err == nil && n >= 2 && n <= 7 && n > best {
+		if err == nil && n >= 2 && n <= 9 && n > best {
 			best = n
 		}
 	}

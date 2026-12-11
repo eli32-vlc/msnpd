@@ -32,13 +32,21 @@ type notificationSession struct {
 	registered   bool
 	challenge    string
 
-	statusMu sync.RWMutex
-	status   string
+	statusMu     sync.RWMutex
+	status       string
+	capabilities string
+	msnobj       string
 }
 
 func (n *notificationSession) setStatus(status string) {
+	n.setPresence(status, "0", "")
+}
+
+func (n *notificationSession) setPresence(status, capabilities, msnobj string) {
 	n.statusMu.Lock()
 	n.status = status
+	n.capabilities = capabilities
+	n.msnobj = msnobj
 	n.statusMu.Unlock()
 }
 
@@ -46,6 +54,12 @@ func (n *notificationSession) currentStatus() string {
 	n.statusMu.RLock()
 	defer n.statusMu.RUnlock()
 	return n.status
+}
+
+func (n *notificationSession) presenceDetails() (status, capabilities, msnobj string) {
+	n.statusMu.RLock()
+	defer n.statusMu.RUnlock()
+	return n.status, n.capabilities, n.msnobj
 }
 
 func (s *Server) serveNotification(c *wireConn) {
@@ -100,7 +114,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("VER", trid, msnpVersion(n.dialect))
 
 	case "INF":
-		if n.dialect == 0 {
+		if n.dialect == 0 || n.dialect >= 8 {
 			return false
 		}
 		n.send("INF", trid, "MD5")
@@ -125,7 +139,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("SDC", trid, "OK")
 
 	case "PAG":
-		if n.user == nil || n.dialect < 5 || len(args) < 2 {
+		if n.user == nil || n.dialect < 5 || n.dialect >= 9 || len(args) < 2 {
 			return false
 		}
 
@@ -269,9 +283,33 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			return false
 		}
 		status := strings.ToUpper(args[1])
+		capabilities := "0"
+		msnobj := ""
+		if n.dialect >= 8 {
+			if len(args) < 3 {
+				return false
+			}
+			capabilities = args[2]
+			if _, err := strconv.ParseUint(capabilities, 10, 32); err != nil {
+				return false
+			}
+		}
+		hasMSNObj := n.dialect >= 9 && len(args) >= 4
+		if hasMSNObj {
+			msnobj = args[3]
+		} else {
+			_, _, msnobj = n.presenceDetails()
+		}
 		first := n.currentStatus() == ""
-		n.setStatus(status)
-		n.send("CHG", trid, status)
+		n.setPresence(status, capabilities, msnobj)
+		response := []string{trid, status}
+		if n.dialect >= 8 {
+			response = append(response, capabilities)
+		}
+		if hasMSNObj {
+			response = append(response, msnobj)
+		}
+		n.send("CHG", response...)
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
 			if n.dialect >= 6 {
@@ -302,7 +340,12 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 }
 
 func (n *notificationSession) handleUSR(trid string, args []string) bool {
-	if len(args) < 2 || !strings.EqualFold(args[0], "MD5") {
+	if len(args) < 2 {
+		n.send("911", trid)
+		return false
+	}
+	authType := strings.ToUpper(args[0])
+	if (authType == "MD5" && n.dialect >= 8) || (authType == "TWN" && n.dialect < 8) || (authType != "MD5" && authType != "TWN") {
 		n.send("911", trid)
 		return false
 	}
@@ -319,6 +362,10 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			return false
 		}
 		n.pendingEmail = email
+		if authType == "TWN" {
+			n.send("USR", trid, "TWN", "S", "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1")
+			return true
+		}
 		salt, err := n.server.store.LegacySaltProbe(email)
 		if err != nil {
 			return false
@@ -333,26 +380,51 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			n.send("911", trid)
 			return false
 		}
-		user, err := n.server.store.Authenticate(n.pendingEmail, args[2])
+		var user *User
+		var err error
+		if authType == "TWN" {
+			user, err = n.server.store.AuthenticateToken(n.pendingEmail, passportTicket(args[2]))
+		} else {
+			user, err = n.server.store.Authenticate(n.pendingEmail, args[2])
+		}
 		if err != nil {
 			n.send("911", trid)
 			return false
 		}
-		n.user = user
-		n.pendingEmail = ""
-		closeSupersededNotifications(n.server.hub.replaceNotification(n))
-		n.registered = true
-		if n.dialect >= 6 {
-			n.send("USR", trid, "OK", user.Email, user.DisplayName, "1")
-		} else {
-			n.send("USR", trid, "OK", user.Email, user.DisplayName)
-		}
-		n.sendProfile()
-		return true
+		return n.completeLogin(trid, user)
 	default:
 		n.send("911", trid)
 		return false
 	}
+}
+
+func passportTicket(text string) string {
+	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '&' }) {
+		if strings.HasPrefix(part, "t=") {
+			return part[2:]
+		}
+	}
+	return text
+}
+
+func (n *notificationSession) completeLogin(trid string, user *User) bool {
+	n.user = user
+	n.pendingEmail = ""
+	closeSupersededNotifications(n.server.hub.replaceNotification(n))
+	n.registered = true
+	response := []string{trid, "OK", user.Email}
+	if n.dialect < 10 {
+		response = append(response, user.DisplayName)
+	}
+	if n.dialect >= 6 {
+		response = append(response, "1")
+	}
+	if n.dialect >= 8 {
+		response = append(response, "0")
+	}
+	n.send("USR", response...)
+	n.sendProfile()
+	return true
 }
 
 func (n *notificationSession) sendProfile() {
@@ -365,6 +437,8 @@ func (n *notificationSession) sendProfile() {
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL string) {
 	switch {
+	case dialect >= 8:
+		return "6.2.0205", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/6.2/win98me/en-us/mmssetup.exe"
 	case dialect >= 7:
 		return "4.6.0083", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/4.6/win98me/en-us/mmssetup.exe"
 	case dialect >= 5:
@@ -398,6 +472,11 @@ func randomChallenge() (string, error) {
 
 var msnp6ChallengeKeys = map[string]string{
 	"msmsgs@msnmsgr.com": "Q1P7W2E4J9R8U3S5",
+	"PROD0038W!61ZTF9":   "VT6PX?UQTM4WM%YR",
+	"PROD0058#7IL2{QD":   "QHDCY@7R1TB6W?5B",
+	"PROD0061VRRZH@4F":   "JXQ6J@TUOGYV@N0M",
+	"PROD00504RLUG%WL":   "I2EBK%PYNLZL5_J4",
+	"PROD0076ENE8*@AW":   "CEQJ8}OE0!WTSWII",
 }
 
 func (n *notificationSession) handleQRY(trid, publicKey string, payload []byte) bool {
@@ -422,6 +501,10 @@ func (n *notificationSession) handleSYN(trid string) {
 		return
 	}
 	n.user = user
+	if n.dialect >= 8 {
+		n.sendMSNP8Sync(trid, user)
+		return
+	}
 	n.send("SYN", trid, fmt.Sprint(user.Revision))
 	n.send("GTC", trid, fmt.Sprint(user.Revision), user.GTC)
 	n.send("BLP", trid, fmt.Sprint(user.Revision), user.BLP)
@@ -433,6 +516,78 @@ func (n *notificationSession) handleSYN(trid string) {
 	}
 	for _, list := range []string{"FL", "AL", "BL", "RL"} {
 		n.sendList(trid, list)
+	}
+}
+
+func contactListMask(contact Contact) int {
+	mask := 0
+	if contact.Forward {
+		mask |= 1
+	}
+	if contact.Allow {
+		mask |= 2
+	}
+	if contact.Block {
+		mask |= 4
+	}
+	if contact.Reverse {
+		mask |= 8
+	}
+	return mask
+}
+
+func (n *notificationSession) sendMSNP8Sync(trid string, user *User) {
+	contacts, err := n.server.store.CombinedContacts(user.Email)
+	if err != nil {
+		return
+	}
+	groups, err := n.server.store.Groups(user.Email)
+	if err != nil {
+		return
+	}
+	n.send("SYN", trid, fmt.Sprint(user.Revision), fmt.Sprint(len(contacts)), fmt.Sprint(len(groups)))
+	n.send("GTC", user.GTC)
+	n.send("BLP", user.BLP)
+	properties, err := n.server.store.UserProperties(user.Email)
+	if err == nil {
+		for _, key := range []string{"PHH", "PHW", "PHM", "MOB", "MBE"} {
+			if value := properties[key]; value != "" {
+				n.send("PRP", key, value)
+			}
+		}
+	}
+	for _, group := range groups {
+		n.send("LSG", fmt.Sprint(group.ID), group.Name, fmt.Sprint(group.Order))
+	}
+	for _, contact := range contacts {
+		displayName := contact.DisplayName
+		if displayName == "" {
+			displayName = contact.Email
+		}
+		lstArgs := []string{contact.Email, displayName, fmt.Sprint(contactListMask(contact))}
+		if contact.Forward {
+			lstArgs = append(lstArgs, n.contactGroupList(contact.Email))
+		}
+		n.send("LST", lstArgs...)
+		if contact.Forward {
+			n.sendMSNP8ContactProperties(contact.Email)
+		}
+	}
+}
+
+func (n *notificationSession) sendMSNP8ContactProperties(email string) {
+	allowed, err := n.server.store.AllowsContact(email, n.user.Email)
+	if err != nil || !allowed {
+		return
+	}
+	properties, err := n.server.store.UserProperties(email)
+	if err != nil {
+		return
+	}
+	for _, key := range []string{"PHH", "PHM", "PHW", "MOB"} {
+		if value := properties[key]; value != "" {
+			n.send("BPR", key, value)
+		}
 	}
 }
 

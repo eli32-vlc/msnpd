@@ -132,18 +132,45 @@ func visibleStatus(status string) bool {
 }
 
 func (h *hub) presence(email string) (string, bool) {
+	status, _, online := h.presenceSession(email)
+	return status, online
+}
+
+func (h *hub) presenceSession(email string) (string, *notificationSession, bool) {
 	sessions := h.notificationSessions(email)
 	for _, ns := range sessions {
 		if status := ns.currentStatus(); visibleStatus(status) {
-			return status, true
+			return status, ns, true
 		}
 	}
-	return "FLN", false
+	return "FLN", nil, false
+}
+
+func appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
+	if viewerDialect < 8 {
+		return args
+	}
+	capabilities := "0"
+	msnobj := "<msnobj/>"
+	if observed != nil {
+		_, observedCapabilities, observedMSNObj := observed.presenceDetails()
+		if observedCapabilities != "" {
+			capabilities = observedCapabilities
+		}
+		if observedMSNObj != "" {
+			msnobj = observedMSNObj
+		}
+	}
+	args = append(args, capabilities)
+	if viewerDialect >= 9 {
+		args = append(args, msnobj)
+	}
+	return args
 }
 
 func (h *hub) broadcastPresence(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
-	status, online := h.presence(changedEmail)
+	status, observed, online := h.presenceSession(changedEmail)
 	if !online {
 		status = "FLN"
 	}
@@ -164,7 +191,8 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		if allowed && visibleStatus(status) {
-			viewer.send("NLN", status, changedUser.Email, changedUser.DisplayName)
+			args := []string{status, changedUser.Email, changedUser.DisplayName}
+			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
 			viewer.send("FLN", changedUser.Email)
 		}
@@ -235,7 +263,7 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	if err != nil || !allowed {
 		return
 	}
-	status, online := h.presence(email)
+	status, observed, online := h.presenceSession(email)
 	if !online {
 		return
 	}
@@ -243,7 +271,8 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	if err != nil {
 		return
 	}
-	ns.send("ILN", trid, status, contactUser.Email, contactUser.DisplayName)
+	args := []string{trid, status, contactUser.Email, contactUser.DisplayName}
+	ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
 }
 
 func randomToken() (string, error) {

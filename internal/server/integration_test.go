@@ -3,7 +3,9 @@ package server
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -78,6 +80,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	cfg.DispatchAddr = freeAddress(t)
 	cfg.NotificationAddr = freeAddress(t)
 	cfg.SwitchboardAddr = freeAddress(t)
+	cfg.HTTPAuthAddr = freeAddress(t)
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
@@ -89,7 +92,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	go func() {
 		_ = New(cfg, store).Run(ctx)
 	}()
-	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr} {
+	for _, address := range []string{cfg.DispatchAddr, cfg.NotificationAddr, cfg.SwitchboardAddr, cfg.HTTPAuthAddr} {
 		waitForListener(t, address)
 	}
 	return cfg, store
@@ -145,6 +148,89 @@ func loginMSNP(t *testing.T, cfg Config, store *Store, version, email, password 
 	notification.send("USR", "4", "MD5", "S", LegacyMD5(user.Salt, password))
 	notification.expect("USR")
 	return notification
+}
+
+func passportLoginToken(t *testing.T, cfg Config, email, password string) string {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/login", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Passport1.4 sign-in="+email+",pwd="+password)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("passport login status %d", resp.StatusCode)
+	}
+	info := resp.Header.Get("Authentication-Info")
+	prefix := "Passport1.4 da-status=success,from-PP='"
+	if !strings.HasPrefix(info, prefix) || !strings.HasSuffix(info, "'") {
+		t.Fatalf("unexpected Authentication-Info %q", info)
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(info, prefix), "'")
+}
+
+func loginMSNPTWN(t *testing.T, cfg Config, version, email, password string) *testClient {
+	t.Helper()
+	token := passportLoginToken(t, cfg, email, password)
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", version, "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "6.2.0205", "msnmsgr")
+	dispatch.expect("CVR")
+	dispatch.send("USR", "3", "TWN", "I", email)
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) < 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected dispatch XFR args %#v", xfr.Args)
+	}
+	dispatch.conn.Close()
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", version, "CVR0")
+	notification.expect("VER")
+	notification.send("USR", "2", "TWN", "I", email)
+	challenge := notification.expect("USR")
+	if len(challenge.Args) < 4 || challenge.Args[1] != "TWN" || challenge.Args[2] != "S" {
+		t.Fatalf("unexpected TWN challenge %#v", challenge.Args)
+	}
+	notification.send("USR", "3", "TWN", "S", "t="+token)
+	ok := notification.expect("USR")
+	if len(ok.Args) < 6 || ok.Args[1] != "OK" || ok.Args[5] != "0" {
+		t.Fatalf("unexpected MSNP8 login response %#v", ok.Args)
+	}
+	return notification
+}
+
+func TestMSNP8PassportLoginAndCapabilities(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP8", "bob@example.com", "secret")
+	bob.send("CHG", "4", "NLN", "42")
+	chg := bob.expect("CHG")
+	if len(chg.Args) < 3 || chg.Args[2] != "42" {
+		t.Fatalf("unexpected MSNP8 CHG args %#v", chg.Args)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP8", "alice@example.com", "secret")
+	alice.send("ADD", "4", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	alice.send("CHG", "5", "NLN", "42")
+	alice.expect("CHG")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 5 || iln.Args[1] != "NLN" || iln.Args[2] != "bob@example.com" || iln.Args[4] != "42" {
+		t.Fatalf("unexpected MSNP8 ILN args %#v", iln.Args)
+	}
 }
 
 func TestMSNP2EndToEndMessaging(t *testing.T) {
@@ -479,5 +565,114 @@ func TestForwardListSyncOmitsBlockedContactProperties(t *testing.T) {
 	}
 	if next.Command != "LST" {
 		t.Fatalf("unexpected frame after FL sync: %s %#v", next.Command, next.Args)
+	}
+}
+
+func TestMSNP9PresenceIncludesMSNObject(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	object := `<msnobj Creator="bob@example.com"/>`
+
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	bob.send("CHG", "4", "NLN", "42", object)
+	chg := bob.expect("CHG")
+	if len(chg.Args) < 4 || chg.Args[3] != object {
+		t.Fatalf("unexpected MSNP9 CHG args %#v", chg.Args)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP9", "alice@example.com", "secret")
+	alice.send("ADD", "4", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	alice.send("CHG", "5", "NLN", "42", "<msnobj/>")
+	alice.expect("CHG")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 6 || iln.Args[4] != "42" || iln.Args[5] != object {
+		t.Fatalf("unexpected MSNP9 ILN args %#v", iln.Args)
+	}
+}
+
+func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "dave@example.com", "Dave"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "erin@example.com", "Erin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserProperty("dave@example.com", "PHH", "1 (555) 3333"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserProperty("bob@example.com", "PHH", "1 (222) 3333"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP8", "alice@example.com", "secret")
+	alice.send("SYN", "4", "0")
+	syn := alice.expect("SYN")
+	if len(syn.Args) < 4 || syn.Args[2] != "4" || syn.Args[3] != "2" {
+		t.Fatalf("unexpected MSNP8 SYN args %#v", syn.Args)
+	}
+	gtc := alice.expect("GTC")
+	if len(gtc.Args) != 1 || gtc.Args[0] != "A" {
+		t.Fatalf("unexpected MSNP8 GTC args %#v", gtc.Args)
+	}
+	defaultGroup := alice.expect("LSG")
+	if len(defaultGroup.Args) < 3 || defaultGroup.Args[0] != "0" || defaultGroup.Args[1] != "Other Contacts" {
+		t.Fatalf("unexpected MSNP8 LSG args %#v", defaultGroup.Args)
+	}
+	bobEntry := alice.expect("LST")
+	if len(bobEntry.Args) < 4 || bobEntry.Args[0] != "bob@example.com" || bobEntry.Args[2] != "1" || bobEntry.Args[3] != fmt.Sprint(group.ID) {
+		t.Fatalf("unexpected MSNP8 forward LST args %#v", bobEntry.Args)
+	}
+	bpr := alice.expect("BPR")
+	if len(bpr.Args) < 2 || bpr.Args[0] != "PHH" || bpr.Args[1] != "1 (222) 3333" {
+		t.Fatalf("unexpected MSNP8 BPR args %#v", bpr.Args)
+	}
+	carolEntry := alice.expect("LST")
+	if len(carolEntry.Args) != 3 || carolEntry.Args[0] != "carol@example.com" || carolEntry.Args[2] != "8" {
+		t.Fatalf("unexpected MSNP8 reverse LST args %#v", carolEntry.Args)
+	}
+	daveEntry := alice.expect("LST")
+	if len(daveEntry.Args) != 3 || daveEntry.Args[0] != "dave@example.com" || daveEntry.Args[2] != "2" {
+		t.Fatalf("unexpected MSNP8 allow-only LST args %#v", daveEntry.Args)
+	}
+	alice.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	next, err := msnp.ReadMessage(alice.r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.Command == "BPR" {
+		t.Fatalf("allow-only contact property leaked in BPR args %#v", next.Args)
+	}
+	if next.Command != "LST" || len(next.Args) == 0 || next.Args[0] != "erin@example.com" {
+		t.Fatalf("unexpected frame after allow-only sync: %s %#v", next.Command, next.Args)
 	}
 }
