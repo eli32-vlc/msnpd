@@ -416,10 +416,14 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, errors.New("unsupported list")
 	}
 
+	updateClause := column + ` = excluded.` + column
+	if column == "forward" {
+		updateClause += `, display_name = excluded.display_name`
+	}
 	_, err = tx.Exec(
 		`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block)
 		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, contact_email) DO UPDATE SET `+column+` = excluded.`+column+`, display_name = excluded.display_name`,
+		 ON CONFLICT(user_id, contact_email) DO UPDATE SET `+updateClause,
 		owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block),
 	)
 	if err != nil {
