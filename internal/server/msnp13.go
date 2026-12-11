@@ -291,31 +291,37 @@ func reverseMembershipPayload(email string) string {
 }
 
 func (n *notificationSession) handleUUN(trid, target, notificationType string, payload []byte) {
-	target = NormalizeEmail(strings.SplitN(target, ";", 2)[0])
-	if !ValidEmail(target) {
+	targetEmail, targetGUID, ok := splitEndpointAddress(target)
+	if !ok {
 		return
 	}
 	typeNumber, err := strconv.Atoi(notificationType)
 	if err != nil || typeNumber < 1 || typeNumber > 12 {
 		return
 	}
-	sessions := n.server.hub.notificationSessions(target)
+	sessions := n.server.hub.notificationSessions(targetEmail)
 	online := false
 	for _, session := range sessions {
-		if visibleStatus(session.currentStatus()) {
+		if visibleStatus(session.currentStatus()) && (targetGUID == "" || session.machineGUID == targetGUID) {
 			online = true
 			break
 		}
 	}
-	allowed, allowErr := n.server.store.AllowsContact(target, n.user.Email)
+	allowed, allowErr := n.server.store.AllowsContact(targetEmail, n.user.Email)
 	if !online || allowErr != nil || !allowed {
 		n.send("217", trid)
 		return
 	}
 	delivered := false
 	for _, session := range sessions {
-		if session.dialect >= 13 {
-			session.sendPayload("UBN", []string{n.user.Email, notificationType}, payload)
+		if session.dialect < 13 || (targetGUID != "" && session.machineGUID != targetGUID) {
+			continue
+		}
+		source := n.user.Email
+		if targetGUID != "" && n.machineGUID != "" && session.dialect >= 16 {
+			source = endpointAddress(n.user.Email, n.machineGUID)
+		}
+		if err := session.sendPayload("UBN", []string{source, notificationType}, payload); err == nil {
 			delivered = true
 		}
 	}

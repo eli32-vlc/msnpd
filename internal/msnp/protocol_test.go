@@ -139,3 +139,25 @@ func TestQRYPayloadOnlyWhenLengthPresent(t *testing.T) {
 		t.Fatalf("unexpected QRY request %#v payload %q", request.Args, request.Payload)
 	}
 }
+
+func TestReadVASResponseWithoutPayload(t *testing.T) {
+	msg, err := ReadMessage(bufio.NewReader(strings.NewReader("VAS 4\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 1 || len(msg.Payload) != 0 {
+		t.Fatalf("unexpected VAS response %#v payload %q", msg.Args, msg.Payload)
+	}
+}
+
+func TestReadVASRequestWithPayload(t *testing.T) {
+	payload := []byte("<x></x>")
+	raw := append([]byte("VAS 4 user@example.com 1 0 7\r\n"), payload...)
+	msg, err := ReadMessage(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 4 || string(msg.Payload) != string(payload) {
+		t.Fatalf("unexpected VAS request %#v payload %q", msg.Args, msg.Payload)
+	}
+}

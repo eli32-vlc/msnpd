@@ -25,22 +25,31 @@ var validStatuses = map[string]bool{
 }
 
 type notificationSession struct {
-	server       *Server
-	conn         *wireConn
-	dialect      int
-	user         *User
-	pendingEmail string
-	registered   bool
-	challenge    string
-	rpsChallenge string
-	authToken    string
+	server            *Server
+	conn              *wireConn
+	dialect           int
+	user              *User
+	pendingEmail      string
+	registered        bool
+	challenge         string
+	rpsChallenge      string
+	authToken         string
+	machineGUID       string
+	notificationOrder uint64
 
-	statusMu     sync.RWMutex
-	status       string
-	capabilities string
-	msnobj       string
-	uux          []byte
-	uuxPending   bool
+	statusMu              sync.RWMutex
+	status                string
+	capabilities          string
+	msnobj                string
+	endpointCapabilities  string
+	endpointName          string
+	endpointNameSet       bool
+	endpointIdle          bool
+	endpointIdleSet       bool
+	endpointClientType    string
+	endpointClientTypeSet bool
+	endpointState         string
+	endpointStateSet      bool
 }
 
 func (n *notificationSession) setStatus(status string) {
@@ -51,6 +60,9 @@ func (n *notificationSession) setPresence(status, capabilities, msnobj string) {
 	n.statusMu.Lock()
 	n.status = status
 	n.capabilities = capabilities
+	if strings.Contains(capabilities, ":") {
+		n.endpointCapabilities = capabilities
+	}
 	n.msnobj = msnobj
 	n.statusMu.Unlock()
 }
@@ -93,10 +105,12 @@ func (n *notificationSession) send(command string, args ...string) {
 	}
 }
 
-func (n *notificationSession) sendPayload(command string, args []string, payload []byte) {
+func (n *notificationSession) sendPayload(command string, args []string, payload []byte) error {
 	if err := n.conn.sendPayload(command, args, payload); err != nil {
 		n.conn.close()
+		return err
 	}
+	return nil
 }
 
 func (n *notificationSession) handleMessage(command string, args []string, payload []byte) bool {
@@ -129,8 +143,8 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("INF", trid, "MD5")
 
 	case "CVR":
-		latest, minimum, downloadURL := clientVersionInfo(n.dialect)
-		n.send("CVR", trid, latest, latest, minimum, downloadURL, "http://messenger.msn.com/")
+		latest, minimum, downloadURL, infoURL := clientVersionInfo(n.dialect)
+		n.send("CVR", trid, latest, latest, minimum, downloadURL, infoURL)
 
 	case "USR":
 		return n.handleUSR(trid, args[1:])
@@ -311,7 +325,12 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 				return false
 			}
 			capabilities = args[2]
-			if _, err := strconv.ParseUint(capabilities, 10, 32); err != nil {
+			if n.dialect >= 16 {
+				if !validCapabilities(capabilities) {
+					return false
+				}
+				capabilities = normalizeCapabilities(capabilities)
+			} else if _, err := strconv.ParseUint(capabilities, 10, 32); err != nil {
 				return false
 			}
 		}
@@ -382,6 +401,12 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			return false
 		}
 		return n.handleFQY(trid, payload)
+
+	case "VAS":
+		if n.user == nil || n.dialect < 16 || len(args) < 4 {
+			return false
+		}
+		return n.handleVAS(trid, args[1], args[2], args[3], payload)
 
 	case "UUM":
 		if n.user == nil || n.dialect < 14 || len(args) < 4 {
@@ -495,6 +520,15 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			if err == nil && (len(args) < 4 || challenge == "" || binarySecret == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
 				err = errors.New("invalid RPS response")
 			}
+			if err == nil && n.dialect >= 16 {
+				if len(args) < 5 {
+					err = errors.New("missing endpoint ID")
+				} else if machineGUID, ok := normalizeMachineGUID(args[4]); !ok {
+					err = errors.New("invalid endpoint ID")
+				} else {
+					n.machineGUID = machineGUID
+				}
+			}
 			if err == nil {
 				n.authToken = ticket
 			}
@@ -524,7 +558,11 @@ func passportTicket(text string) string {
 func (n *notificationSession) completeLogin(trid string, user *User) bool {
 	n.user = user
 	n.pendingEmail = ""
-	closeSupersededNotifications(n.server.hub.replaceNotification(n))
+	if n.dialect >= 16 && n.machineGUID != "" {
+		closeSupersededNotifications(n.server.hub.registerMPOPNotification(n))
+	} else {
+		closeSupersededNotifications(n.server.hub.replaceNotification(n))
+	}
 	n.registered = true
 	response := []string{trid, "OK", user.Email}
 	if n.dialect < 10 {
@@ -541,6 +579,9 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 		n.send("SBS", "0", "null")
 	}
 	n.sendProfile()
+	if n.dialect >= 16 {
+		n.sendPayload("UBX", ubxArgs(user.Email, n.dialect), []byte{})
+	}
 	return true
 }
 
@@ -558,32 +599,34 @@ func (n *notificationSession) sendProfile() {
 		mspAuth = n.authToken + mspAuthTicketSuffix
 	}
 	payload := []byte(fmt.Sprintf(
-		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: 0\r\n%s\r\n",
-		time.Now().Unix(), n.user.ID, mspAuth, abchMigrated, nickname,
+		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: %d\r\n%s\r\n",
+		time.Now().Unix(), n.user.ID, mspAuth, abchMigrated, mpopEnabled(n.dialect), nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }
 
-func clientVersionInfo(dialect int) (latest, minimum, downloadURL string) {
+func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {
 	switch {
+	case dialect >= 16:
+		return "8.5.1302", "8.1.0178", "http://msgr.dlservice.microsoft.com/download/5/6/4/5646481F-33EF-4B08-AF00-4904F7677B89/EN/Install_WLMessenger.exe", "http://get.live.com"
 	case dialect >= 15:
-		return "8.1.0178", "7.0.0777", "http://download.microsoft.com/download/1/a/4/1a4feb1a-18e0-423a-b898-f697402e4f7f/Install_Messenger.exe"
+		return "8.1.0178", "7.0.0777", "http://download.microsoft.com/download/1/a/4/1a4feb1a-18e0-423a-b898-f697402e4f7f/Install_Messenger.exe", "http://messenger.msn.com/"
 	case dialect >= 13:
-		return "8.0.0812", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/9/a/f/9af04d2e-d539-4d98-9216-a598505a1ffd/Install_Messenger.exe"
+		return "8.0.0812", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/9/a/f/9af04d2e-d539-4d98-9216-a598505a1ffd/Install_Messenger.exe", "http://messenger.msn.com/"
 	case dialect >= 12:
-		return "7.5.0324", "6.2.0208", "http://msgr.dlservice.microsoft.com/download/5/a/8/5a892c0f-5b87-4767-8927-6fe5d8cfc582/Install_MSN_Messenger.exe"
+		return "7.5.0324", "6.2.0208", "http://msgr.dlservice.microsoft.com/download/5/a/8/5a892c0f-5b87-4767-8927-6fe5d8cfc582/Install_MSN_Messenger.exe", "http://messenger.msn.com/"
 	case dialect >= 11:
-		return "7.0.0816", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/4/b/c/4bc83bb2-18dd-486f-943f-332a9b3e01dc/Install_MSN_Messenger_DL.exe"
+		return "7.0.0816", "7.0.0777", "http://msgr.dlservice.microsoft.com/download/4/b/c/4bc83bb2-18dd-486f-943f-332a9b3e01dc/Install_MSN_Messenger_DL.exe", "http://messenger.msn.com/"
 	case dialect >= 10:
-		return "6.1.0211", "6.1.0155", "http://download.microsoft.com/download/C/0/6/C06E33C7-E22D-4A06-A4BE-ED0E2F9BF5B9/SetupDl.exe"
+		return "6.1.0211", "6.1.0155", "http://download.microsoft.com/download/C/0/6/C06E33C7-E22D-4A06-A4BE-ED0E2F9BF5B9/SetupDl.exe", "http://messenger.msn.com/"
 	case dialect >= 8:
-		return "6.2.0205", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/6.2/win98me/en-us/mmssetup.exe"
+		return "6.2.0205", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/6.2/win98me/en-us/mmssetup.exe", "http://messenger.msn.com/"
 	case dialect >= 7:
-		return "4.6.0083", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/4.6/win98me/en-us/mmssetup.exe"
+		return "4.6.0083", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/4.6/win98me/en-us/mmssetup.exe", "http://messenger.msn.com/"
 	case dialect >= 5:
-		return "3.6.0039", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/3.0/Win98me/EN-US/mmssetup.exe"
+		return "3.6.0039", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/3.0/Win98me/EN-US/mmssetup.exe", "http://messenger.msn.com/"
 	default:
-		return "2.2.1053", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/2.0/Win98/EN-US/mmssetup.exe"
+		return "2.2.1053", "1.0.0863", "http://download.microsoft.com/download/msnmessenger/install/2.0/Win98/EN-US/mmssetup.exe", "http://messenger.msn.com/"
 	}
 }
 
@@ -630,6 +673,7 @@ var msnp6ChallengeKeys = map[string]string{
 	"PROD0112J1LW7%NB":    "RH96F{PHI8PPX_TJ",
 	"PROD0113H11T8$X_":    "RG@XY*28Q5QHS%Q5",
 	"PROD0114ES4Z%Q5W":    "PK}_A_0N_K%O?A9S",
+	"PROD0116PE?TSI1_":    "EXFK#_48PJR82_3G",
 	"PROD0118R6%2WYOS":    "YIXPX@5I2P0UT*LK",
 	"PROD0119GSJUC$18":    "ILTXC!4IXB5FB*PX",
 }

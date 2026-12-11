@@ -7,10 +7,12 @@ import (
 )
 
 type switchboardSession struct {
-	server *Server
-	conn   *wireConn
-	user   *User
-	chat   *chat
+	server      *Server
+	conn        *wireConn
+	user        *User
+	chat        *chat
+	machineGUID string
+	joinOrder   uint64
 }
 
 func (s *Server) serveSwitchboard(c *wireConn) {
@@ -57,7 +59,10 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		if s.chat != nil || len(args) < 3 {
 			return false
 		}
-		email := NormalizeEmail(args[1])
+		email, machineGUID, validEndpoint := splitEndpointAddress(args[1])
+		if !validEndpoint {
+			return false
+		}
 		token := args[2]
 		sessionID, ok := tokenSessionID(token)
 		if !ok {
@@ -70,12 +75,18 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		user, err := s.server.store.GetUser(email)
-		if err != nil {
+		if err != nil || !s.server.hub.validNotificationEndpoint(email, machineGUID) {
+			chat.cancelJoin()
+			s.send("911", trid)
+			return false
+		}
+		if machineGUID != "" && chat.hasEndpoint(email, machineGUID) {
 			chat.cancelJoin()
 			s.send("911", trid)
 			return false
 		}
 		s.user = user
+		s.machineGUID = machineGUID
 		s.chat = chat
 		chat.join(s)
 		s.send("USR", trid, "OK", user.Email, user.DisplayName)
@@ -85,7 +96,10 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		if s.chat != nil || len(args) < 4 {
 			return false
 		}
-		email := NormalizeEmail(args[1])
+		email, machineGUID, validEndpoint := splitEndpointAddress(args[1])
+		if !validEndpoint {
+			return false
+		}
 		token := args[2]
 		sessionID, err := strconv.ParseUint(args[3], 10, 64)
 		if err != nil {
@@ -97,31 +111,62 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		user, err := s.server.store.GetUser(email)
-		if err != nil {
+		if err != nil || !s.server.hub.validNotificationEndpoint(email, machineGUID) {
+			chat.cancelJoin()
+			s.send("911", trid)
+			return false
+		}
+		if machineGUID != "" && chat.hasEndpoint(email, machineGUID) {
 			chat.cancelJoin()
 			s.send("911", trid)
 			return false
 		}
 		s.user = user
+		s.machineGUID = machineGUID
 		s.chat = chat
 		roster := chat.roster(s)
 		chat.join(s)
-		viewerDialect := s.server.hub.notificationDialect(user.Email)
-		for i, participant := range roster {
-			args := []string{trid, fmt.Sprint(i + 1), fmt.Sprint(len(roster)), participant.user.Email, participant.user.DisplayName}
+		viewerDialect := s.server.hub.notificationDialectForEndpoint(user.Email, machineGUID)
+		rosterEntries := expandSwitchboardRoster(roster, viewerDialect)
+		for i, entry := range rosterEntries {
+			participant := entry.participant
+			participantAddress := participant.user.Email
+			if entry.endpoint && viewerDialect >= 16 {
+				participantAddress = endpointAddress(participant.user.Email, participant.machineGUID)
+			}
+			args := []string{trid, fmt.Sprint(i + 1), fmt.Sprint(len(rosterEntries)), participantAddress, participant.user.DisplayName}
 			if viewerDialect >= 12 {
-				args = append(args, s.server.hub.switchboardCapabilities(participant.user.Email))
+				args = append(args, s.server.hub.switchboardCapabilitiesForEndpoint(participant.user.Email, participant.machineGUID, viewerDialect))
 			}
 			s.send("IRO", args...)
 		}
 		s.send("ANS", trid, "OK")
+		firstPop := true
 		for _, participant := range roster {
-			args := []string{user.Email, user.DisplayName}
-			participantDialect := s.server.hub.notificationDialect(participant.user.Email)
-			if participantDialect >= 12 {
-				args = append(args, s.server.hub.switchboardCapabilities(user.Email))
+			if strings.EqualFold(participant.user.Email, user.Email) {
+				firstPop = false
+				break
 			}
-			participant.send("JOI", args...)
+		}
+		for _, participant := range roster {
+			participantDialect := s.server.hub.notificationDialectForEndpoint(participant.user.Email, participant.machineGUID)
+			capabilities := ""
+			if participantDialect >= 12 {
+				capabilities = s.server.hub.switchboardCapabilitiesForEndpoint(user.Email, machineGUID, participantDialect)
+			}
+			sendJoin := func(address string) {
+				args := []string{address, user.DisplayName}
+				if participantDialect >= 12 {
+					args = append(args, capabilities)
+				}
+				participant.send("JOI", args...)
+			}
+			if participantDialect >= 16 && machineGUID != "" {
+				sendJoin(endpointAddress(user.Email, machineGUID))
+			}
+			if participantDialect < 16 || machineGUID == "" || firstPop {
+				sendJoin(user.Email)
+			}
 		}
 		return true
 
@@ -145,6 +190,55 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 	return true
 }
 
+type switchboardRosterEntry struct {
+	participant *switchboardSession
+	endpoint    bool
+}
+
+func expandSwitchboardRoster(roster []*switchboardSession, viewerDialect int) []switchboardRosterEntry {
+	if viewerDialect < 16 {
+		out := make([]switchboardRosterEntry, 0, len(roster))
+		for _, participant := range roster {
+			out = append(out, switchboardRosterEntry{participant: participant})
+		}
+		return out
+	}
+	type userRoster struct {
+		endpoints []*switchboardSession
+		legacy    []*switchboardSession
+	}
+	users := make(map[string]*userRoster)
+	order := make([]string, 0, len(roster))
+	for _, participant := range roster {
+		email := NormalizeEmail(participant.user.Email)
+		entry := users[email]
+		if entry == nil {
+			entry = &userRoster{}
+			users[email] = entry
+			order = append(order, email)
+		}
+		if participant.machineGUID != "" {
+			entry.endpoints = append(entry.endpoints, participant)
+		} else {
+			entry.legacy = append(entry.legacy, participant)
+		}
+	}
+	out := make([]switchboardRosterEntry, 0, len(roster)+len(order))
+	for _, email := range order {
+		entry := users[email]
+		for _, participant := range entry.endpoints {
+			out = append(out, switchboardRosterEntry{participant: participant, endpoint: true})
+		}
+		for _, participant := range entry.legacy {
+			out = append(out, switchboardRosterEntry{participant: participant})
+		}
+		if len(entry.endpoints) > 0 {
+			out = append(out, switchboardRosterEntry{participant: entry.endpoints[0]})
+		}
+	}
+	return out
+}
+
 func tokenSessionID(token string) (uint64, bool) {
 	prefix, _, ok := strings.Cut(token, ".")
 	if !ok {
@@ -164,9 +258,18 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		s.send("217", trid)
 		return
 	}
-	if strings.EqualFold(invitee.Email, s.user.Email) {
+	selfInvite := strings.EqualFold(invitee.Email, s.user.Email)
+	if selfInvite && s.server.hub.notificationDialectForEndpoint(s.user.Email, s.machineGUID) < 16 {
 		s.send("215", trid)
 		return
+	}
+	if !selfInvite {
+		for _, participant := range s.chat.roster(nil) {
+			if strings.EqualFold(participant.user.Email, invitee.Email) {
+				s.send("215", trid)
+				return
+			}
+		}
 	}
 	if _, online := s.server.hub.presence(invitee.Email); !online {
 		s.send("217", trid)
@@ -178,15 +281,26 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		return
 	}
 
-	token, err := s.server.hub.createInvite(s.chat, invitee.Email)
-	if err != nil {
-		s.send("500", trid)
-		return
-	}
+	recipients := make([]*notificationSession, 0, 1)
 	for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
+		if selfInvite && ns.machineGUID == s.machineGUID {
+			continue
+		}
+		recipients = append(recipients, ns)
+	}
+	tokens := make([]string, 0, len(recipients))
+	for range recipients {
+		token, err := s.server.hub.createInvite(s.chat, invitee.Email)
+		if err != nil {
+			s.send("500", trid)
+			return
+		}
+		tokens = append(tokens, token)
+	}
+	for i, ns := range recipients {
 		rngArgs := []string{
 			fmt.Sprint(s.chat.id), publicAddress(s.server.cfg.PublicHost, s.server.cfg.SwitchboardAddr),
-			"CKI", token, s.user.Email, s.user.DisplayName,
+			"CKI", tokens[i], s.user.Email, s.user.DisplayName,
 		}
 		if ns.dialect >= 13 {
 			rngArgs = append(rngArgs, "U", "messenger.msn.com")
@@ -197,6 +311,13 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		ns.send("RNG", rngArgs...)
 	}
 	s.send("CAL", trid, "RINGING", fmt.Sprint(s.chat.id))
+	if selfInvite {
+		dialect := s.server.hub.notificationDialectForEndpoint(s.user.Email, s.machineGUID)
+		if dialect >= 16 {
+			args := []string{s.user.Email, s.user.DisplayName, s.server.hub.switchboardCapabilitiesForEndpoint(s.user.Email, s.machineGUID, dialect)}
+			s.send("JOI", args...)
+		}
+	}
 }
 
 func (s *switchboardSession) handleMsg(trid, ackType string, payload []byte) {
