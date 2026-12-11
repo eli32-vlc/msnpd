@@ -60,17 +60,11 @@ func newHub(store *Store) *hub {
 }
 
 func (h *hub) removeNotification(ns *notificationSession) {
-	h.mu.Lock()
 	email := NormalizeEmail(ns.user.Email)
-	stillOnline := false
+	beforeStatus, beforeSession, _ := h.presenceSession(email)
+	h.mu.Lock()
 	if sessions := h.notifications[email]; sessions != nil {
 		delete(sessions, ns)
-		for remaining := range sessions {
-			if visibleStatus(remaining.currentStatus()) {
-				stillOnline = true
-				break
-			}
-		}
 		if len(sessions) == 0 {
 			delete(h.notifications, email)
 			delete(h.userUUX, email)
@@ -78,7 +72,8 @@ func (h *hub) removeNotification(ns *notificationSession) {
 		}
 	}
 	h.mu.Unlock()
-	if !stillOnline {
+	afterStatus, afterSession, afterOnline := h.presenceSession(email)
+	if !afterOnline || beforeSession != afterSession || beforeStatus != afterStatus {
 		h.broadcastPresence(email)
 	} else {
 		h.broadcastUUX(email)

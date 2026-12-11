@@ -1257,6 +1257,49 @@ func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {
 	}
 }
 
+func TestMSNP16OldestEndpointSignoutRefreshesPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokenAndSecret(t, cfg, "bob@example.com", "secret")
+
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	aliceA.send("CHG", "5", "NLN", "111:1")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer aliceB.conn.Close()
+	aliceB.send("CHG", "5", "BSY", "222:2")
+	aliceB.expect("CHG")
+
+	bob := loginMSNPSSO(t, cfg, "MSNP16", "bob@example.com", bobToken, bobSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "333:3")
+	bob.expect("CHG")
+	iln := bob.expect("ILN")
+	if len(iln.Args) != 7 || iln.Args[1] != "NLN" || iln.Args[5] != "111:1" {
+		t.Fatalf("unexpected initial endpoint presence %#v", iln.Args)
+	}
+
+	aliceA.conn.Close()
+	updated := bob.expect("NLN")
+	if len(updated.Args) != 6 || updated.Args[0] != "BSY" || updated.Args[4] != "222:2" {
+		t.Fatalf("unexpected refreshed endpoint presence %#v", updated.Args)
+	}
+}
+
 func TestMSNP16PartialEndpointLeaveDoesNotBareLegacyParticipant(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
