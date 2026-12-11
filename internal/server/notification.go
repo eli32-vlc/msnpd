@@ -416,19 +416,19 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return n.handleUUM(trid, args[1], args[2], args[3], payload)
 
 	case "PUT":
-		if n.dialect < 18 || len(payload) == 0 {
+		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
 		n.handlePUT(trid, payload)
 
 	case "SDG":
-		if n.dialect < 18 || len(payload) == 0 {
+		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
 		n.handleSDG(trid, payload)
 
 	case "DEL":
-		if len(payload) == 0 {
+		if n.user == nil || len(payload) == 0 {
 			return false
 		}
 		n.handleDEL(trid, payload)
