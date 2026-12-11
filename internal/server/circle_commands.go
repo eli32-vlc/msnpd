@@ -173,7 +173,7 @@ func (n *notificationSession) handleCirclePUT(trid string, payload []byte) {
 		if mediaNode != nil {
 			media = *mediaNode
 		}
-		if len(psm) > 512 || len(media) > 1024 || n.server.store.UpdateCirclePresence(circleID, psm, media, psmNode != nil, mediaNode != nil) != nil {
+		if len(psm) > 512 || len(media) > 1024 || n.server.store.UpdateCirclePresence(circleID, n.user.Email, psm, media, psmNode != nil, mediaNode != nil) != nil {
 			n.send("201", trid)
 			return
 		}

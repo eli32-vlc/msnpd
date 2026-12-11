@@ -461,4 +461,13 @@ func TestStoreCircleInvitations(t *testing.T) {
 	if err != nil || len(circles) != 1 || circles[0].Circle.ID != circle.ID {
 		t.Fatalf("unexpected user circles %#v: %v", circles, err)
 	}
+	if err := store.UpdateCirclePresence(circle.ID, "bob@example.com", "member status", "", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.LeaveCircle(circle.ID, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateCirclePresence(circle.ID, "bob@example.com", "former member", "", true, false); !errors.Is(err, ErrCirclePermissionDenied) {
+		t.Fatalf("former member circle update error %v", err)
+	}
 }

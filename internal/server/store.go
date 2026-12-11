@@ -1797,7 +1797,7 @@ func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking boo
 	return nil
 }
 
-func (s *Store) UpdateCirclePresence(circleID, psm, currentMedia string, updatePSM, updateCurrentMedia bool) error {
+func (s *Store) UpdateCirclePresence(circleID, email, psm, currentMedia string, updatePSM, updateCurrentMedia bool) error {
 	if !updatePSM && !updateCurrentMedia {
 		return nil
 	}
@@ -1814,8 +1814,8 @@ func (s *Store) UpdateCirclePresence(circleID, psm, currentMedia string, updateP
 		query += `current_media = ?`
 		args = append(args, currentMedia)
 	}
-	query += ` WHERE id = ?`
-	args = append(args, normalizeCircleID(circleID))
+	query += ` WHERE id = ? AND EXISTS (SELECT 1 FROM circle_memberships m JOIN users u ON u.id = m.user_id WHERE m.circle_id = circles.id AND u.email = ? AND m.state = ?)`
+	args = append(args, normalizeCircleID(circleID), NormalizeEmail(email), circleStateAccepted)
 	result, err := s.db.Exec(query, args...)
 	if err != nil {
 		return err
@@ -1825,7 +1825,10 @@ func (s *Store) UpdateCirclePresence(circleID, psm, currentMedia string, updateP
 		return err
 	}
 	if affected == 0 {
-		return ErrCircleNotFound
+		if _, err := s.Circle(circleID); err != nil {
+			return err
+		}
+		return ErrCirclePermissionDenied
 	}
 	return nil
 }
