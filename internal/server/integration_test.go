@@ -65,6 +65,16 @@ func (c *testClient) expect(command string) *msnp.Message {
 	return nil
 }
 
+func (c *testClient) expectAny() *msnp.Message {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	msg, err := msnp.ReadMessage(c.r)
+	if err != nil {
+		c.t.Fatalf("waiting for frame: %v", err)
+	}
+	return msg
+}
+
 func freeAddress(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1244,6 +1254,77 @@ func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {
 	bareBYE := aliceSB.expect("BYE")
 	if len(bareBYE.Args) != 1 || bareBYE.Args[0] != "bob@example.com" {
 		t.Fatalf("unexpected bare BYE %#v", bareBYE.Args)
+	}
+}
+
+func TestMSNP16PartialEndpointLeaveDoesNotBareLegacyParticipant(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("carol@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+	carolToken, carolSecret := rstTokenAndSecret(t, cfg, "carol@example.com", "secret")
+	aliceGUIDA := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	aliceGUIDB := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+
+	aliceA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDA)
+	aliceA.send("CHG", "5", "NLN", "2522660900:0")
+	aliceA.expect("CHG")
+	aliceB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", aliceToken, aliceSecret, aliceGUIDB)
+	aliceB.send("CHG", "5", "NLN", "2522660900:0")
+	aliceB.expect("CHG")
+	carol := loginMSNPSSO(t, cfg, "MSNP15", "carol@example.com", carolToken, carolSecret, "")
+	defer carol.conn.Close()
+	carol.send("CHG", "5", "NLN", "1879048192")
+	carol.expect("CHG")
+
+	aliceA.send("XFR", "6", "SB")
+	xfr := aliceA.expect("XFR")
+	aliceASB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceASB.send("USR", "1", "alice@example.com;"+aliceGUIDA, xfr.Args[4])
+	aliceASB.expect("USR")
+	aliceASB.send("CAL", "2", "carol@example.com")
+	aliceASB.expect("CAL")
+	carolRNG := carol.expect("RNG")
+	carolSB := dialTestClient(t, cfg.SwitchboardAddr)
+	carolSB.send("ANS", "1", "carol@example.com", carolRNG.Args[3], carolRNG.Args[0])
+	carolSB.expect("ANS")
+
+	aliceASB.send("CAL", "3", "alice@example.com")
+	aliceASB.expect("CAL")
+	aliceASB.expect("JOI")
+	aliceRNG := aliceB.expect("RNG")
+	aliceBSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceBSB.send("ANS", "1", "alice@example.com;"+aliceGUIDB, aliceRNG.Args[3], aliceRNG.Args[0])
+	aliceBSB.expect("ANS")
+	aliceASB.expect("JOI")
+	carolSB.expect("JOI")
+
+	aliceBSB.conn.Close()
+	endpointBYE := aliceASB.expect("BYE")
+	if len(endpointBYE.Args) != 1 || endpointBYE.Args[0] != "alice@example.com;{bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}" {
+		t.Fatalf("unexpected endpoint departure %#v", endpointBYE.Args)
+	}
+
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nstill here")
+	aliceASB.sendPayload("MSG", []string{"4", "N"}, payload)
+	frame := carolSB.expectAny()
+	if frame.Command != "MSG" {
+		t.Fatalf("legacy participant received %s before remaining endpoint message", frame.Command)
+	}
+
+	aliceASB.conn.Close()
+	bye := carolSB.expect("BYE")
+	if len(bye.Args) != 1 || bye.Args[0] != "alice@example.com" {
+		t.Fatalf("unexpected final bare departure %#v", bye.Args)
 	}
 }
 
