@@ -25,10 +25,12 @@ go build ./cmd/msnp-capture
 
 ```sh
 ./msnpd init
-./msnpd user add -email alice@example.com -password secret -name Alice
-./msnpd user add -email bob@example.com -password secret -name Bob
+./msnpd user add -email alice@example.com -name Alice
+./msnpd user add -email bob@example.com -name Bob
 ./msnpd serve
 ```
+
+The add command prompts for each password without echoing it. For automation, pipe the password with `-password-stdin` instead of placing it in process arguments.
 
 The default listeners are:
 

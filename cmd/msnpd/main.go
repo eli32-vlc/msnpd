@@ -4,12 +4,15 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 
 	"github.com/eli32-vlc/msnpd/internal/server"
+	"golang.org/x/term"
 )
 
 func main() {
@@ -75,12 +78,16 @@ func runUser(args []string) error {
 		configPath := fs.String("config", "config.yaml", "config path")
 		email := fs.String("email", "", "email handle")
 		name := fs.String("name", "", "display name")
-		password := fs.String("password", "", "password")
+		passwordStdin := fs.Bool("password-stdin", false, "read password from standard input")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if *email == "" || *password == "" {
-			return fmt.Errorf("-email and -password are required")
+		if *email == "" {
+			return fmt.Errorf("-email is required")
+		}
+		password, err := readNewPassword(*passwordStdin)
+		if err != nil {
+			return err
 		}
 		cfg, err := server.LoadConfig(*configPath)
 		if err != nil {
@@ -91,7 +98,7 @@ func runUser(args []string) error {
 			return err
 		}
 		defer store.Close()
-		user, err := store.CreateUser(*email, *name, *password)
+		user, err := store.CreateUser(*email, *name, password)
 		if err != nil {
 			return err
 		}
@@ -127,10 +134,47 @@ func runUser(args []string) error {
 	return fmt.Errorf("unknown user subcommand %q", args[0])
 }
 
+func readNewPassword(fromStdin bool) (string, error) {
+	if fromStdin {
+		input, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return "", err
+		}
+		password := strings.TrimSuffix(strings.TrimSuffix(string(input), "\n"), "\r")
+		if password == "" {
+			return "", fmt.Errorf("password cannot be empty")
+		}
+		return password, nil
+	}
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return "", fmt.Errorf("standard input is not a terminal; use -password-stdin")
+	}
+	fmt.Fprint(os.Stderr, "Password: ")
+	first, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", err
+	}
+	fmt.Fprint(os.Stderr, "Confirm password: ")
+	second, err := term.ReadPassword(fd)
+	fmt.Fprintln(os.Stderr)
+	if err != nil {
+		return "", err
+	}
+	if string(first) != string(second) {
+		return "", fmt.Errorf("passwords do not match")
+	}
+	if len(first) == 0 {
+		return "", fmt.Errorf("password cannot be empty")
+	}
+	return string(first), nil
+}
+
 func usage() {
 	fmt.Println(`Usage:
   msnpd init   [-config config.yaml]
   msnpd serve  [-config config.yaml]
-  msnpd user add  -email user@example.com -password password [-name display-name] [-config config.yaml]
+  msnpd user add  -email user@example.com [-name display-name] [-password-stdin] [-config config.yaml]
   msnpd user list [-config config.yaml]`)
 }
