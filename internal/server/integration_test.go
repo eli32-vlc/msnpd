@@ -1361,6 +1361,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -1455,8 +1456,22 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "64", restoreBusyBody)
 	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
 
+	renameBody := `<user><s n="PE"><FriendlyName>Alice Renamed</FriendlyName></s></user>`
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "65", renameBody)
+	sendMSNP21UserPUT(t, aliceSecond, "alice@example.com", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}", "6", renameBody)
+
 	sdgBody := "hello over MSNP21"
 	sdgPayload := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nService-Channel: IM/Online\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + sdgBody)
+	secondOfflinePayload := bytes.Replace(sdgPayload, []byte("To: 1:bob@example.com"), []byte("To: 1:dave@example.com"), 1)
+	secondOfflinePayload = bytes.Replace(secondOfflinePayload, []byte("Service-Channel: IM/Online"), []byte("Service-Channel: IM/Offline"), 1)
+	secondOfflinePayload = bytes.Replace(secondOfflinePayload, []byte("epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("epid={CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"), 1)
+	aliceSecond.sendPayload("SDG", []string{"7"}, secondOfflinePayload)
+	aliceSecond.expect("MSG")
+	secondOfflineMessages, err := store.OfflineMessages("dave@example.com")
+	if err != nil || len(secondOfflineMessages) != 1 || secondOfflineMessages[0].SenderName != "Alice Renamed" {
+		t.Fatalf("MSNP21 offline message used stale sender name %#v: %v", secondOfflineMessages, err)
+	}
+
 	badSDG := bytes.Replace(sdgPayload, []byte("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)
 	alice.sendPayload("SDG", []string{"7"}, badSDG)
 	if denied := alice.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "7" {

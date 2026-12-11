@@ -413,15 +413,16 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 			n.send("500", trid)
 			return
 		}
+		n.user.Revision = currentUser.Revision
 		if friendlyName != currentUser.DisplayName {
 			revision, err := n.server.store.RenameUser(n.user.Email, friendlyName)
 			if err != nil {
 				n.send("500", trid)
 				return
 			}
-			n.user.DisplayName = friendlyName
 			n.user.Revision = revision
 		}
+		n.user.DisplayName = friendlyName
 	}
 	if imCapabilities != "" {
 		n.setEndpointCapabilities(imCapabilities)
