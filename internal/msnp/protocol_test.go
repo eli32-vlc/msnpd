@@ -1,0 +1,53 @@
+package msnp
+
+import (
+	"bufio"
+	"bytes"
+	"strconv"
+	"testing"
+)
+
+func TestEncodeDecode(t *testing.T) {
+	input := "A user%name\r\nwith unicode é"
+	encoded := Encode(input)
+	if encoded == input {
+		t.Fatalf("expected input to be encoded")
+	}
+	decoded, err := Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded != input {
+		t.Fatalf("decoded %q, want %q", decoded, input)
+	}
+}
+
+func TestReadPayloadMessage(t *testing.T) {
+	payload := []byte("MIME-Version: 1.0\r\n\r\nhello")
+	raw := append([]byte("MSG 4 A "+strconv.Itoa(len(payload))+"\r\n"), payload...)
+	msg, err := ReadMessage(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Command != "MSG" {
+		t.Fatalf("command %q", msg.Command)
+	}
+	if len(msg.Args) != 2 || msg.Args[0] != "4" || msg.Args[1] != "A" {
+		t.Fatalf("args %#v", msg.Args)
+	}
+	if !bytes.Equal(msg.Payload, payload) {
+		t.Fatalf("payload %q, want %q", msg.Payload, payload)
+	}
+}
+
+func TestWritePayloadMessage(t *testing.T) {
+	var out bytes.Buffer
+	payload := []byte("hello")
+	if err := WritePayload(bufio.NewWriter(&out), "MSG", []string{"user@example.com", "User Name"}, payload); err != nil {
+		t.Fatal(err)
+	}
+	want := "MSG user@example.com User%20Name 5\r\nhello"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}

@@ -1,0 +1,5 @@
+config.yaml
+msnpd.db
+msnpd.db-*
+research/
+*.log

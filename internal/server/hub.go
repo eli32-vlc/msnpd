@@ -1,0 +1,252 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type hub struct {
+	store *Store
+
+	mu            sync.RWMutex
+	notifications map[string]map[*notificationSession]struct{}
+	chats         map[uint64]*chat
+	tokens        map[string]chatToken
+	nextChatID    atomic.Uint64
+}
+
+type chatToken struct {
+	chat  *chat
+	email string
+}
+
+type chat struct {
+	id uint64
+
+	mu           sync.Mutex
+	participants map[*switchboardSession]struct{}
+}
+
+func newHub(store *Store) *hub {
+	h := &hub{
+		store:         store,
+		notifications: make(map[string]map[*notificationSession]struct{}),
+		chats:         make(map[uint64]*chat),
+		tokens:        make(map[string]chatToken),
+	}
+	h.nextChatID.Store(100000000)
+	return h
+}
+
+func (h *hub) addNotification(ns *notificationSession) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	email := NormalizeEmail(ns.user.Email)
+	if h.notifications[email] == nil {
+		h.notifications[email] = make(map[*notificationSession]struct{})
+	}
+	h.notifications[email][ns] = struct{}{}
+}
+
+func (h *hub) removeNotification(ns *notificationSession) {
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	stillOnline := false
+	if sessions := h.notifications[email]; sessions != nil {
+		delete(sessions, ns)
+		for remaining := range sessions {
+			if visibleStatus(remaining.currentStatus()) {
+				stillOnline = true
+				break
+			}
+		}
+		if len(sessions) == 0 {
+			delete(h.notifications, email)
+		}
+	}
+	h.mu.Unlock()
+	if !stillOnline {
+		h.broadcastPresence(email, "FLN")
+	}
+}
+
+func (h *hub) notificationSessions(email string) []*notificationSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []*notificationSession
+	for ns := range h.notifications[NormalizeEmail(email)] {
+		out = append(out, ns)
+	}
+	return out
+}
+
+func (h *hub) onlineSessions() []*notificationSession {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var out []*notificationSession
+	for _, sessions := range h.notifications {
+		for ns := range sessions {
+			out = append(out, ns)
+		}
+	}
+	return out
+}
+
+func visibleStatus(status string) bool {
+	return status != "" && status != "FLN" && status != "HDN"
+}
+
+func (h *hub) presence(email string) (string, bool) {
+	sessions := h.notificationSessions(email)
+	for _, ns := range sessions {
+		if status := ns.currentStatus(); visibleStatus(status) {
+			return status, true
+		}
+	}
+	return "FLN", false
+}
+
+func (h *hub) broadcastPresence(changedEmail, status string) {
+	changedEmail = NormalizeEmail(changedEmail)
+	for _, viewer := range h.onlineSessions() {
+		if NormalizeEmail(viewer.user.Email) == changedEmail {
+			continue
+		}
+		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		changedUser, err := h.store.GetUser(changedEmail)
+		if err != nil {
+			continue
+		}
+		if visibleStatus(status) {
+			viewer.send("NLN", status, changedUser.Email, changedUser.DisplayName)
+		} else {
+			viewer.send("FLN", changedUser.Email)
+		}
+	}
+}
+
+func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
+	contacts, err := h.store.Contacts(ns.user.Email, "FL")
+	if err != nil {
+		return
+	}
+	for _, contact := range contacts {
+		status, online := h.presence(contact.Email)
+		if !online {
+			continue
+		}
+		contactUser, err := h.store.GetUser(contact.Email)
+		if err != nil {
+			continue
+		}
+		ns.send("ILN", trid, status, contactUser.Email, contactUser.DisplayName)
+	}
+}
+
+func randomToken() (string, error) {
+	buf := make([]byte, 18)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func (h *hub) createChat(email string) (*chat, string, error) {
+	secret, err := randomToken()
+	if err != nil {
+		return nil, "", err
+	}
+	id := h.nextChatID.Add(1)
+	c := &chat{id: id, participants: make(map[*switchboardSession]struct{})}
+	token := fmt.Sprintf("%d.%s", id, secret)
+	h.mu.Lock()
+	h.chats[id] = c
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email)}
+	h.mu.Unlock()
+	return c, token, nil
+}
+
+func (h *hub) createInvite(c *chat, email string) (string, error) {
+	secret, err := randomToken()
+	if err != nil {
+		return "", err
+	}
+	token := fmt.Sprintf("%d.%s", c.id, secret)
+	h.mu.Lock()
+	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email)}
+	h.mu.Unlock()
+	return token, nil
+}
+
+func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	entry, ok := h.tokens[token]
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || entry.chat.id != sessionID {
+		return nil, errors.New("invalid switchboard token")
+	}
+	delete(h.tokens, token)
+	return entry.chat, nil
+}
+
+func (h *hub) peekToken(token, email string) (*chat, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	entry, ok := h.tokens[token]
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) {
+		return nil, errors.New("invalid switchboard token")
+	}
+	return entry.chat, nil
+}
+
+func (c *chat) join(ss *switchboardSession) {
+	c.mu.Lock()
+	c.participants[ss] = struct{}{}
+	c.mu.Unlock()
+}
+
+func (c *chat) leave(ss *switchboardSession) {
+	c.mu.Lock()
+	_, existed := c.participants[ss]
+	delete(c.participants, ss)
+	remaining := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		remaining = append(remaining, participant)
+	}
+	c.mu.Unlock()
+	if !existed {
+		return
+	}
+	for _, participant := range remaining {
+		participant.send("BYE", ss.user.Email)
+	}
+}
+
+func (c *chat) roster(except *switchboardSession) []*switchboardSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		if participant != except {
+			out = append(out, participant)
+		}
+	}
+	return out
+}
+
+func publicAddress(publicHost, listenAddr string) string {
+	_, port, err := net.SplitHostPort(listenAddr)
+	if err != nil || port == "" {
+		return publicHost
+	}
+	return net.JoinHostPort(publicHost, port)
+}
