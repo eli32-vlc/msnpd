@@ -306,13 +306,24 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	if displayName == "" {
 		displayName = contact.Email
 	}
+	telephone := ValidTelephoneAddress(contact.Email)
 	out.WriteString(`<Contact><contactId>`)
 	out.WriteString(userUUID(contact.Email))
-	out.WriteString(`</contactId><contactInfo><contactType>Regular</contactType><quickName>`)
+	out.WriteString(`</contactId><contactInfo>`)
+	if telephone {
+		out.WriteString(`<phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>`)
+		out.WriteString(xmlEscape(strings.TrimPrefix(contact.Email, "tel:")))
+		out.WriteString(`</number><isMessengerEnabled>true</isMessengerEnabled></ContactPhone></phones>`)
+	}
+	out.WriteString(`<contactType>Regular</contactType><quickName>`)
 	out.WriteString(xmlEscape(displayName))
-	out.WriteString(`</quickName><passportName>`)
-	out.WriteString(xmlEscape(contact.Email))
-	out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden><displayName>`)
+	out.WriteString(`</quickName>`)
+	if !telephone {
+		out.WriteString(`<passportName>`)
+		out.WriteString(xmlEscape(contact.Email))
+		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
+	}
+	out.WriteString(`<displayName>`)
 	out.WriteString(xmlEscape(displayName))
 	out.WriteString(`</displayName><puid>0</puid>`)
 	if len(contactGroups) > 0 {
@@ -326,8 +337,10 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	}
 	out.WriteString(`<CID>`)
 	out.WriteString(deterministicCID(contact.Email))
-	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>false</isMobileIMEnabled><isMessengerUser>`)
-	out.WriteString(strconv.FormatBool(!ValidTelephoneAddress(contact.Email)))
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>`)
+	out.WriteString(strconv.FormatBool(telephone))
+	out.WriteString(`</isMobileIMEnabled><isMessengerUser>`)
+	out.WriteString(strconv.FormatBool(true))
 	out.WriteString(`</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
 	out.WriteString(now)
 	out.WriteString(`</lastChange></Contact>`)
