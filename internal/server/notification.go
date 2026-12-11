@@ -564,12 +564,17 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 }
 
 func passportTicket(text string) string {
+	ticket := text
 	for _, part := range strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '&' }) {
 		if strings.HasPrefix(part, "t=") {
-			return part[2:]
+			ticket = part[2:]
+			break
 		}
 	}
-	return text
+	if len(ticket) > authTokenLength {
+		return ticket[:authTokenLength]
+	}
+	return ticket
 }
 
 func (n *notificationSession) completeLogin(trid string, user *User) bool {

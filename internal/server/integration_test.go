@@ -2153,7 +2153,7 @@ func soapServiceRequestWithCookie(t *testing.T, cfg Config, path, action, token,
 func rsiRequest(t *testing.T, cfg Config, action, token, bodyXML string) *http.Response {
 	t.Helper()
 	body := `<?xml version="1.0" encoding="utf-8"?>
-<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><PassportCookie xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi"><t>t=` + token + `&amp;p=</t><p></p></PassportCookie></soap:Header><soap:Body><` + action + ` xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><PassportCookie xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi"><t>` + xmlEscape(token+mspAuthTicketSuffix) + `</t><p></p></PassportCookie></soap:Header><soap:Body><` + action + ` xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
 	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/rsi/rsi.asmx", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
