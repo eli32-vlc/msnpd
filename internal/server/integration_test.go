@@ -1445,6 +1445,16 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("second endpoint did not restore display name: %#v %v", currentAlice, err)
 	}
 
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "62", `<user><sep n="IM"><Capabilities>42:8</Capabilities></sep></user>`)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "63", `<user><s n="IM"><Status>AWY</Status></s></user>`)
+	capabilityUpdate := expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>AWY</Status>")
+	if !strings.Contains(string(capabilityUpdate.Payload), "<Capabilities>42:8</Capabilities>") {
+		t.Fatalf("MSNP21 status-only update reset capabilities %q", capabilityUpdate.Payload)
+	}
+	restoreBusyBody := strings.Replace(putBody, "Alice Renamed", "Alice", 1)
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "64", restoreBusyBody)
+	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>BSY</Status>")
+
 	sdgBody := "hello over MSNP21"
 	sdgPayload := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\nService-Channel: IM/Online\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(sdgBody)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + sdgBody)
 	badSDG := bytes.Replace(sdgPayload, []byte("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)

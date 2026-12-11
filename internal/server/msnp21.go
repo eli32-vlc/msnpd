@@ -284,7 +284,8 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	}
 	first := n.currentStatus() == ""
 
-	status, capabilities, msnobj := n.presenceDetails()
+	status, _, msnobj := n.presenceDetails()
+	capabilities := n.endpointSnapshot().capabilities
 	newStatus := ""
 	msnobjSet := false
 	currentMediaSet := false
