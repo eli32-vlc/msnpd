@@ -1066,7 +1066,15 @@ func (s *Store) AllowsContact(observedEmail, viewerEmail string) (bool, error) {
 	return observed.BLP != "BL", nil
 }
 
-var ErrOfflineMessageMissing = errors.New("offline message not found")
+var (
+	ErrOfflineMessageMissing = errors.New("offline message not found")
+	ErrOfflineMailboxFull    = errors.New("offline mailbox full")
+)
+
+const (
+	offlineMailboxMessageLimit = 100
+	offlineMailboxByteLimit    = 409600
+)
 
 func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body, runID, originIP string) (*OfflineMessage, error) {
 	sender, err := s.GetUser(senderEmail)
@@ -1090,11 +1098,26 @@ func (s *Store) SaveOfflineMessage(senderEmail, senderName, recipientEmail, body
 	if message.RunID == "" {
 		message.RunID = randomUUID()
 	}
-	_, err = s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var messageCount, bodyBytes int
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(body AS BLOB))), 0) FROM offline_messages WHERE recipient_email = ?`, recipient.Email).Scan(&messageCount, &bodyBytes); err != nil {
+		return nil, err
+	}
+	if messageCount >= offlineMailboxMessageLimit || bodyBytes+len(body) > offlineMailboxByteLimit {
+		return nil, ErrOfflineMailboxFull
+	}
+	_, err = tx.Exec(
 		`INSERT INTO offline_messages (id, sender_email, sender_name, recipient_email, body, run_id, origin_ip, sent_at, read_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 		message.ID, message.SenderEmail, message.SenderName, message.RecipientEmail, message.Body, message.RunID, message.OriginIP, message.SentAt.UnixNano(),
 	)
 	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return message, nil
