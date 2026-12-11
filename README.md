@@ -11,12 +11,17 @@
 | MSNP6 | Challenge-response authentication command support |
 | MSNP7 | Contact groups and group-aware list synchronization |
 | MSNP8/MSNP9 | Passport1.4/TWN login, client capabilities, and display objects |
+| MSNP10 | Non-migrated address book sync, `ADC`, `SBP`, and friendly-name properties |
+| MSNP11 | Advanced challenge responses, `UUX`/`UBX` presence XML, `GCF`, and telephone contacts |
+| MSNP12 | Network IDs in synchronized contacts, `LKP`, and switchboard capabilities |
 | Accounts | SQLite storage, legacy salted MD5 authentication |
 | Contacts | FL, AL, BL, and RL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
 | Messaging | Switchboard invitations and text message relay |
 | Configuration | `config.yaml` |
-| MSNP8 through MSNP21 | Planned |
+| MSNP13 through MSNP21 | Planned |
+
+MSNP10 through MSNP12 currently use the protocol's non-migrated address-book mode (`ABCHMigrated: 0`), with user handles and numeric group IDs rather than GUIDs. The server-side Pending List and MSNP13+ SOAP address-book services are not implemented yet.
 
 ## Build
 
@@ -45,7 +50,7 @@ The default listeners are:
 | Switchboard server | `127.0.0.1:1865` |
 | Passport HTTP auth | `127.0.0.1:1866` |
 
-Set `public_host` in `config.yaml` to the address clients use to reach the server. The dispatch server refers clients to the notification and switchboard addresses through MSNP `XFR` responses. MSNP8/MSNP9 clients also need access to the Passport HTTP auth listener; because original clients expect Microsoft HTTPS endpoints, use a TLS-terminating reverse proxy, hosts/DNS redirection, or a patched client for real-client interoperability. Non-loopback Passport listeners refuse to start unless `http_auth_tls_cert` and `http_auth_tls_key` are configured.
+Set `public_host` in `config.yaml` to the address clients use to reach the server. The dispatch server refers clients to the notification and switchboard addresses through MSNP `XFR` responses. MSNP8 through MSNP12 clients also need access to the Passport HTTP auth listener. MSNP8 through MSNP10 use the Passport1.4 `/login` endpoint, while MSNP11 and MSNP12 can use the SOAP `/RST.srf` endpoint. Because original clients expect Microsoft HTTPS endpoints, use a TLS-terminating reverse proxy, hosts/DNS redirection, or a patched client for real-client interoperability. Non-loopback Passport listeners refuse to start unless `http_auth_tls_cert` and `http_auth_tls_key` are configured.
 
 ## Capture MSNP traffic
 
@@ -65,8 +70,8 @@ Point the client or a client redirector at `127.0.0.1:18630`. Each protocol fram
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP9, synchronize contacts and groups, verify challenge responses, user properties, Passport authentication, capabilities, and display objects, open a switchboard session, and relay a message.
+The integration tests start all server components, log in users across MSNP2 through MSNP12, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4 and SOAP RST authentication, capabilities, display objects, presence XML, telephone contacts, and network IDs, open switchboard sessions, and relay messages.
 
 ## Security
 
-MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 and MSNP9 use Passport1.4, which sends the password to the configured authentication endpoint before the server returns a short-lived token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.
+MSNP2 and MSNP3 use the legacy MD5 password exchange. MSNP8 through MSNP12 use Passport authentication, which sends the password to the configured authentication endpoint before the server returns a short-lived token. Passwords are stored as salted legacy MD5 hashes because the legacy protocol requires server-side verification of that exchange. Use this server only on trusted networks or behind a private network boundary, and terminate Passport HTTPS at a trusted reverse proxy when exposing it to clients.

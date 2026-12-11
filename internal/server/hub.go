@@ -226,6 +226,51 @@ func (h *hub) broadcastProperty(changedEmail, key, value string, revision int) {
 	}
 }
 
+func (h *hub) notificationDialect(email string) int {
+	for _, ns := range h.notificationSessions(email) {
+		return ns.dialect
+	}
+	return 0
+}
+
+func (h *hub) switchboardCapabilities(email string) string {
+	_, ns, online := h.presenceSession(email)
+	if !online || ns == nil {
+		return "0"
+	}
+	_, capabilities, _ := ns.presenceDetails()
+	if capabilities == "" {
+		return "0"
+	}
+	return capabilities
+}
+
+func (h *hub) broadcastUUX(changedEmail string) {
+	changedEmail = NormalizeEmail(changedEmail)
+	_, observed, online := h.presenceSession(changedEmail)
+	if !online || observed == nil {
+		return
+	}
+	payload := observed.uuxPayload()
+	if len(payload) == 0 {
+		return
+	}
+	for _, viewer := range h.onlineSessions() {
+		if viewer.dialect < 11 || NormalizeEmail(viewer.user.Email) == changedEmail {
+			continue
+		}
+		flags, err := h.store.ContactFlags(viewer.user.Email, changedEmail)
+		if err != nil || !flags.Forward {
+			continue
+		}
+		allowed, err := h.store.AllowsContact(changedEmail, viewer.user.Email)
+		if err != nil || !allowed {
+			continue
+		}
+		viewer.sendPayload("UBX", []string{changedEmail}, payload)
+	}
+}
+
 func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed bool) {
 	status, online := h.presence(observedEmail)
 	if !online {
@@ -273,6 +318,11 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	}
 	args := []string{trid, status, contactUser.Email, contactUser.DisplayName}
 	ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
+	if ns.dialect >= 11 && observed != nil {
+		if payload := observed.uuxPayload(); len(payload) > 0 {
+			ns.sendPayload("UBX", []string{contactUser.Email}, payload)
+		}
+	}
 }
 
 func randomToken() (string, error) {

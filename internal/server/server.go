@@ -102,18 +102,19 @@ func (s *Server) listen(ctx context.Context, addr string, handler func(*wireConn
 	}
 }
 
-var writeTimeout = 10 * time.Second
+const defaultWriteTimeout = 10 * time.Second
 
 type wireConn struct {
 	conn   net.Conn
 	reader *bufio.Reader
 
-	writeMu sync.Mutex
-	closeMu sync.Once
+	writeMu      sync.Mutex
+	closeMu      sync.Once
+	writeTimeout time.Duration
 }
 
 func newWireConn(nc net.Conn) *wireConn {
-	return &wireConn{conn: nc, reader: bufio.NewReader(nc)}
+	return &wireConn{conn: nc, reader: bufio.NewReader(nc), writeTimeout: defaultWriteTimeout}
 }
 
 func (c *wireConn) read() (*msnp.Message, error) {
@@ -123,14 +124,14 @@ func (c *wireConn) read() (*msnp.Message, error) {
 func (c *wireConn) send(command string, args ...string) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
 	return msnp.WriteMessage(bufio.NewWriter(c.conn), command, args...)
 }
 
 func (c *wireConn) sendPayload(command string, args []string, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	c.conn.SetWriteDeadline(time.Now().Add(c.writeTimeout))
 	return msnp.WritePayload(bufio.NewWriter(c.conn), command, args, payload)
 }
 
@@ -147,7 +148,7 @@ func negotiateDialect(args []string) int {
 			continue
 		}
 		n, err := strconv.Atoi(strings.TrimPrefix(arg, "MSNP"))
-		if err == nil && n >= 2 && n <= 9 && n > best {
+		if err == nil && n >= 2 && n <= 12 && n > best {
 			best = n
 		}
 	}

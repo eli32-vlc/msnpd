@@ -13,6 +13,8 @@ var payloadCommands = map[string]bool{
 	"MSG": true,
 	"QRY": true,
 	"UUX": true,
+	"UBX": true,
+	"GCF": true,
 	"NOT": true,
 	"ADL": true,
 	"FQY": true,
@@ -57,7 +59,11 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 	}
 
 	msg := &Message{Command: fields[0], Args: append([]string(nil), fields[1:]...)}
-	if payloadCommands[msg.Command] {
+	expectPayload := payloadCommands[msg.Command]
+	if msg.Command == "GCF" {
+		expectPayload = len(fields) > 3
+	}
+	if expectPayload {
 		if len(msg.Args) == 0 {
 			return nil, fmt.Errorf("%s missing payload length", msg.Command)
 		}

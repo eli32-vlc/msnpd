@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -198,8 +199,13 @@ func loginMSNPTWN(t *testing.T, cfg Config, version, email, password string) *te
 	}
 	notification.send("USR", "3", "TWN", "S", "t="+token)
 	ok := notification.expect("USR")
-	if len(ok.Args) < 6 || ok.Args[1] != "OK" || ok.Args[5] != "0" {
-		t.Fatalf("unexpected MSNP8 login response %#v", ok.Args)
+	dialect := negotiateDialect([]string{version})
+	minimumArgs := 6
+	if dialect >= 10 {
+		minimumArgs = 5
+	}
+	if len(ok.Args) < minimumArgs || ok.Args[1] != "OK" || ok.Args[minimumArgs-1] != "0" {
+		t.Fatalf("unexpected TWN login response %#v", ok.Args)
 	}
 	return notification
 }
@@ -674,5 +680,299 @@ func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
 	}
 	if next.Command != "LST" || len(next.Args) == 0 || next.Args[0] != "erin@example.com" {
 		t.Fatalf("unexpected frame after allow-only sync: %s %#v", next.Command, next.Args)
+	}
+}
+
+func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP10", "bob@example.com", "secret")
+	alice := loginMSNPTWN(t, cfg, "MSNP10", "alice@example.com", "secret")
+	alice.send("SYN", "4", "0", "0")
+	syn := alice.expect("SYN")
+	if len(syn.Args) != 5 || syn.Args[2] != "0" || syn.Args[3] != "0" || syn.Args[4] != "1" {
+		t.Fatalf("unexpected MSNP10 SYN args %#v", syn.Args)
+	}
+	gtc := alice.expect("GTC")
+	if len(gtc.Args) != 1 || gtc.Args[0] != "A" {
+		t.Fatalf("unexpected compact GTC args %#v", gtc.Args)
+	}
+	alice.expect("BLP")
+	prp := alice.expect("PRP")
+	if len(prp.Args) != 2 || prp.Args[0] != "MFN" || prp.Args[1] != "Alice" {
+		t.Fatalf("unexpected MSNP10 MFN args %#v", prp.Args)
+	}
+	lsg := alice.expect("LSG")
+	if len(lsg.Args) != 2 || lsg.Args[0] != "Other Contacts" || lsg.Args[1] != "0" {
+		t.Fatalf("unexpected MSNP10 LSG args %#v", lsg.Args)
+	}
+
+	alice.send("ADG", "5", "Friends")
+	adg := alice.expect("ADG")
+	if len(adg.Args) != 3 || adg.Args[1] != "Friends" || adg.Args[2] == "0" {
+		t.Fatalf("unexpected MSNP10 ADG args %#v", adg.Args)
+	}
+	groupID := adg.Args[2]
+
+	alice.send("ADC", "6", "FL", "N=bob@example.com", "F=Bob")
+	adc := alice.expect("ADC")
+	if len(adc.Args) != 5 || adc.Args[1] != "FL" || adc.Args[2] != "N=bob@example.com" || adc.Args[3] != "F=Bob" || adc.Args[4] != "C=bob@example.com" {
+		t.Fatalf("unexpected MSNP10 ADC args %#v", adc.Args)
+	}
+	reverse := bob.expect("ADC")
+	if len(reverse.Args) != 4 || reverse.Args[0] != "0" || reverse.Args[1] != "RL" || reverse.Args[2] != "N=alice@example.com" {
+		t.Fatalf("unexpected reverse ADC args %#v", reverse.Args)
+	}
+
+	alice.send("ADC", "7", "FL", "C=bob@example.com", groupID)
+	groupADC := alice.expect("ADC")
+	if len(groupADC.Args) != 4 || groupADC.Args[2] != "C=bob@example.com" || groupADC.Args[3] != groupID {
+		t.Fatalf("unexpected group ADC args %#v", groupADC.Args)
+	}
+
+	alice.send("SBP", "10", "bob@example.com", "MFN", "Bobby")
+	sbp := alice.expect("SBP")
+	if len(sbp.Args) != 4 || sbp.Args[1] != "bob@example.com" || sbp.Args[2] != "MFN" || sbp.Args[3] != "Bobby" {
+		t.Fatalf("unexpected SBP args %#v", sbp.Args)
+	}
+	contact, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if contact.DisplayName != "Bobby" {
+		t.Fatalf("SBP did not update cached friendly name %q", contact.DisplayName)
+	}
+
+	alice.send("PRP", "8", "MFN", "Alice New")
+	prpResponse := alice.expect("PRP")
+	if len(prpResponse.Args) != 3 || prpResponse.Args[1] != "MFN" || prpResponse.Args[2] != "Alice New" {
+		t.Fatalf("unexpected MSNP10 PRP args %#v", prpResponse.Args)
+	}
+	user, err := store.GetUser("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.DisplayName != "Alice New" {
+		t.Fatalf("MFN did not update display name %q", user.DisplayName)
+	}
+
+	alice.send("REM", "9", "FL", "bob@example.com", groupID)
+	rem := alice.expect("REM")
+	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != "bob@example.com" || rem.Args[3] != groupID {
+		t.Fatalf("unexpected MSNP10 REM args %#v", rem.Args)
+	}
+}
+
+func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP11", "bob@example.com", "secret")
+	if sbs := bob.expect("SBS"); len(sbs.Args) != 2 || sbs.Args[1] != "null" {
+		t.Fatalf("unexpected SBS args %#v", sbs.Args)
+	}
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+	challenge := bob.expect("CHL")
+	if len(challenge.Args) < 2 {
+		t.Fatalf("unexpected CHL args %#v", challenge.Args)
+	}
+	response := solveMSNP11Challenge("PROD0090YUAUV{2B", "YMM8C_H7KCQ2S_KL", challenge.Args[1])
+	bob.sendPayload("QRY", []string{"6", "PROD0090YUAUV{2B"}, []byte(response))
+	bob.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for {
+		line, err := bob.r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("waiting for MSNP11 QRY response: %v", err)
+		}
+		if strings.HasPrefix(line, "QRY ") {
+			break
+		}
+	}
+	uuxPayload := []byte("<Data><PSM>hello</PSM><CurrentMedia></CurrentMedia></Data>")
+	bob.sendPayload("UUX", []string{"5"}, uuxPayload)
+	uux := bob.expect("UUX")
+	if len(uux.Args) != 1 || uux.Args[0] != "5" {
+		t.Fatalf("unexpected UUX response %#v", uux.Args)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	alice.expect("SBS")
+	alice.send("ADC", "4", "FL", "N=bob@example.com", "F=Bob")
+	alice.expect("ADC")
+	alice.expect("ILN")
+	ubx := alice.expect("UBX")
+	if string(ubx.Payload) != string(uuxPayload) {
+		t.Fatalf("unexpected UBX payload %q", ubx.Payload)
+	}
+
+	alice.send("GCF", "5", "Shields.xml")
+	gcf := alice.expect("GCF")
+	if len(gcf.Args) != 2 || gcf.Args[1] != "Shields.xml" || string(gcf.Payload) != shieldsConfig {
+		t.Fatalf("unexpected GCF response %#v payload %q", gcf.Args, gcf.Payload)
+	}
+
+	alice.send("ADC", "7", "FL", "N=tel:+15551111222", "F=John")
+	telADC := alice.expect("ADC")
+	if len(telADC.Args) != 5 || telADC.Args[2] != "N=tel:+15551111222" || telADC.Args[4] != "C=tel:+15551111222" {
+		t.Fatalf("unexpected telephone ADC args %#v", telADC.Args)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "tel:+15551111222")
+	if err != nil || !flags.Forward {
+		t.Fatalf("telephone contact was not stored: %#v %v", flags, err)
+	}
+
+}
+
+func TestMSNP12SyncNetworkIDAndLKP(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "tel:+15551111222", "John"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP12", "alice@example.com", "secret")
+	alice.send("SYN", "4", "0", "0")
+	alice.expect("SYN")
+	lst := alice.expect("LST")
+	if len(lst.Args) != 6 || lst.Args[0] != "N=bob@example.com" || lst.Args[1] != "F=Bob" || lst.Args[2] != "C=bob@example.com" || lst.Args[3] != "1" || lst.Args[4] != "1" || lst.Args[5] != "0" {
+		t.Fatalf("unexpected MSNP12 LST args %#v", lst.Args)
+	}
+	telLST := alice.expect("LST")
+	if len(telLST.Args) != 6 || telLST.Args[0] != "N=tel:+15551111222" || telLST.Args[4] != "4" {
+		t.Fatalf("unexpected MSNP12 telephone LST args %#v", telLST.Args)
+	}
+
+	alice.send("LKP", "5", "tel:+15551111222")
+	lkp := alice.expect("LKP")
+	if len(lkp.Args) != 2 || lkp.Args[1] != "tel:+15551111222" {
+		t.Fatalf("unexpected LKP args %#v", lkp.Args)
+	}
+	alice.send("LKP", "6", "tel:+5551111222")
+	invalid := alice.expect("232")
+	if len(invalid.Args) == 0 || invalid.Args[0] != "6" {
+		t.Fatalf("unexpected invalid LKP response %#v", invalid.Args)
+	}
+}
+
+func TestRSTAuthenticatesMSNP11User(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	body := `<?xml version="1.0" encoding="utf-8"?>
+<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy" xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><S:Header><wsse:Security><wsse:UsernameToken><wsse:Username>alice@example.com</wsse:Username><wsse:Password>secret</wsse:Password></wsse:UsernameToken></wsse:Security></S:Header><S:Body><wst:RequestMultipleSecurityTokens><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken><wst:RequestSecurityToken><wsp:AppliesTo><wsa:EndpointReference><wsa:Address>messengerclear.live.com</wsa:Address></wsa:EndpointReference></wsp:AppliesTo></wst:RequestSecurityToken></wst:RequestMultipleSecurityTokens></S:Body></S:Envelope>`
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("RST status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "messengerclear.live.com") || !strings.Contains(string(data), "wst:BinarySecret") {
+		t.Fatalf("unexpected RST response %s", data)
+	}
+	start := strings.Index(string(data), "BinarySecurityToken Id=\"Compact1\">t=")
+	if start < 0 {
+		t.Fatalf("compact token missing from %s", data)
+	}
+	rest := string(data)[start+len("BinarySecurityToken Id=\"Compact1\">t="):]
+	end := strings.Index(rest, "&amp;p=")
+	if end < 0 {
+		t.Fatalf("compact token terminator missing from %s", data)
+	}
+	token := rest[:end]
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", "MSNP11", "MSNP10", "CVR0")
+	notification.expect("VER")
+	notification.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "7.0.0777", "msmsgs", "alice@example.com")
+	notification.expect("CVR")
+	notification.send("USR", "3", "TWN", "I", "alice@example.com")
+	notification.expect("USR")
+	notification.send("USR", "4", "TWN", "S", "t="+token+"&p=")
+	ok := notification.expect("USR")
+	if len(ok.Args) < 2 || ok.Args[1] != "OK" {
+		t.Fatalf("RST token did not authenticate: %#v", ok.Args)
+	}
+}
+
+func TestMSNP12SwitchboardCapabilities(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP12", "alice@example.com", "secret")
+	bob := loginMSNPTWN(t, cfg, "MSNP12", "bob@example.com", "secret")
+	alice.send("CHG", "4", "NLN", "1073741824")
+	alice.expect("CHG")
+	bob.send("CHG", "4", "NLN", "1073791012")
+	bob.expect("CHG")
+
+	alice.send("XFR", "5", "SB")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) < 5 {
+		t.Fatalf("unexpected XFR args %#v", xfr.Args)
+	}
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "bob@example.com")
+	aliceSB.expect("CAL")
+	rng := bob.expect("RNG")
+	if len(rng.Args) < 4 {
+		t.Fatalf("unexpected RNG args %#v", rng.Args)
+	}
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	bobSB.send("ANS", "1", "bob@example.com", rng.Args[3], rng.Args[0])
+	iro := bobSB.expect("IRO")
+	if len(iro.Args) != 6 || iro.Args[5] != "1073741824" {
+		t.Fatalf("unexpected MSNP12 IRO args %#v", iro.Args)
+	}
+	joi := aliceSB.expect("JOI")
+	if len(joi.Args) != 3 || joi.Args[2] != "1073791012" {
+		t.Fatalf("unexpected MSNP12 JOI args %#v", joi.Args)
 	}
 }

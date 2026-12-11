@@ -146,6 +146,19 @@ func ValidEmail(email string) bool {
 	return at > 0 && at < len(email)-1 && !strings.ContainsAny(email, " \t\r\n")
 }
 
+func ValidTelephoneAddress(address string) bool {
+	rest, ok := strings.CutPrefix(address, "tel:+1")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func LegacyMD5(salt, password string) string {
 	sum := md5.Sum([]byte(salt + password))
 	return hex.EncodeToString(sum[:])
@@ -324,15 +337,27 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	if !ValidEmail(targetEmail) {
+	upperList := strings.ToUpper(list)
+	telephone := ValidTelephoneAddress(targetEmail)
+	if !ValidEmail(targetEmail) && !telephone {
 		return nil, errors.New("invalid target email")
 	}
-	target, err := s.GetUser(targetEmail)
-	if err != nil {
+	if telephone && upperList != "FL" {
 		return nil, ErrUserNotFound
 	}
-	if displayName == "" {
-		displayName = target.DisplayName
+	var target *User
+	if telephone {
+		if displayName == "" {
+			displayName = targetEmail
+		}
+	} else {
+		target, err = s.GetUser(targetEmail)
+		if err != nil {
+			return nil, ErrUserNotFound
+		}
+		if displayName == "" {
+			displayName = target.DisplayName
+		}
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -362,7 +387,6 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	forward, allow, block := forwardInt != 0, allowInt != 0, blockInt != 0
 
 	column := ""
-	upperList := strings.ToUpper(list)
 	switch upperList {
 	case "FL":
 		column = "forward"
@@ -431,9 +455,13 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	target, err := s.GetUser(targetEmail)
-	if err != nil {
-		return nil, ErrUserNotFound
+	telephone := ValidTelephoneAddress(targetEmail)
+	var target *User
+	if !telephone {
+		target, err = s.GetUser(targetEmail)
+		if err != nil {
+			return nil, ErrUserNotFound
+		}
 	}
 	column := ""
 	upperList := strings.ToUpper(list)
@@ -490,7 +518,7 @@ func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list strin
 	}
 	mutation := &ContactMutation{Revision: revision, ForwardAdded: reverseChanged}
 	if list == "FL" && reverseChanged {
-		if target.ID == owner.ID {
+		if target == nil || target.ID == owner.ID {
 			mutation.ReverseRevision = revision
 		} else {
 			mutation.ReverseRevision, err = s.bumpRevision(tx, target.ID)
@@ -817,8 +845,10 @@ func (s *Store) RemoveContactFromGroup(ownerEmail, targetEmail string, groupID i
 		return 0, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
-	if _, err := s.GetUser(targetEmail); err != nil {
-		return 0, ErrUserNotFound
+	if !ValidTelephoneAddress(targetEmail) {
+		if _, err := s.GetUser(targetEmail); err != nil {
+			return 0, ErrUserNotFound
+		}
 	}
 	exists, err := s.groupExists(owner.ID, groupID)
 	if err != nil {
