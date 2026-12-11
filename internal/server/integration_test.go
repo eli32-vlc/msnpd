@@ -420,9 +420,22 @@ func TestMSNP7ContactGroups(t *testing.T) {
 		t.Fatal("group-only REM removed the forward-list contact")
 	}
 
-	alice.send("ADD", "10", "FL", "bob@example.com", "Bob", groupID)
+	alice.send("REM", "10", "FL", "bob@example.com", "0")
+	defaultREM := alice.expect("REM")
+	if len(defaultREM.Args) < 5 || defaultREM.Args[4] != "0" {
+		t.Fatalf("unexpected default-group REM args %#v", defaultREM.Args)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !flags.Forward {
+		t.Fatal("default-group REM removed the forward-list contact")
+	}
+
+	alice.send("ADD", "11", "FL", "bob@example.com", "Bob", groupID)
 	alice.expect("ADD")
-	alice.send("RMG", "11", groupID)
+	alice.send("RMG", "12", groupID)
 	alice.expect("RMG")
 	if _, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != ErrContactMissing {
 		t.Fatalf("exclusive group contact flags error %v, want %v", err, ErrContactMissing)

@@ -770,16 +770,27 @@ func (s *Store) RemoveContactFromGroup(ownerEmail, targetEmail string, groupID i
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, targetEmail, groupID)
-	if err != nil {
-		return 0, err
-	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
-	}
-	if affected == 0 {
-		return 0, ErrContactNotInGroup
+	if groupID == 0 {
+		var forward int
+		err = tx.QueryRow(`SELECT forward FROM contacts WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail).Scan(&forward)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if errors.Is(err, sql.ErrNoRows) || forward == 0 {
+			return 0, ErrContactNotInGroup
+		}
+	} else {
+		res, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, targetEmail, groupID)
+		if err != nil {
+			return 0, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if affected == 0 {
+			return 0, ErrContactNotInGroup
+		}
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
 	if err != nil {
