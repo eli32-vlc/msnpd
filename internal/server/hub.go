@@ -176,6 +176,9 @@ func (h *hub) broadcastProperty(changedEmail, key, value string, revision int) {
 		return
 	}
 	for _, viewer := range h.onlineSessions() {
+		if viewer.dialect < 5 {
+			continue
+		}
 		if NormalizeEmail(viewer.user.Email) == NormalizeEmail(changedEmail) {
 			continue
 		}
