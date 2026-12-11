@@ -235,7 +235,9 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 		if operation.bits&mlBlock != 0 && membership.Blocking {
 			if err := n.server.store.SetCircleMembershipBlocking(operation.circleID, n.user.Email, false); err != nil {
 				failed = true
+				continue
 			}
+			unblocks = append(unblocks, operation.circleID)
 		}
 	}
 	if failed {
@@ -243,16 +245,27 @@ func (n *notificationSession) handleCircleMembershipPayload(trid, command string
 		return
 	}
 	n.send(command, trid, "OK")
+	syncedUnblocks := make(map[string]bool)
 	for _, circleID := range joins {
 		hadUser := n.server.hub.circleHasUser(circleID, n.user.Email)
 		n.server.hub.joinCircle(circleID, n)
-		if hadUser && containsString(unblocks, circleID) {
-			n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
-			n.server.hub.broadcastCircleRoster(circleID)
+		if containsString(unblocks, circleID) {
+			if hadUser {
+				n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
+				n.server.hub.broadcastCircleRoster(circleID)
+			}
+			syncedUnblocks[circleID] = true
 		}
 	}
 	for _, circleID := range leaves {
 		n.server.hub.leaveCircle(circleID, n)
+	}
+	for _, circleID := range unblocks {
+		if syncedUnblocks[circleID] || !n.server.hub.circleHasUser(circleID, n.user.Email) {
+			continue
+		}
+		n.server.hub.broadcastCirclePresence(circleID, n.user.Email)
+		n.server.hub.broadcastCircleRoster(circleID)
 	}
 	for _, circleID := range blocks {
 		n.server.hub.broadcastCircleBlocked(circleID, n.user.Email)

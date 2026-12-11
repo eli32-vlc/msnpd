@@ -3248,6 +3248,12 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	if strings.Contains(string(blockedRoster.Payload), "<id>1:bob@example.com</id>") || !strings.Contains(string(blockedRoster.Payload), "<id>1:alice@example.com</id>") {
 		t.Fatalf("unexpected blocked circle roster %q", blockedRoster.Payload)
 	}
+	bob.sendPayload("RML", []string{"11"}, blockPayload)
+	bob.expect("RML")
+	unblocked := alice.expect("NLN")
+	if len(unblocked.Args) < 3 || unblocked.Args[0] != "BSY" || unblocked.Args[1] != circleAddress {
+		t.Fatalf("unexpected circle unblock NLN %#v", unblocked.Args)
+	}
 	bob.conn.Close()
 }
 
