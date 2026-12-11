@@ -293,6 +293,7 @@ func (n *notificationSession) handleAdd(trid, list, targetEmail, displayName str
 	n.user.Revision = mutation.Revision
 	n.send("ADD", trid, list, fmt.Sprint(mutation.Revision), NormalizeEmail(targetEmail), displayName)
 	if list == "FL" {
+		n.server.hub.sendContactPresence(n, trid, targetEmail)
 		for _, reverse := range n.server.hub.notificationSessions(targetEmail) {
 			reverse.send("ADD", "0", "RL", fmt.Sprint(mutation.ReverseRevision), n.user.Email, n.user.DisplayName)
 		}

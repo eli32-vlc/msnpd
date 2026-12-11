@@ -152,20 +152,24 @@ func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
 		return
 	}
 	for _, contact := range contacts {
-		allowed, err := h.store.AllowsContact(contact.Email, ns.user.Email)
-		if err != nil || !allowed {
-			continue
-		}
-		status, online := h.presence(contact.Email)
-		if !online {
-			continue
-		}
-		contactUser, err := h.store.GetUser(contact.Email)
-		if err != nil {
-			continue
-		}
-		ns.send("ILN", trid, status, contactUser.Email, contactUser.DisplayName)
+		h.sendContactPresence(ns, trid, contact.Email)
 	}
+}
+
+func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
+	allowed, err := h.store.AllowsContact(email, ns.user.Email)
+	if err != nil || !allowed {
+		return
+	}
+	status, online := h.presence(email)
+	if !online {
+		return
+	}
+	contactUser, err := h.store.GetUser(email)
+	if err != nil {
+		return
+	}
+	ns.send("ILN", trid, status, contactUser.Email, contactUser.DisplayName)
 }
 
 func randomToken() (string, error) {
