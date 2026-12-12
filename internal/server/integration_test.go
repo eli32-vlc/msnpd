@@ -788,7 +788,7 @@ func TestMSNP9PresenceFallsBackToRoamingUserTileObject(t *testing.T) {
 		t.Fatalf("unexpected roaming tile ILN args %#v", iln.Args)
 	}
 	object := iln.Args[5]
-	if object == "<msnobj/>" || !strings.Contains(object, "%3Cmsnobj") || !strings.Contains(object, "Creator%3D%22bob%40example.com%22") || !strings.Contains(object, "SHA1D%3D%22") || !strings.Contains(object, "SHA1C%3D%22") {
+	if object == "<msnobj/>" || !strings.Contains(object, "<msnobj") || !strings.Contains(object, `Creator="bob@example.com"`) || !strings.Contains(object, `SHA1D="`) || !strings.Contains(object, `SHA1C="`) {
 		t.Fatalf("roaming tile object missing from ILN args %#v", iln.Args)
 	}
 }
@@ -1107,7 +1107,7 @@ func TestPendingMembershipLegacyLifecycle(t *testing.T) {
 	}
 }
 
-func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
+func TestMSNP11UUXAndGCF(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
 		{"alice@example.com", "Alice"},
@@ -1124,22 +1124,6 @@ func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
 	}
 	bob.send("CHG", "4", "NLN", "1073791012")
 	bob.expect("CHG")
-	challenge := bob.expect("CHL")
-	if len(challenge.Args) < 2 {
-		t.Fatalf("unexpected CHL args %#v", challenge.Args)
-	}
-	response := solveMSNP11Challenge("PROD0090YUAUV{2B", "YMM8C_H7KCQ2S_KL", challenge.Args[1])
-	bob.sendPayload("QRY", []string{"6", "PROD0090YUAUV{2B"}, []byte(response))
-	bob.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
-		line, err := bob.r.ReadString('\n')
-		if err != nil {
-			t.Fatalf("waiting for MSNP11 QRY response: %v", err)
-		}
-		if strings.HasPrefix(line, "QRY ") {
-			break
-		}
-	}
 	uuxPayload := []byte("<Data><PSM>hello</PSM><CurrentMedia></CurrentMedia></Data>")
 	bob.sendPayload("UUX", []string{"5"}, uuxPayload)
 	uux := bob.expect("UUX")
@@ -1654,6 +1638,59 @@ func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret,
 	return notification
 }
 
+func TestNotRSTReplacementClientCanLoginMSNP15WithoutProof(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/NotRST.srf", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-User", "alice@example.com")
+	req.Header.Set("X-Password", "secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	token := resp.Header.Get("X-Token")
+	if token == "" {
+		t.Fatal("NotRST did not return X-Token")
+	}
+
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", "MSNP15", "CVR0")
+	notification.expect("VER")
+	notification.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.5.1302", "msmsgs", "alice@example.com")
+	notification.expect("CVR")
+	notification.send("USR", "3", "SSO", "I", "alice@example.com")
+	notification.expect("GCF")
+	challenge := notification.expect("USR")
+	if len(challenge.Args) != 5 || challenge.Args[3] != "MBI_KEY_OLD" {
+		t.Fatalf("unexpected SSO challenge %#v", challenge.Args)
+	}
+	notification.send("USR", "4", "SSO", "S", token)
+	ok := notification.expect("USR")
+	if len(ok.Args) != 5 || ok.Args[1] != "OK" || ok.Args[2] != "alice@example.com" {
+		t.Fatalf("replacement client SSO login rejected %#v", ok.Args)
+	}
+
+	membership := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "FindMembership", token, `<serviceFilter><Types><ServiceType>Messenger</ServiceType></Types></serviceFilter>`)
+	if membership.StatusCode != http.StatusOK {
+		t.Fatalf("replacement client FindMembership status %d", membership.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, membership.Body)
+	membership.Body.Close()
+
+	findAll := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, `<abId>00000000-0000-0000-0000-000000000000</abId><abView>Full</abView><deltasOnly>false</deltasOnly>`)
+	if findAll.StatusCode != http.StatusOK {
+		t.Fatalf("replacement client ABFindAll status %d", findAll.StatusCode)
+	}
+	_, _ = io.Copy(io.Discard, findAll.Body)
+	findAll.Body.Close()
+}
+
 func TestRST2AuthenticatesMSNP18User(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
@@ -1766,10 +1803,6 @@ func TestMSNP15SSOLogin(t *testing.T) {
 
 	notification.send("CHG", "5", "NLN", "1073791012")
 	notification.expect("CHG")
-	chl := notification.expect("CHL")
-	response := solveMSNP11Challenge("PROD0113H11T8$X_", "RG@XY*28Q5QHS%Q5", chl.Args[1])
-	notification.sendPayload("QRY", []string{"6", "PROD0113H11T8$X_"}, []byte(response))
-	notification.expect("QRY")
 }
 
 func TestMSNP21RejectedInitialPUTDoesNotConsumeBootstrap(t *testing.T) {
@@ -2471,7 +2504,7 @@ func TestMultipartyBridgeMembershipAndDirectRoutingBoundaries(t *testing.T) {
 	if removed, _ := server.hub.removeMultipartyMember(groupID, "bob@example.com"); !removed {
 		t.Fatal("multiparty member was not removed for token revocation")
 	}
-	if _, err := server.hub.consumeToken(revokedToken, "bob@example.com", revokedChat.id); err == nil {
+	if _, err := server.hub.consumeToken(revokedToken, "bob@example.com", revokedChat.wireID); err == nil {
 		t.Fatal("multiparty removal did not revoke outstanding legacy invitation")
 	}
 
@@ -2907,11 +2940,6 @@ func TestMSNP18PrefixedPresenceAndNoILN(t *testing.T) {
 	if len(nln.Args) != 5 || nln.Args[0] != "NLN" || nln.Args[1] != "1:alice@example.com" || nln.Args[2] != "Alice" || nln.Args[3] != "2788999228:48" {
 		t.Fatalf("unexpected MSNP18 initial NLN args %#v", nln.Args)
 	}
-
-	challenge := bob.expect("CHL")
-	response := solveMSNP11Challenge("PROD0120PW!CCV9@", "C1BX{V4W}Q3*10SM", challenge.Args[1])
-	bob.sendPayload("QRY", []string{"6", "PROD0120PW!CCV9@", "32"}, []byte(response))
-	bob.expect("QRY")
 
 	alice.conn.Close()
 	fln := bob.expect("FLN")
@@ -3610,16 +3638,10 @@ func TestMSNP14PresenceNetworkIDsFQYAndXFR(t *testing.T) {
 	bob.expect("SBS")
 	bob.send("CHG", "4", "NLN", "1073791012")
 	bob.expect("CHG")
-	challenge := bob.expect("CHL")
-	response := solveMSNP11Challenge("PROD01065C%ZFN6F", "O4BG@C7BWLYQX?5G", challenge.Args[1])
-	bob.sendPayload("QRY", []string{"5", "PROD01065C%ZFN6F"}, []byte(response))
-	bob.expect("QRY")
-
 	alice := loginMSNPTWN(t, cfg, "MSNP14", "alice@example.com", "secret")
 	alice.expect("SBS")
 	alice.send("CHG", "4", "NLN", "1073791012")
 	alice.expect("CHG")
-	alice.expect("CHL")
 	alice.sendPayload("ADL", []string{"5"}, []byte(`<ml><d n="example.com"><c n="bob" l="3" t="1"/></d></ml>`))
 	iln := alice.expect("ILN")
 	alice.expect("ADL")
@@ -5152,7 +5174,7 @@ func TestSOAPDynamicItemsAndFindFriendsInCommon(t *testing.T) {
 	updateBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName>` + notifications + `<Changes>Notifications</Changes></DynamicItem></dynamicItems>`
 	missing := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "UpdateDynamicItem", token, updateBody)
 	missingBody := readSOAPText(t, missing)
-	if missing.StatusCode != http.StatusInternalServerError || !strings.Contains(missingBody, "DynamicItemDoesNotExist") {
+	if missing.StatusCode != http.StatusInternalServerError || !strings.Contains(missingBody, `<errorcode xmlns="http://www.msn.com/webservices/AddressBook">DynamicItemDoesNotExist</errorcode>`) {
 		t.Fatalf("missing dynamic item update status %d response %s", missing.StatusCode, missingBody)
 	}
 	addBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName></DynamicItem></dynamicItems>`
@@ -6802,10 +6824,13 @@ func TestMsgrConfigGetLegacy(t *testing.T) {
 	if !strings.Contains(text, "<url>http://"+cfg.HTTPAuthAddr+"/abservice/abservice.asmx</url>") {
 		t.Fatalf("legacy MsgrConfig missing dynamic address-book URL %q", text)
 	}
-	for _, required := range []string{"<AdMainCfg>", "<AdPhoneConfig>"} {
+	for _, required := range []string{"<AdMainCfg>", "<AdPhoneConfig>", "<TextAdRefresh>1</TextAdRefresh>"} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("legacy MsgrConfig missing %s in %q", required, text)
 		}
+	}
+	if strings.Contains(text, "<TextAdRefresh>0</TextAdRefresh>") || strings.Contains(text, "<TextAdRotation>0</TextAdRotation>") {
+		t.Fatalf("legacy MsgrConfig contains a zero text-ad divisor %q", text)
 	}
 	if strings.Contains(text, "<P2PConfig>") {
 		t.Fatalf("legacy MsgrConfig unexpectedly includes modern P2P config %q", text)
@@ -6828,10 +6853,13 @@ func TestMsgrConfigGetModern(t *testing.T) {
 	}
 	assertWellFormedXML(t, body)
 	text := string(body)
-	for _, required := range []string{"<P2PConfig>", "<TrustedDomains>", "<AbchCfg>"} {
+	for _, required := range []string{"<P2PConfig>", "<TrustedDomains>", "<AbchCfg>", "<TextAdRefresh>1</TextAdRefresh>"} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("modern MsgrConfig missing %s in %q", required, text)
 		}
+	}
+	if strings.Contains(text, "<TextAdRefresh>0</TextAdRefresh>") || strings.Contains(text, "<TextAdRotation>0</TextAdRotation>") {
+		t.Fatalf("modern MsgrConfig contains a zero text-ad divisor %q", text)
 	}
 }
 
@@ -7073,6 +7101,23 @@ func storageToken(t *testing.T, cfg Config, email, password string) string {
 
 const testUserTilePNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 const testUserTileDynamicBase64 = "TVNDRgAAAAA="
+
+func TestStorageCreateDocumentAcceptsWLM85StreamlessPhoto(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("carol@example.com", "Carol", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := storageToken(t, cfg, "carol@example.com", "secret")
+	cid := deterministicCID("carol@example.com")
+	storageCID := storageHexCID("carol@example.com")
+	body := `<parentHandle><RelationshipName>/UserTiles</RelationshipName><Alias><Name>` + cid + `</Name><NameSpace>MyCidStuff</NameSpace></Alias></parentHandle><document xsi:type="Photo"></DocumentStreams></document><relationshipName>Messenger User Tile</relationshipName>`
+	response := schematizedStoreRequest(t, cfg, "CreateDocument", token, body, "")
+	created := readResponseText(t, response)
+	if !strings.Contains(created, "<CreateDocumentResult>"+storageCID+"!205</CreateDocumentResult>") {
+		t.Fatalf("streamless CreateDocument failed %s", created)
+	}
+	assertWellFormedXML(t, []byte(created))
+}
 
 func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	cfg, store := startTestServer(t)

@@ -228,7 +228,7 @@ func (s *Server) handleNotRST(w http.ResponseWriter, r *http.Request) {
 	}
 	user, authErr := s.store.AuthenticatePassword(r.Header.Get("X-User"), r.Header.Get("X-Password"))
 	if authErr == nil {
-		token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainMessenger, "")
+		token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainReplacement, "")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return

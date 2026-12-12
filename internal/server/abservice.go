@@ -372,13 +372,25 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		if errors.Is(err, errFullSyncRequired) {
 			writeSOAPFullSyncFault(w, info.action)
 		} else {
-			writeSOAPFault(w, mutationFaultMessage(err))
+			writeSOAPMutationFault(w, info.action, err)
 		}
 		return
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(response))
+}
+
+func writeSOAPMutationFault(w http.ResponseWriter, action string, err error) {
+	if !errors.Is(err, errDynamicItemMissing) {
+		writeSOAPFault(w, mutationFaultMessage(err))
+		return
+	}
+	message := "Dynamic item does not exist"
+	code := "DynamicItemDoesNotExist"
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	w.WriteHeader(http.StatusInternalServerError)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body><soap:Fault><faultcode>soap:Client</faultcode><faultstring>%s</faultstring><faultactor>http://www.msn.com/webservices/AddressBook/%s</faultactor><detail><errorcode xmlns="http://www.msn.com/webservices/AddressBook">%s</errorcode><errorstring xmlns="http://www.msn.com/webservices/AddressBook">%s</errorstring><machineName xmlns="http://www.msn.com/webservices/AddressBook">msnpd</machineName><additionalDetails><originalExceptionErrorMessage>%s</originalExceptionErrorMessage></additionalDetails></detail></soap:Fault></soap:Body></soap:Envelope>`, xmlEscape(message), xmlEscape(action), xmlEscape(code), xmlEscape(message), xmlEscape(message))
 }
 
 func writeSOAPFullSyncFault(w http.ResponseWriter, action string) {
@@ -800,15 +812,6 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	writeContactProfileFragment(out, fragments, "locations", "")
 	writeContactProfileFragment(out, fragments, "webSites", "")
 	writeContactProfileFragment(out, fragments, "annotations", "")
-	if len(contactGroups) > 0 {
-		out.WriteString(`<groupIds>`)
-		for _, guid := range contactGroups {
-			out.WriteString(`<guid>`)
-			out.WriteString(guid)
-			out.WriteString(`</guid>`)
-		}
-		out.WriteString(`</groupIds>`)
-	}
 	out.WriteString(`<contactType>Regular</contactType><quickName>`)
 	out.WriteString(xmlEscape(displayName))
 	out.WriteString(`</quickName>`)
@@ -820,13 +823,23 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	if !telephone {
 		out.WriteString(`<passportName>`)
 		out.WriteString(xmlEscape(contact.Email))
-		out.WriteString(`</passportName>`)
+		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
 	}
 	out.WriteString(`<displayName>`)
 	out.WriteString(xmlEscape(displayName))
-	out.WriteString(`</displayName><puid>0</puid><CID>`)
+	out.WriteString(`</displayName><puid>0</puid>`)
+	if len(contactGroups) > 0 {
+		out.WriteString(`<groupIds>`)
+		for _, guid := range contactGroups {
+			out.WriteString(`<guid>`)
+			out.WriteString(guid)
+			out.WriteString(`</guid>`)
+		}
+		out.WriteString(`</groupIds>`)
+	}
+	out.WriteString(`<CID>`)
 	out.WriteString(deterministicCID(contact.Email))
-	out.WriteString(`</CID>`)
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible>`)
 	writeContactProfileFragment(out, fragments, "comment", "")
 	writeContactProfileFragment(out, fragments, "isMobileIMEnabled", `<isMobileIMEnabled>`+strconv.FormatBool(telephone)+`</isMobileIMEnabled>`)
 	out.WriteString(`<isMessengerUser>true</isMessengerUser>`)
@@ -842,8 +855,6 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	writeContactProfileFragment(out, fragments, "Anniversary", "")
 	writeContactProfileFragment(out, fragments, "Gender", `<Gender>Unspecified</Gender>`)
 	writeContactProfileFragment(out, fragments, "TimeZone", `<TimeZone>None</TimeZone>`)
-	out.WriteString(`<IsPassportNameHidden>false</IsPassportNameHidden>`)
-	writeContactProfileFragment(out, fragments, "IsNotMobileVisible", `<IsNotMobileVisible>false</IsNotMobileVisible>`)
 	writeContactProfileFragment(out, fragments, "FileAs", "")
 	out.WriteString(`</contactInfo><propertiesChanged /><fDeleted>`)
 	out.WriteString(strconv.FormatBool(contact.Deleted))
@@ -888,11 +899,11 @@ func renderABMeContact(out *strings.Builder, user *User, now string, fragments m
 	writeContactProfileFragment(out, fragments, "NameTitle", "")
 	out.WriteString(`<passportName>`)
 	out.WriteString(xmlEscape(user.Email))
-	out.WriteString(`</passportName><displayName>`)
+	out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden><displayName>`)
 	out.WriteString(xmlEscape(user.DisplayName))
 	out.WriteString(`</displayName><puid>0</puid><CID>`)
 	out.WriteString(deterministicCID(user.Email))
-	out.WriteString(`</CID>`)
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible>`)
 	writeContactProfileFragment(out, fragments, "comment", "")
 	writeContactProfileFragment(out, fragments, "isMobileIMEnabled", `<isMobileIMEnabled>false</isMobileIMEnabled>`)
 	out.WriteString(`<isMessengerUser>false</isMessengerUser>`)

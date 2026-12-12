@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -78,12 +77,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		token := args[2]
-		sessionID, ok := tokenSessionID(token)
-		if !ok {
-			s.send("911", trid)
-			return false
-		}
-		chat, err := s.server.hub.consumeToken(token, email, sessionID)
+		chat, err := s.server.hub.consumeToken(token, email)
 		if err != nil {
 			s.send("911", trid)
 			return false
@@ -120,8 +114,8 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		token := args[2]
-		sessionID, err := strconv.ParseUint(args[3], 10, 64)
-		if err != nil {
+		sessionID := args[3]
+		if sessionID == "" || len(sessionID) > 64 {
 			return false
 		}
 		chat, err := s.server.hub.consumeToken(token, email, sessionID)
@@ -263,15 +257,6 @@ func expandSwitchboardRoster(roster []*switchboardSession, viewerDialect int) []
 	return out
 }
 
-func tokenSessionID(token string) (uint64, bool) {
-	prefix, _, ok := strings.Cut(token, ".")
-	if !ok {
-		return 0, false
-	}
-	id, err := strconv.ParseUint(prefix, 10, 64)
-	return id, err == nil
-}
-
 func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	if !ValidEmail(inviteeEmail) {
 		s.send("208", trid)
@@ -364,18 +349,18 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	for i, ns := range recipients {
 		s.server.hub.bindInviteRecipient(tokens[i], ns)
 		rngArgs := []string{
-			fmt.Sprint(s.chat.id), s.server.publicServiceAddrWithOverride("switchboard", s.server.cfg.SwitchboardAddr, s.server.cfg.SwitchboardPublicAddr),
+			s.chat.wireID, s.server.publicServiceAddrWithOverride("switchboard", s.server.cfg.SwitchboardAddr, s.server.cfg.SwitchboardPublicAddr),
 			"CKI", tokens[i], s.user.Email, s.user.DisplayName,
 		}
 		if ns.dialect >= 13 {
-			rngArgs = append(rngArgs, "U", "messenger.msn.com")
+			rngArgs = append(rngArgs, "U", "messenger.hotmail.com")
 		}
 		if ns.dialect >= 14 {
 			rngArgs = append(rngArgs, "1")
 		}
 		ns.send("RNG", rngArgs...)
 	}
-	s.send("CAL", trid, "RINGING", fmt.Sprint(s.chat.id))
+	s.send("CAL", trid, "RINGING", s.chat.wireID)
 	if selfInvite {
 		dialect := s.server.hub.notificationDialectForEndpoint(s.user.Email, s.machineGUID)
 		if dialect >= 16 {

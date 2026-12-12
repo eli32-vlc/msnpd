@@ -202,6 +202,7 @@ const (
 	tokenDomainDirectory      = "directory.services.live.com"
 	tokenDomainRPST           = "rpstauth.live.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
+	tokenDomainReplacement    = "replacementclient.msnpd.local"
 )
 
 type Store struct {
@@ -996,6 +997,9 @@ func (s *Store) createAuthTokenWithSecretLength(email string, lifetime time.Dura
 }
 
 func authTokenDomainAllowed(actual string, accepted ...string) bool {
+	if strings.EqualFold(actual, tokenDomainReplacement) {
+		return true
+	}
 	for _, domain := range accepted {
 		if strings.EqualFold(actual, domain) {
 			return true

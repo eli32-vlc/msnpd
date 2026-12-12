@@ -44,6 +44,7 @@ type chatToken struct {
 
 type chat struct {
 	id           uint64
+	wireID       string
 	multipartyID atomic.Pointer[string]
 
 	bridgeMu         sync.Mutex
@@ -1049,21 +1050,39 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 const authTokenBytes = 18
 
 func randomToken() (string, error) {
-	buf := make([]byte, authTokenBytes)
+	return randomTokenBytes(authTokenBytes)
+}
+
+func randomSwitchboardToken() (string, error) {
+	return randomTokenBytes(10)
+}
+
+func randomTokenBytes(size int) (string, error) {
+	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
 }
 
+func newChat(id uint64) *chat {
+	wireID, err := randomTokenBytes(16)
+	if err != nil {
+		wireID = fmt.Sprintf("%032x", id)
+	}
+	if len(wireID) > 31 {
+		wireID = wireID[:31]
+	}
+	return &chat{id: id, wireID: wireID, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+}
+
 func (h *hub) createChat(email string) (*chat, string, error) {
-	secret, err := randomToken()
+	token, err := randomSwitchboardToken()
 	if err != nil {
 		return nil, "", err
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
-	token := fmt.Sprintf("%d.%s", id, secret)
+	c := newChat(id)
 	h.mu.Lock()
 	h.chats[id] = c
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
@@ -1073,7 +1092,7 @@ func (h *hub) createChat(email string) (*chat, string, error) {
 
 func (h *hub) createBridgeChat() *chat {
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c := newChat(id)
 	h.mu.Lock()
 	h.chats[id] = c
 	h.mu.Unlock()
@@ -1100,7 +1119,7 @@ func (h *hub) ensureMultipartyBridgeChat(groupID string) *chat {
 		}
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c := newChat(id)
 	c.setMultipartyGroupID(groupID)
 	h.chats[id] = c
 	return c
@@ -1141,11 +1160,10 @@ func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
 }
 
 func (h *hub) createInvite(c *chat, email string) (string, error) {
-	secret, err := randomToken()
+	token, err := randomSwitchboardToken()
 	if err != nil {
 		return "", err
 	}
-	token := fmt.Sprintf("%d.%s", c.id, secret)
 	h.mu.Lock()
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
@@ -1174,11 +1192,11 @@ func (h *hub) bindInviteRecipient(token string, recipient *notificationSession) 
 	h.mu.Unlock()
 }
 
-func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error) {
+func (h *hub) consumeToken(token, email string, sessionID ...string) (*chat, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	entry, ok := h.tokens[token]
-	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || entry.chat.id != sessionID {
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || (len(sessionID) != 0 && !strings.EqualFold(entry.chat.wireID, sessionID[0])) {
 		return nil, errors.New("invalid switchboard token")
 	}
 	delete(h.tokens, token)

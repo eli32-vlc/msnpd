@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eli32-vlc/msnpd/internal/msnp"
 )
 
 const msnp21ZeroEndpoint = "{00000000-0000-0000-0000-000000000000}"
@@ -201,7 +203,7 @@ func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bo
 	_, observed, _ := h.presenceSession(changedUser.Email)
 	if observed != nil {
 		if msnobj := h.presenceObjectReference(observed); msnobj != "" {
-			userTile = `<UserTileLocation>` + xmlEscape(msnobj) + `</UserTileLocation>`
+			userTile = `<UserTileLocation>` + xmlEscape(msnp.EncodeMSNObject(msnobj)) + `</UserTileLocation>`
 		}
 	}
 	peService := `<s n="PE">` + userTile + `<FriendlyName>` + xmlEscape(changedUser.DisplayName) + `</FriendlyName><RUM>` + xmlEscape(userDataPayloadField(uux, "RUM")) + `</RUM><PSM>` + xmlEscape(userDataPayloadField(uux, "PSM")) + `</PSM><DDP>` + xmlEscape(userDataPayloadField(uux, "DDP")) + `</DDP><ColorScheme>` + xmlEscape(userDataPayloadField(uux, "ColorScheme")) + `</ColorScheme><Scene>` + xmlEscape(userDataPayloadField(uux, "Scene")) + `</Scene><SignatureSound>` + xmlEscape(userDataPayloadField(uux, "SignatureSound")) + `</SignatureSound></s>`
@@ -416,7 +418,7 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		case "PE":
 			if node := xmlChild(service, "UserTileLocation"); node != nil {
 				msnobjSet = true
-				msnobj = xmlRawText(node)
+				msnobj = msnp.DecodeMSNObject(xmlRawText(node))
 			}
 			if node := xmlChild(service, "FriendlyName"); node != nil {
 				friendlyNameSet = true

@@ -171,6 +171,9 @@ func write(w *bufio.Writer, command string, args []string, payload []byte) error
 }
 
 func Encode(s string) string {
+	if strings.HasPrefix(s, "<msnobj") {
+		return EncodeMSNObject(s)
+	}
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -181,6 +184,31 @@ func Encode(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func EncodeMSNObject(s string) string {
+	const unsafe = " \"#%&+,/:;<=>?@[\\]^`{|}"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 126 || strings.IndexByte(unsafe, c) >= 0 {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func DecodeMSNObject(s string) string {
+	if strings.Contains(s, "<") || !strings.Contains(s, "%") {
+		return s
+	}
+	decoded, err := Decode(s)
+	if err != nil {
+		return s
+	}
+	return decoded
 }
 
 func Decode(s string) (string, error) {

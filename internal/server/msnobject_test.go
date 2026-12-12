@@ -12,19 +12,19 @@ func TestUserTileObjectReferenceChecksum(t *testing.T) {
 	data := []byte("tile")
 	reference := userTileObjectReference("example@hotmail.com", data)
 	for _, expected := range []string{
-		"%3Cmsnobj%20Creator%3D%22example%40hotmail.com%22",
-		"Size%3D%224%22",
-		"Type%3D%223%22",
-		"Location%3D%22usertile.dat%22",
-		"SHA1D%3D%22",
-		"SHA1C%3D%22",
+		`<msnobj Creator="example@hotmail.com"`,
+		"Size=\"4\"",
+		"Type=\"3\"",
+		"Location=\"usertile.dat\"",
+		"SHA1D=\"",
+		"SHA1C=\"",
 	} {
 		if !strings.Contains(reference, expected) {
 			t.Fatalf("object reference missing %s: %s", expected, reference)
 		}
 	}
 	sha1d := base64.StdEncoding.EncodeToString(sha1sum(data))
-	if !strings.Contains(reference, msnObjectURLEncode(sha1d)) {
+	if !strings.Contains(reference, sha1d) {
 		t.Fatalf("object reference does not contain encoded SHA1D %s: %s", sha1d, reference)
 	}
 }

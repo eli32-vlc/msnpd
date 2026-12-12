@@ -22,7 +22,7 @@ func TestHubExpiresUnusedSwitchboardState(t *testing.T) {
 	}
 	created := c.emptySince
 	h.expireSwitchboardState(created.Add(switchboardTokenTTL + time.Second))
-	if _, err := h.consumeToken(token, "alice@example.com", c.id); err == nil {
+	if _, err := h.consumeToken(token, "alice@example.com", c.wireID); err == nil {
 		t.Fatal("expired creator token should be invalid")
 	}
 	h.mu.RLock()

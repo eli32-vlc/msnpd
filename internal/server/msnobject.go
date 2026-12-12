@@ -4,24 +4,8 @@ import (
 	"crypto/sha1"
 	"encoding/base64"
 	"fmt"
-	"strings"
 	"time"
 )
-
-func msnObjectURLEncode(value string) string {
-	const unsafe = " \"#%&+,/:;<=>?@[\\]^`{|}"
-	var out strings.Builder
-	out.Grow(len(value) * 3)
-	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if c <= ' ' || c >= 126 || strings.IndexByte(unsafe, c) >= 0 {
-			fmt.Fprintf(&out, "%%%02X", c)
-			continue
-		}
-		out.WriteByte(c)
-	}
-	return out.String()
-}
 
 func userTileObjectReference(email string, data []byte) string {
 	sha1d := base64.StdEncoding.EncodeToString(sha1sum(data))
@@ -29,7 +13,7 @@ func userTileObjectReference(email string, data []byte) string {
 	checksumInput := "Creator" + email + "Size" + fmt.Sprint(len(data)) + "Type3Location" + location + "FriendlyAAA=SHA1D" + sha1d
 	sha1c := base64.StdEncoding.EncodeToString(sha1sum([]byte(checksumInput)))
 	plain := `<msnobj Creator="` + xmlEscape(email) + `" Size="` + fmt.Sprint(len(data)) + `" Type="3" Location="` + location + `" Friendly="AAA=" SHA1D="` + sha1d + `" SHA1C="` + sha1c + `" />`
-	return msnObjectURLEncode(plain)
+	return plain
 }
 
 func sha1sum(data []byte) []byte {

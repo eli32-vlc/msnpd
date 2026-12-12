@@ -121,13 +121,13 @@ func (s *Server) renderMsgrConfig(r *http.Request, modern bool) string {
 		out.WriteString(`<AdMainConfig><AdDownloadTimeInMinutes>120</AdDownloadTimeInMinutes><AdMainCfg>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdMainCfg></AdMainConfig><AdPhoneConfig>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdPhoneConfig>`)
 	}
 	if modern {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRotation>0</TextAdRotation><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRefresh>1</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	} else {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdBanner20URL><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdBanner20URL><TextAdRefresh>1</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	}
 	out.WriteString(`<AppDirPageURL>` + xmlEscape(baseURL) + `/</AppDirPageURL><AppDirSeviceURL>` + xmlEscape(baseURL) + `/</AppDirSeviceURL><AppDirVersionURL>` + xmlEscape(baseURL) + `/</AppDirVersionURL></AppDirConfig>`)
 	out.WriteString(msgrConfigSearch())
-	out.WriteString(`<MsnTodayConfig><MsnTodaySiteID>6528</MsnTodaySiteID><MsnTodayURL>` + xmlEscape(baseURL) + `/</MsnTodayURL><Flags>2</Flags></MsnTodayConfig><OneCare Enabled="0"/><PE Tracking=""/><PremiumAV Visibility="0"/><PSTNOut Hidden="1"/><ReportAbuse><ReportAbuseSID>0</ReportAbuseSID><ReportAbuseURL>` + xmlEscape(baseURL) + `/</ReportAbuseURL></ReportAbuse><SDrive Enabled="false"/><TermsOfUse><TermsOfUseSID>956</TermsOfUseSID><TermsOfUseURL>` + xmlEscape(baseURL) + `/</TermsOfUseURL></TermsOfUse><VoiceClip Hidden="1"/><VoiceVideo><DisableSipProxyInviteTest>1</DisableSipProxyInviteTest><DisableSipProxyCapability>1</DisableSipProxyCapability><DisableSipProxyInvite>1</DisableSipProxyInvite><DisableSipProxyCapability2>1</DisableSipProxyCapability2><DisableSipProxyInvite2>1</DisableSipProxyInvite2></VoiceVideo></LocalizedConfig></MsgrConfig>`)
+	out.WriteString(`<MsnTodayConfig><MsnTodaySiteID>6528</MsnTodaySiteID><MsnTodayURL>` + xmlEscape(baseURL) + `/</MsnTodayURL><Flags>2</Flags></MsnTodayConfig><OneCare Enabled="0"/><PE Tracking=""/><PremiumAV Visibility="0"/><PSTNOut Hidden="1"/><ReportAbuse><ReportAbuseSID>0</ReportAbuseSID><ReportAbuseURL>` + xmlEscape(baseURL) + `/</ReportAbuseURL></ReportAbuse><SDrive Enabled="false"/><TermsOfUse><TermsOfUseSID>956</TermsOfUseSID><TermsOfUseURL>` + xmlEscape(baseURL) + `/</TermsOfUseURL></TermsOfUse><VoiceClip Hidden="0"/><VoiceVideo><DisableSipProxyInviteTest>0</DisableSipProxyInviteTest><DisableSipProxyCapability>1</DisableSipProxyCapability><DisableSipProxyInvite>1</DisableSipProxyInvite><DisableSipProxyCapability2>0</DisableSipProxyCapability2><DisableSipProxyInvite2>1</DisableSipProxyInvite2></VoiceVideo></LocalizedConfig></MsgrConfig>`)
 	return out.String()
 }
 

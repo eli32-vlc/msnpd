@@ -161,3 +161,23 @@ func TestReadVASRequestWithPayload(t *testing.T) {
 		t.Fatalf("unexpected VAS request %#v payload %q", msg.Args, msg.Payload)
 	}
 }
+
+func TestMSNObjectCanonicalWireEncoding(t *testing.T) {
+	object := `<msnobj Creator="bob@example.com" Size="4" Type="3" Location="usertile.dat" Friendly="AAA=" SHA1D="abc+/=" />`
+	encoded := Encode(object)
+	for _, disallowed := range []string{"<", " ", "\"", "@", "/", "=", "+", "?"} {
+		if strings.Contains(encoded, disallowed) {
+			t.Fatalf("MSNObject wire encoding contains %q: %s", disallowed, encoded)
+		}
+	}
+	if !strings.HasPrefix(encoded, "%3Cmsnobj%20Creator%3D%22bob%40example.com%22") {
+		t.Fatalf("unexpected MSNObject wire encoding %s", encoded)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil || decoded != object {
+		t.Fatalf("MSNObject round trip failed %q %v", decoded, err)
+	}
+	if DecodeMSNObject(encoded) != object {
+		t.Fatalf("DecodeMSNObject did not decode wire object")
+	}
+}

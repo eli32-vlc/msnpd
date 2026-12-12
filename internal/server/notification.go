@@ -461,7 +461,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
 			n.sendInitialOIMMetadata()
-			if n.dialect >= 6 {
+			if n.dialect >= 6 && n.dialect < 11 {
 				n.sendChallenge()
 			}
 		}
@@ -721,7 +721,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			user, binarySecret, err = n.server.store.AuthenticateTokenWithSecret(n.pendingEmail, ticket, tokenDomainMessengerClear)
 			challenge := n.rpsChallenge
 			n.rpsChallenge = ""
-			if err == nil && (len(args) < 4 || challenge == "" || binarySecret == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
+			if err == nil && binarySecret != "" && (len(args) < 4 || challenge == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
 				err = errors.New("invalid RPS response")
 			}
 			if err == nil && n.dialect >= 16 {

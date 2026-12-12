@@ -34,6 +34,10 @@ func (s *Server) handleSchematizedStore(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
+	// WLM 8.5 serializes a streamless roaming photo document with the
+	// closing DocumentStreams tag but no opening tag. Treat that known
+	// serialization as the empty element the client means.
+	body = bytes.ReplaceAll(body, []byte(`<document xsi:type="Photo"></DocumentStreams></document>`), []byte(`<document xsi:type="Photo"><DocumentStreams /></document>`))
 	info, err := parseSOAPRequest(body)
 	if err != nil {
 		writeSOAPFault(w, "Invalid SOAP request")
@@ -526,6 +530,14 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 		dynamicMimeType = mimeType
 	}
 	if data == nil {
+		if create && len(streams) == 0 {
+			if relationship == "Messenger User Tile" {
+				if err := s.store.SaveStorageRelationship(user.Email, storageObjectID(user.Email, "118"), storageObjectID(user.Email, "205"), "/UserTiles"); err != nil {
+					return "", err
+				}
+			}
+			return `<CreateDocumentResponse xmlns="` + ns + `"><CreateDocumentResult>` + xmlEscape(storageObjectID(user.Email, "205")) + `</CreateDocumentResult></CreateDocumentResponse>`, nil
+		}
 		return "", errors.New("Missing user tile data")
 	}
 	if !create {
