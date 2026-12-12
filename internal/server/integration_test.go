@@ -3306,6 +3306,13 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="16"`) {
 		t.Fatalf("unexpected pending ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)
 	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	removeAllowPayload := []byte(`<ml><d n="example.com"><c n="bob" l="2" t="1"/></d></ml>`)
 	alice.sendPayload("RML", []string{"6"}, removeAllowPayload)
@@ -3322,8 +3329,12 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 	alice.sendPayload("RML", []string{"7"}, removeForwardPayload)
 	alice.expect("RML")
 	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
-	if err != ErrContactMissing && (err != nil || flags.Forward) {
-		t.Fatalf("RML did not clear FL %#v: %v", flags, err)
+	if err != nil || flags.Forward || flags.Deleted {
+		t.Fatalf("RML did not preserve an active contact resource while clearing FL %#v: %v", flags, err)
+	}
+	groups, err := store.ContactGroups("alice@example.com", "bob@example.com")
+	if err != nil || len(groups) != 1 || groups[0] != group.ID {
+		t.Fatalf("RML discarded contact group membership %v: %v", groups, err)
 	}
 	reverseRML := bob.expect("RML")
 	if len(reverseRML.Args) != 1 || reverseRML.Args[0] != "0" || !strings.Contains(string(reverseRML.Payload), `l="16"`) {
