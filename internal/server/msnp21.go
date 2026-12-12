@@ -233,7 +233,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 	if !selfMessage && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
 		bridgeStatus = n.bridgeMSNP21SDG(recipient, inner, body)
 	}
-	if bridgeStatus == bridgeSendQueueFull {
+	if !delivered && bridgeStatus == bridgeSendQueueFull {
 		n.send("801", trid)
 		return
 	}
