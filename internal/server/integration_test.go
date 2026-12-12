@@ -4467,6 +4467,21 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("ABFindAll omitted favorite group flag:\n%s", findGroups)
 	}
 
+	standaloneGroupAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("erin@example.com")+`</contactId></Contact></contacts>`)
+	defer standaloneGroupAdd.Body.Close()
+	if standaloneGroupAdd.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(standaloneGroupAdd.Body)
+		t.Fatalf("standalone ABGroupContactAdd status %d response %s", standaloneGroupAdd.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "erin@example.com")
+	if err != nil || flags.Forward || flags.Deleted {
+		t.Fatalf("grouping a standalone contact changed its connection or resource state: %#v %v", flags, err)
+	}
+	erinGroups, err := store.ContactGroups("alice@example.com", "erin@example.com")
+	if err != nil || len(erinGroups) != 1 || erinGroups[0] != addedGroup.ID {
+		t.Fatalf("standalone contact was not grouped: %#v %v", erinGroups, err)
+	}
+
 	groupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactInfo><passportName>carol@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts>`)
 	defer groupContactAdd.Body.Close()
 	if groupContactAdd.StatusCode != http.StatusOK {
@@ -4552,9 +4567,13 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 			t.Fatalf("contact groups after delete for %s: %#v %v", email, contactGroups, err)
 		}
 	}
-	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
 	if err != nil || !flags.Forward {
-		t.Fatalf("ungrouped contact lost forward membership: %#v %v", flags, err)
+		t.Fatalf("ungrouped connected contact lost forward membership: %#v %v", flags, err)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err != nil || flags.Forward || flags.Deleted {
+		t.Fatalf("ungrouped resource-only contact has incorrect state: %#v %v", flags, err)
 	}
 	abAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABAdd", token, `<abInfo><name/><ownerPuid>0</ownerPuid><ownerEmail>alice@example.com</ownerEmail><fDefault>true</fDefault></abInfo>`)
 	defer abAdd.Body.Close()

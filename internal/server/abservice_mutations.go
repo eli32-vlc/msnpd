@@ -761,7 +761,7 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 			contactID := xmlText(xmlChild(contactXML, "contactId"))
 			contactInfo := xmlChild(contactXML, "contactInfo")
 			if contactID != "" {
-				email, err := s.contactEmailForUUID(user, contactID, true)
+				email, err := s.contactEmailForUUID(user, contactID, false)
 				if err != nil {
 					return nil, err
 				}
@@ -780,7 +780,7 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 	}
 	if len(contacts) == 0 {
 		if contactID := xmlText(xmlFind(action, "contactId")); contactID != "" {
-			email, err := s.contactEmailForUUID(user, contactID, true)
+			email, err := s.contactEmailForUUID(user, contactID, false)
 			if err != nil {
 				return nil, err
 			}
@@ -833,7 +833,7 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 	}
 	for _, contact := range contacts {
 		for _, groupID := range groupIDs {
-			mutation, err := s.store.AddContactToGroup(user.Email, contact.email, contact.displayName, groupID)
+			mutation, err := s.store.AddContactResourceToGroup(user.Email, contact.email, contact.displayName, groupID)
 			if err != nil {
 				return "", err
 			}

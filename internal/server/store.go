@@ -1266,6 +1266,10 @@ func (s *Store) CreateContactResource(ownerEmail, targetEmail, displayName strin
 	return s.addContact(ownerEmail, "RESOURCE", targetEmail, displayName, nil)
 }
 
+func (s *Store) AddContactResourceToGroup(ownerEmail, targetEmail, displayName string, groupID int) (*ContactMutation, error) {
+	return s.addContact(ownerEmail, "RESOURCE_GROUP", targetEmail, displayName, &groupID)
+}
+
 func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, groupID *int) (*ContactMutation, error) {
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
@@ -1335,6 +1339,7 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		if existing && deletedInt == 0 {
 			return nil, ErrContactExists
 		}
+	case "RESOURCE_GROUP":
 	case "AL":
 		if allow {
 			return nil, ErrContactExists
@@ -1366,7 +1371,7 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	if !existing {
 		deleted = upperList == "AL" || upperList == "BL"
 	}
-	if upperList == "FL" || upperList == "RESOURCE" {
+	if upperList == "FL" || upperList == "RESOURCE" || upperList == "RESOURCE_GROUP" {
 		deleted = false
 	}
 	switch upperList {
