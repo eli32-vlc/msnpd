@@ -1727,7 +1727,11 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 	sort.Strings(emails)
 	contacts := make([]Contact, 0, len(emails))
 	for _, email := range emails {
-		contacts = append(contacts, combined[email])
+		contact := combined[email]
+		if !contact.Forward && !contact.Allow && !contact.Block && !contact.Reverse {
+			continue
+		}
+		contacts = append(contacts, contact)
 	}
 	return contacts, nil
 }

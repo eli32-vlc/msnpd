@@ -471,3 +471,36 @@ func TestStoreCircleInvitations(t *testing.T) {
 		t.Fatalf("former member circle update error %v", err)
 	}
 }
+
+func TestCombinedContactsOmitsEmptyTombstones(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveContact("alice@example.com", "FL", "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	contacts, err := store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contacts) != 0 {
+		t.Fatalf("empty contact tombstone appeared in combined contacts: %#v", contacts)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	contacts, err = store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contacts) != 1 || !contacts[0].Reverse || contacts[0].Forward {
+		t.Fatalf("reverse-only contact missing or incorrectly revived: %#v", contacts)
+	}
+}
