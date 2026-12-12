@@ -1218,11 +1218,17 @@ func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName
 func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
-	delivered := false
-	for _, participant := range c.roster(nil) {
-		if participant.bridge || participant.joining || NormalizeEmail(participant.user.Email) != recipientEmail {
-			continue
+	c.mu.Lock()
+	recipients := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		if !participant.bridge && !participant.joining && NormalizeEmail(participant.user.Email) == recipientEmail {
+			recipients = append(recipients, participant)
 		}
+	}
+	sort.Slice(recipients, func(i, j int) bool { return recipients[i].joinOrder < recipients[j].joinOrder })
+	c.mu.Unlock()
+	delivered := false
+	for _, participant := range recipients {
 		if err := participant.sendPayload("MSG", []string{senderEmail, displayName}, payload); err == nil {
 			delivered = true
 		}
