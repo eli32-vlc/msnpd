@@ -1123,20 +1123,34 @@ func (c *chat) realParticipantsLocked() int {
 	return count
 }
 
+func (c *chat) takeQueuedBridgeMessagesLocked(recipientEmail string) []bridgeQueuedMessage {
+	var messages []bridgeQueuedMessage
+	remaining := c.bridgeMessages[:0]
+	for _, message := range c.bridgeMessages {
+		if message.recipientEmail == recipientEmail {
+			messages = append(messages, message)
+		} else {
+			remaining = append(remaining, message)
+		}
+	}
+	c.bridgeMessages = remaining
+	return messages
+}
+
 func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bridgeSendStatus {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
 	c.bridgeMu.Lock()
 	defer c.bridgeMu.Unlock()
 	c.mu.Lock()
-	recipients := make([]*switchboardSession, 0, len(c.participants))
+	recipientOnline := false
 	for participant := range c.participants {
-		if participant.bridge || NormalizeEmail(participant.user.Email) != recipientEmail {
-			continue
+		if !participant.bridge && !participant.joining && NormalizeEmail(participant.user.Email) == recipientEmail {
+			recipientOnline = true
+			break
 		}
-		recipients = append(recipients, participant)
 	}
-	if len(recipients) == 0 || c.joining > 0 || len(c.bridgeMessages) > 0 {
+	if !recipientOnline {
 		if len(c.bridgeMessages) >= bridgeQueuedMessageLimit {
 			c.mu.Unlock()
 			return bridgeSendQueueFull
@@ -1145,7 +1159,11 @@ func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName
 		c.mu.Unlock()
 		return bridgeSendAccepted
 	}
+	queued := c.takeQueuedBridgeMessagesLocked(recipientEmail)
 	c.mu.Unlock()
+	for _, message := range queued {
+		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
+	}
 	if c.broadcastBridgeMessage(senderEmail, recipientEmail, displayName, payload) {
 		return bridgeSendAccepted
 	}
@@ -1157,7 +1175,7 @@ func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName s
 	recipientEmail = NormalizeEmail(recipientEmail)
 	delivered := false
 	for _, participant := range c.roster(nil) {
-		if participant.bridge || NormalizeEmail(participant.user.Email) != recipientEmail {
+		if participant.bridge || participant.joining || NormalizeEmail(participant.user.Email) != recipientEmail {
 			continue
 		}
 		if err := participant.sendPayload("MSG", []string{senderEmail, displayName}, payload); err == nil {
@@ -1177,8 +1195,7 @@ func (c *chat) completeJoin(ss *switchboardSession) {
 			c.joining--
 		}
 	}
-	messages := append([]bridgeQueuedMessage(nil), c.bridgeMessages...)
-	c.bridgeMessages = nil
+	messages := c.takeQueuedBridgeMessagesLocked(NormalizeEmail(ss.user.Email))
 	c.mu.Unlock()
 	for _, message := range messages {
 		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)

@@ -221,3 +221,45 @@ func TestBridgedDirectMessageOnlyReachesNamedRecipient(t *testing.T) {
 		t.Fatalf("group participant received direct message %q", carolConn.buf.String())
 	}
 }
+
+func TestBridgePendingInviteDoesNotStallActiveRecipient(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	bobConn := &memoryConn{}
+	bob := &switchboardSession{conn: newWireConn(bobConn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
+	c.join(bob)
+	c.completeJoin(bob)
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nmessage")
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "carol@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("queued invitee message status %v", status)
+	}
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("active recipient message status %v", status)
+	}
+	if !strings.Contains(bobConn.buf.String(), "message") {
+		t.Fatalf("active recipient was stalled behind pending invite %q", bobConn.buf.String())
+	}
+}
+
+func TestBridgeJoinOnlyDrainsJoiningRecipient(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nwaiting")
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "carol@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("queued invitee message status %v", status)
+	}
+	bob := &switchboardSession{conn: newWireConn(&memoryConn{}), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
+	c.join(bob)
+	c.completeJoin(bob)
+	c.mu.Lock()
+	remaining := len(c.bridgeMessages)
+	c.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("unrelated join drained %d queued messages", remaining)
+	}
+	carolConn := &memoryConn{}
+	carol := &switchboardSession{conn: newWireConn(carolConn), user: &User{Email: "carol@example.com", DisplayName: "Carol"}, chat: c}
+	c.join(carol)
+	c.completeJoin(carol)
+	if !strings.Contains(carolConn.buf.String(), "waiting") {
+		t.Fatalf("joining recipient did not receive queued message %q", carolConn.buf.String())
+	}
+}
