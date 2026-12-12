@@ -2210,6 +2210,26 @@ func TestMultipartyBridgeMembershipAndDirectRoutingBoundaries(t *testing.T) {
 	if _, err := server.hub.consumeToken(revokedToken, "bob@example.com", revokedChat.id); err == nil {
 		t.Fatal("multiparty removal did not revoke outstanding legacy invitation")
 	}
+
+	raceGroupID := randomUUID()
+	if created, limited := server.hub.createMultiparty(raceGroupID, "alice@example.com"); !created || limited {
+		t.Fatalf("racing multiparty creation created=%v limited=%v", created, limited)
+	}
+	if _, ok := server.hub.joinMultipartyLegacyMember(raceGroupID, "alice@example.com"); !ok {
+		t.Fatal("racing multiparty creator was not accepted")
+	}
+	if _, ok := server.hub.acceptMultipartyLegacyJoin(raceGroupID, "dave@example.com"); !ok {
+		t.Fatal("racing legacy guest was not accepted")
+	}
+	if !server.hub.seedMultipartyPendingMembers(raceGroupID, "alice@example.com", []string{"dave@example.com", "erin@example.com"}) {
+		t.Fatal("racing multiparty roster seed failed")
+	}
+	if state, ok := server.hub.multipartyMemberState(raceGroupID, "dave@example.com"); !ok || state != multipartyStateAccepted {
+		t.Fatalf("racing guest membership changed state=%q ok=%v", state, ok)
+	}
+	if state, ok := server.hub.multipartyMemberState(raceGroupID, "erin@example.com"); !ok || state != multipartyStatePending {
+		t.Fatalf("remaining legacy participant was not seeded pending state=%q ok=%v", state, ok)
+	}
 }
 
 func TestLegacyOnlyGroupMigratesWhenInvitingFirstModernMember(t *testing.T) {

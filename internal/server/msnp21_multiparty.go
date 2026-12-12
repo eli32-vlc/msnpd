@@ -207,6 +207,23 @@ func (h *hub) acceptMultipartyLegacyJoin(groupID, email string) (newlyAccepted b
 	}
 }
 
+func (h *hub) seedMultipartyPendingMembers(groupID, actorEmail string, emails []string) bool {
+	actorEmail = NormalizeEmail(actorEmail)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	group := h.multiparties[groupID]
+	if group == nil || group.members[actorEmail] != multipartyStateAccepted {
+		return false
+	}
+	for _, email := range emails {
+		email = NormalizeEmail(email)
+		if _, exists := group.members[email]; !exists {
+			group.members[email] = multipartyStatePending
+		}
+	}
+	return true
+}
+
 func (h *hub) inviteMultipartyMembers(groupID, actorEmail string, emails []string) bool {
 	actorEmail = NormalizeEmail(actorEmail)
 	h.mu.Lock()
@@ -417,7 +434,7 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 			invitees = append(invitees, email)
 		}
 	}
-	if len(invitees) != 0 && !s.hub.inviteMultipartyMembers(groupID, actorEmail, invitees) {
+	if len(invitees) != 0 && !s.hub.seedMultipartyPendingMembers(groupID, actorEmail, invitees) {
 		return ""
 	}
 	for _, email := range invitees {
