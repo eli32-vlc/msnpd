@@ -208,6 +208,54 @@ func (h *hub) replaceNotification(ns *notificationSession) []*notificationSessio
 	return oldSessions
 }
 
+func (h *hub) registerMPOPNotificationLimited(ns *notificationSession, limit int) ([]*notificationSession, bool) {
+	if limit <= 0 {
+		return h.registerMPOPNotification(ns), true
+	}
+	h.mu.Lock()
+	email := NormalizeEmail(ns.user.Email)
+	if h.notifications[email] == nil {
+		h.notifications[email] = make(map[*notificationSession]struct{})
+	}
+	endpoints := make(map[string]bool)
+	replacesExisting := false
+	for session := range h.notifications[email] {
+		if session == ns {
+			continue
+		}
+		if session.machineGUID == ns.machineGUID {
+			replacesExisting = true
+			continue
+		}
+		if session.dialect >= 16 && session.machineGUID != "" {
+			endpoints[session.machineGUID] = true
+		}
+	}
+	if !replacesExisting && len(endpoints) >= limit {
+		h.mu.Unlock()
+		return nil, false
+	}
+	superseded := make([]*notificationSession, 0, len(h.notifications[email]))
+	for session := range h.notifications[email] {
+		if session == ns {
+			continue
+		}
+		if session.dialect < 16 || session.machineGUID == ns.machineGUID {
+			superseded = append(superseded, session)
+			delete(h.notifications[email], session)
+		}
+	}
+	if len(h.notifications[email]) == 0 {
+		delete(h.userUUX, email)
+		delete(h.userUUXPending, email)
+	}
+	h.nextNotificationOrder++
+	ns.notificationOrder = h.nextNotificationOrder
+	h.notifications[email][ns] = struct{}{}
+	h.mu.Unlock()
+	return superseded, true
+}
+
 func (h *hub) registerMPOPNotification(ns *notificationSession) []*notificationSession {
 	h.mu.Lock()
 	email := NormalizeEmail(ns.user.Email)

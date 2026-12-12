@@ -226,7 +226,7 @@ func msnp21SDGToLegacyPayloads(senderEmail, recipientEmail string, inner circleM
 	return single(append([]byte(out.String()), body...))
 }
 
-func msnp21SignalP2PPayload(recipientEmail, targetEndpoint, senderEmail, senderEndpoint string, payload []byte) []byte {
+func msnp21SignalPayload(messageType, recipientEmail, targetEndpoint, senderEmail, senderEndpoint string, payload []byte) []byte {
 	to := "1:" + NormalizeEmail(recipientEmail)
 	if targetEndpoint != "" {
 		to += ";epid=" + targetEndpoint
@@ -236,7 +236,7 @@ func msnp21SignalP2PPayload(recipientEmail, targetEndpoint, senderEmail, senderE
 	}
 	var out strings.Builder
 	out.WriteString("Routing: 1.0\r\nTo: " + to + "\r\nFrom: 1:" + NormalizeEmail(senderEmail) + ";epid=" + senderEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n")
-	out.WriteString("\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/P2P\r\nContent-Length: " + fmt.Sprint(len(payload)) + "\r\n\r\n")
+	out.WriteString("\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: " + messageType + "\r\nContent-Length: " + fmt.Sprint(len(payload)) + "\r\n\r\n")
 	return append([]byte(out.String()), payload...)
 }
 
@@ -308,7 +308,13 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 	if len(legacySessions) == 0 {
 		return bridgeSendUnavailable
 	}
+	signalNotificationType := ""
 	if strings.EqualFold(inner["message-type"], "Signal/P2P") {
+		signalNotificationType = "3"
+	} else if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") {
+		signalNotificationType = "6"
+	}
+	if signalNotificationType != "" {
 		delivered := false
 		for _, session := range legacySessions {
 			source := n.user.Email
@@ -316,7 +322,7 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 				source = endpointAddress(n.user.Email, n.machineGUID)
 			}
 			if session.dialect >= 13 {
-				if err := session.sendPayload("UBN", []string{source, "3"}, body); err == nil {
+				if err := session.sendPayload("UBN", []string{source, signalNotificationType}, body); err == nil {
 					delivered = true
 				}
 			}

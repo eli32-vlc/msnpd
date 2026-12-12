@@ -98,6 +98,13 @@ func (s *Server) renderDirectoryProfileView(r *http.Request, requester *User, ta
 			return "", err
 		}
 	}
+	if allowed && !strings.EqualFold(requester.Email, target.Email) {
+		var err error
+		allowed, err = s.directoryProfileSharingEnabled(target.Email)
+		if err != nil {
+			return "", err
+		}
+	}
 	if !allowed {
 		return "", nil
 	}
@@ -135,6 +142,24 @@ func (s *Server) renderDirectoryProfileView(r *http.Request, requester *User, ta
 	}
 	out.WriteString(`</Attributes></View>`)
 	return out.String(), nil
+}
+
+func (s *Server) directoryProfileSharingEnabled(email string) (bool, error) {
+	shared := false
+	for _, suffix := range []string{"106", "118"} {
+		item, err := s.store.StorageSharedItem(email, storageObjectID(email, suffix))
+		if err != nil {
+			return false, err
+		}
+		if item != nil {
+			shared = true
+			break
+		}
+	}
+	if !shared {
+		return true, nil
+	}
+	return s.store.HasProfileExpressionRole(email, "Allow", "Accepted")
 }
 
 func directoryRequestIDs(actionXML *xmlNode, many bool) []*xmlNode {
@@ -357,6 +382,15 @@ func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
 	}
 	if info.action != "GetContactsRecentActivity" && info.action != "GetBatchRecentActivity" {
 		writeSOAPFault(w, "Unsupported SOAP action")
+		return
+	}
+	entityCID := xmlText(xmlPath(info.actionXML, "entityHandle", "Cid"))
+	if entityCID == "" {
+		writeSOAPFault(w, "Missing entity handle")
+		return
+	}
+	if entityCID != "0" && entityCID != deterministicCID(user.Email) {
+		writeSOAPFault(w, "Entity handle does not match the authenticated user")
 		return
 	}
 	count, err := strconv.Atoi(xmlText(xmlChild(info.actionXML, "count")))

@@ -276,6 +276,10 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleSharingMemberMutation(user, info, false)
 		case "AddService":
 			response, err = s.handleAddService(info)
+		case "AddNamespace":
+			response, err = s.handleAddNamespace(user, info)
+		case "DeleteNamespace":
+			response, err = s.handleDeleteNamespace(user, info)
 		default:
 			writeSOAPFault(w, "Unsupported SOAP action")
 			return
@@ -290,7 +294,7 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.renderABFindAll(user, info)
 		case "ABFindContactsPaged":
 			if circleID, ok := circleIDFromGUID(info.abID); ok {
-				response, err = s.renderCircleABFindContactsPaged(user, circleID, info.extendedContent)
+				response, err = s.renderCircleABFindContactsPaged(user, circleID, info)
 			} else {
 				if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
 					writeSOAPFault(w, "Address book does not exist")
@@ -340,6 +344,22 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleABGroupContactAdd(user, info)
 		case "ABGroupContactDelete":
 			response, err = s.handleABGroupContactDelete(user, info)
+		case "FindMembership":
+			response, err = s.renderFindMembership(user, info)
+		case "FindMembershipByRole":
+			response, err = s.renderFindMembershipByRole(user, info)
+		case "CreateCircle":
+			response, err = s.handleCreateCircle(user, info)
+		case "AddMember":
+			response, err = s.handleSharingMemberMutation(user, info, true)
+		case "DeleteMember":
+			response, err = s.handleSharingMemberMutation(user, info, false)
+		case "AddService":
+			response, err = s.handleAddService(info)
+		case "AddNamespace":
+			response, err = s.handleAddNamespace(user, info)
+		case "DeleteNamespace":
+			response, err = s.handleDeleteNamespace(user, info)
 		default:
 			writeSOAPFault(w, "Unsupported SOAP action")
 			return
@@ -675,7 +695,7 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 	for _, userCircle := range userCircles {
 		active := userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse
 		if scope.delta {
-			if userCircle.Membership.UpdatedAt > scope.sinceMS {
+			if userCircle.Membership.BlockingChangedAt > scope.sinceMS {
 				renderCirclePseudoContact(&out, userCircle, soapTimeFromMilli(userCircle.Membership.UpdatedAt))
 			}
 		} else if active {
@@ -899,6 +919,9 @@ func renderABMeContact(out *strings.Builder, user *User, now string, fragments m
 }
 
 func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string, error) {
+	if xmlPath(info.actionXML, "nsHandle", "Id") != nil {
+		return s.renderNamespaceFindMembership(user, info)
+	}
 	return s.renderMembershipResponse(user, info, "FindMembership", map[string]bool{"Allow": true, "Block": true, "Reverse": true, "Pending": true})
 }
 
@@ -915,6 +938,124 @@ func (s *Server) renderFindMembershipByRole(user *User, info soapRequestInfo) (s
 		return "", errors.New("missing membership roles")
 	}
 	return s.renderMembershipResponse(user, info, "FindMembershipByRole", roles)
+}
+
+func (s *Server) renderNamespaceFindMembership(user *User, info soapRequestInfo) (string, error) {
+	namespaceID, ok := namespaceGUID(xmlText(xmlPath(info.actionXML, "nsHandle", "Id")))
+	if !ok {
+		return "", errors.New("invalid namespace handle")
+	}
+	namespaceRequested := false
+	for _, handle := range xmlChildren(xmlPath(info.actionXML, "serviceFilter", "Handles"), "ServiceHandle") {
+		if xmlText(xmlChild(handle, "Type")) == "Namespace" {
+			namespaceRequested = true
+			break
+		}
+	}
+	if !namespaceRequested {
+		return "", errors.New("unsupported namespace service filter")
+	}
+	namespace, err := s.store.SharingNamespace(namespaceID)
+	if err != nil {
+		return "", err
+	}
+	_, state, err := s.store.SharingNamespaceRole(namespaceID, user.Email)
+	if err != nil {
+		if errors.Is(err, ErrNamespaceMemberMissing) {
+			return "", ErrNamespacePermissionDenied
+		}
+		return "", err
+	}
+	if state != "Accepted" {
+		return "", ErrNamespacePermissionDenied
+	}
+	members, latestMS, err := s.store.SharingNamespaceMembers(namespaceID)
+	if err != nil {
+		return "", err
+	}
+	if latestMS == 0 {
+		latestMS = namespace.CreatedAt.UnixMilli()
+	}
+	watermark := soapTimeFromMilli(latestMS)
+	delta := info.deltasOnly
+	var sinceMS int64
+	if delta {
+		parsed, ok := parseSOAPDateTime(info.lastChange)
+		if !ok || parsed.IsZero() || parsed.Year() == 1 {
+			return "", errFullSyncRequired
+		}
+		sinceMS = parsed.UnixMilli()
+	}
+	membersByRole := map[string][]SharingNamespaceMember{
+		"Admin":          {},
+		"AssistantAdmin": {},
+		"Member":         {},
+	}
+	for _, member := range members {
+		if delta {
+			if member.UpdatedAt.UnixMilli() <= sinceMS {
+				continue
+			}
+		} else if member.State == "Deleted" {
+			continue
+		}
+		if _, ok := membersByRole[member.Role]; ok {
+			membersByRole[member.Role] = append(membersByRole[member.Role], member)
+		}
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<FindMembershipResponse xmlns="http://www.msn.com/webservices/AddressBook"><FindMembershipResult><Services><Service><Memberships>`)
+	for _, role := range []string{"Admin", "AssistantAdmin", "Member"} {
+		out.WriteString(`<Membership><MemberRole>`)
+		out.WriteString(role)
+		out.WriteString(`</MemberRole><Members>`)
+		for _, member := range membersByRole[role] {
+			lastChanged := soapTimeFromMilli(member.UpdatedAt.UnixMilli())
+			joined := soapTimeFromMilli(member.CreatedAt.UnixMilli())
+			out.WriteString(`<Member xsi:type="PassportMember"><MembershipId>`)
+			out.WriteString(member.Role)
+			out.WriteString(`/`)
+			out.WriteString(userUUID(member.Email))
+			out.WriteString(`</MembershipId><Type>Passport</Type><State>`)
+			out.WriteString(xmlEscape(member.State))
+			out.WriteString(`</State><Deleted>`)
+			out.WriteString(strconv.FormatBool(member.State == "Deleted"))
+			out.WriteString(`</Deleted><LastChanged>`)
+			out.WriteString(lastChanged)
+			out.WriteString(`</LastChanged><JoinedDate>`)
+			out.WriteString(joined)
+			out.WriteString(`</JoinedDate><ExpirationDate>0001-01-01T00:00:00</ExpirationDate><Changes /><PassportName>`)
+			out.WriteString(xmlEscape(member.Email))
+			out.WriteString(`</PassportName><IsPassportNameHidden>false</IsPassportNameHidden><PassportId>0</PassportId><CID>`)
+			out.WriteString(deterministicCID(member.Email))
+			out.WriteString(`</CID><PassportChanges /><LookedupByCID>false</LookedupByCID></Member>`)
+		}
+		out.WriteString(`</Members><MembershipIsComplete>`)
+		out.WriteString(strconv.FormatBool(!delta))
+		out.WriteString(`</MembershipIsComplete></Membership>`)
+	}
+	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Namespace</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
+	out.WriteString(watermark)
+	out.WriteString(`</LastChange><Deleted>false</Deleted></Service></Services><OwnerNamespace><Info><Handle><Id>`)
+	out.WriteString(xmlEscape(namespace.ID))
+	out.WriteString(`</Id><IsPassportNameHidden>false</IsPassportNameHidden><CID>0</CID></Handle><DisplayName>`)
+	out.WriteString(xmlEscape(namespace.DisplayName))
+	out.WriteString(`</DisplayName><CreatorPuid>0</CreatorPuid><CreatorCID>`)
+	out.WriteString(deterministicCID(namespace.OwnerEmail))
+	out.WriteString(`</CreatorCID><CreatorPassportName>`)
+	out.WriteString(xmlEscape(namespace.OwnerEmail))
+	out.WriteString(`</CreatorPassportName><CircleAttributes><IsPresenceEnabled>`)
+	out.WriteString(strconv.FormatBool(namespace.IsPresenceEnabled))
+	out.WriteString(`</IsPresenceEnabled><Domain>`)
+	out.WriteString(xmlEscape(namespace.Domain))
+	out.WriteString(`</Domain></CircleAttributes><MessengerApplicationServiceCreated>true</MessengerApplicationServiceCreated></Info><Changes /><CreateDate>`)
+	out.WriteString(soapTimeFromMilli(namespace.CreatedAt.UnixMilli()))
+	out.WriteString(`</CreateDate><LastChange>`)
+	out.WriteString(watermark)
+	out.WriteString(`</LastChange></OwnerNamespace></FindMembershipResult></FindMembershipResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
 }
 
 func (s *Server) renderMembershipResponse(user *User, info soapRequestInfo, action string, roles map[string]bool) (string, error) {
@@ -971,6 +1112,20 @@ func (s *Server) renderMembershipResponse(user *User, info soapRequestInfo, acti
 		reverseContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse && !c.ReverseHidden && !c.Pending })
 		pendingContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Pending })
 	}
+	userCircles, err := s.store.CirclesForUser(user.Email)
+	if err != nil {
+		return "", err
+	}
+	blockedCircles := make([]UserCircle, 0)
+	for _, userCircle := range userCircles {
+		if scope.delta {
+			if userCircle.Membership.BlockingChangedAt > scope.sinceMS {
+				blockedCircles = append(blockedCircles, userCircle)
+			}
+		} else if userCircle.Membership.Blocking {
+			blockedCircles = append(blockedCircles, userCircle)
+		}
+	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<` + action + `Response xmlns="http://www.msn.com/webservices/AddressBook"><` + action + `Result><Services><Service><Memberships>`)
@@ -984,7 +1139,11 @@ func (s *Server) renderMembershipResponse(user *User, info soapRequestInfo, acti
 		{"Pending", pendingContacts},
 	} {
 		if roles[role.name] {
-			renderMembershipRole(&out, role.name, role.contacts, !scope.delta)
+			if role.name == "Block" {
+				renderMembershipRoleWithCircles(&out, role.contacts, blockedCircles, !scope.delta)
+			} else {
+				renderMembershipRole(&out, role.name, role.contacts, !scope.delta)
+			}
 		}
 	}
 	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Messenger</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
@@ -1011,6 +1170,35 @@ func filterMembershipContacts(contacts []Contact, include func(Contact) bool) []
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Email < out[j].Email })
 	return out
+}
+
+func renderMembershipRoleWithCircles(out *strings.Builder, contacts []Contact, circles []UserCircle, complete bool) {
+	out.WriteString(`<Membership><MemberRole>Block</MemberRole><Members>`)
+	for _, contact := range contacts {
+		renderMembershipMember(out, "Block", contact)
+	}
+	for _, userCircle := range circles {
+		renderCircleMembershipMember(out, userCircle)
+	}
+	out.WriteString(`</Members><MembershipIsComplete>`)
+	out.WriteString(strconv.FormatBool(complete))
+	out.WriteString(`</MembershipIsComplete></Membership>`)
+}
+
+func renderCircleMembershipMember(out *strings.Builder, userCircle UserCircle) {
+	membership := userCircle.Membership
+	guid := circleGUID(membership.CircleID)
+	out.WriteString(`<Member xsi:type="CircleMember"><MembershipId>Block/`)
+	out.WriteString(guid)
+	out.WriteString(`</MembershipId><Type>Circle</Type><State>Accepted</State><Deleted>`)
+	out.WriteString(strconv.FormatBool(!membership.Blocking))
+	out.WriteString(`</Deleted><LastChanged>`)
+	out.WriteString(soapTimeFromMilli(membership.BlockingChangedAt))
+	out.WriteString(`</LastChanged><JoinedDate>`)
+	out.WriteString(soapTimeFromMilli(membership.BlockingChangedAt))
+	out.WriteString(`</JoinedDate><ExpirationDate>0001-01-01T00:00:00</ExpirationDate><Changes /><CircleId>`)
+	out.WriteString(guid)
+	out.WriteString(`</CircleId></Member>`)
 }
 
 func renderMembershipRole(out *strings.Builder, role string, contacts []Contact, complete bool) {

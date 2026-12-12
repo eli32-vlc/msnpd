@@ -692,7 +692,13 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 	n.user = user
 	n.pendingEmail = ""
 	if n.dialect >= 16 && n.machineGUID != "" && n.server.mpopEnabledForUser(user.Email) {
-		closeSupersededNotifications(n.server.hub.registerMPOPNotification(n))
+		superseded, allowed := n.server.hub.registerMPOPNotificationLimited(n, n.server.cfg.MPOPEndpointLimit)
+		if !allowed {
+			n.send("OUT", "TME")
+			n.conn.close()
+			return false
+		}
+		closeSupersededNotifications(superseded)
 	} else {
 		closeSupersededNotifications(n.server.hub.replaceNotification(n))
 	}

@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func (s *Server) handleCreateCircle(user *User, info soapRequestInfo) (string, error) {
@@ -607,6 +608,9 @@ func circleRelationshipRole(role int) int {
 }
 
 func renderCircleMemberContact(out *strings.Builder, membership CircleMembership, ownerEmail, now string) {
+	if membership.UpdatedAt != 0 {
+		now = soapTimeFromMilli(membership.UpdatedAt)
+	}
 	email := membership.Email
 	contactType := "Live"
 	if membership.State == circleStateWaitingResponse || membership.State == circleStateRejected || (membership.Role == circleRoleEmpty && membership.State == circleStateEmpty) {
@@ -680,7 +684,7 @@ func renderCircleMeContact(out *strings.Builder, circleGUIDValue, now string) {
 	out.WriteString(`</lastChange></Contact>`)
 }
 
-func (s *Server) renderCircleABFindContactsPaged(user *User, circleID, extendedContent string) (string, error) {
+func (s *Server) renderCircleABFindContactsPaged(user *User, circleID string, info soapRequestInfo) (string, error) {
 	membership, err := s.store.CircleMembership(circleID, user.Email)
 	if err != nil {
 		return "", err
@@ -696,7 +700,36 @@ func (s *Server) renderCircleABFindContactsPaged(user *User, circleID, extendedC
 	if err != nil {
 		return "", err
 	}
-	now := soapNow()
+	watermarkMS, err := s.store.CircleMaxMembershipSyncTime(circleID)
+	if err != nil {
+		return "", err
+	}
+	if watermarkMS == 0 {
+		watermarkMS = time.Now().UnixMilli()
+	}
+	watermark := soapTimeFromMilli(watermarkMS)
+	delta := false
+	var sinceMS int64
+	if info.filterDeltasOnly {
+		parsed, ok := parseSOAPDateTime(info.filterLastChanged)
+		if !ok {
+			return "", errFullSyncRequired
+		}
+		if parsed.Year() >= 2 {
+			sinceMS = parsed.UnixMilli()
+			delta = true
+		}
+	}
+	if delta {
+		filtered := members[:0]
+		for _, member := range members {
+			if member.UpdatedAt > sinceMS {
+				filtered = append(filtered, member)
+			}
+		}
+		members = filtered
+	}
+	extendedContent := info.extendedContent
 	includeAll := extendedContent == ""
 	extendedItems := make(map[string]bool)
 	for _, item := range strings.Fields(extendedContent) {
@@ -708,9 +741,9 @@ func (s *Server) renderCircleABFindContactsPaged(user *User, circleID, extendedC
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<ABFindContactsPagedResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindContactsPagedResult><Contacts>`)
 	for _, member := range members {
-		renderCircleMemberContact(&out, member, circle.OwnerEmail, now)
+		renderCircleMemberContact(&out, member, circle.OwnerEmail, watermark)
 	}
-	renderCircleMeContact(&out, guid, now)
+	renderCircleMeContact(&out, guid, watermark)
 	out.WriteString(`</Contacts>`)
 	if includeAB {
 		out.WriteString(`<Ab><abId>`)
@@ -720,9 +753,9 @@ func (s *Server) renderCircleABFindContactsPaged(user *User, circleID, extendedC
 		out.WriteString(`</OwnerCID><ownerEmail>`)
 		out.WriteString(guid)
 		out.WriteString(`@live.com</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><AccountTierLastChanged>0001-01-01T00:00:00</AccountTierLastChanged><ProfileVersion>0</ProfileVersion><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Circle</AddressBookType></abInfo><lastChange>`)
-		out.WriteString(now)
+		out.WriteString(watermark)
 		out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
-		out.WriteString(now)
+		out.WriteString(watermark)
 		out.WriteString(`</createDate><propertiesChanged /></Ab>`)
 	}
 	out.WriteString(`</ABFindContactsPagedResult></ABFindContactsPagedResponse>`)

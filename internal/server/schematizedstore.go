@@ -63,7 +63,7 @@ func (s *Server) handleSchematizedStore(w http.ResponseWriter, r *http.Request) 
 	case "UpdateDocument":
 		response, err = s.handleStorageDocument(ns, user, cid, info.actionXML, false)
 	case "ShareItem":
-		response = `<ShareItemResponse xmlns="` + ns + `"><ShareItemResult>shared</ShareItemResult></ShareItemResponse>`
+		response, err = s.handleStorageShareItem(ns, user, info.actionXML)
 	case "CreateRelationships":
 		response, err = s.handleStorageCreateRelationships(ns, user, info.actionXML)
 	case "DeleteRelationships":
@@ -237,6 +237,30 @@ func (s *Server) renderStorageGetProfile(r *http.Request, ns string, user *User,
 	}
 	out.WriteString(`<StaticUserTilePublicURL>` + xmlEscape(publicStaticURL) + `</StaticUserTilePublicURL></ExpressionProfile></GetProfileResult></GetProfileResponse>`)
 	return out.String(), nil
+}
+
+func (s *Server) handleStorageShareItem(ns string, user *User, actionXML *xmlNode) (string, error) {
+	resourceID := xmlText(xmlChild(actionXML, "resourceID"))
+	displayName := xmlText(xmlChild(actionXML, "displayName"))
+	if resourceID == "" || len(resourceID) > 256 || len(displayName) == 0 || len(displayName) > 256 {
+		return "", errors.New("Invalid shared item")
+	}
+	profileID := storageObjectID(user.Email, "106")
+	expressionID := storageObjectID(user.Email, "118")
+	if !strings.EqualFold(resourceID, profileID) && !strings.EqualFold(resourceID, expressionID) {
+		return "", errors.New("Storage resource does not exist")
+	}
+	if _, err := s.store.EnsureStorageProfile(user.Email); err != nil {
+		return "", err
+	}
+	canonical := profileID
+	if strings.EqualFold(resourceID, expressionID) {
+		canonical = expressionID
+	}
+	if err := s.store.ShareStorageItem(user.Email, canonical, displayName); err != nil {
+		return "", err
+	}
+	return `<ShareItemResponse xmlns="` + ns + `"><ShareItemResult>shared</ShareItemResult></ShareItemResponse>`, nil
 }
 
 func (s *Server) renderStorageCreateProfile(ns string, user *User, cid string, actionXML *xmlNode) (string, error) {
