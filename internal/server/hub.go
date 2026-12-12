@@ -1112,32 +1112,34 @@ func (c *chat) realParticipantsLocked() int {
 	return count
 }
 
-func (c *chat) sendOrQueueBridgeMessage(senderEmail, displayName string, payload []byte) bool {
+func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
 	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
 	c.mu.Lock()
 	recipients := make([]*switchboardSession, 0, len(c.participants))
 	for participant := range c.participants {
-		if participant.bridge && NormalizeEmail(participant.user.Email) == senderEmail {
+		if participant.bridge || NormalizeEmail(participant.user.Email) != recipientEmail {
 			continue
 		}
 		recipients = append(recipients, participant)
 	}
 	if len(recipients) == 0 {
 		if len(c.bridgeMessages) < bridgeQueuedMessageLimit {
-			c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
+			c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, recipientEmail: recipientEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
 		}
 		c.mu.Unlock()
 		return true
 	}
 	c.mu.Unlock()
-	return c.broadcastBridgeMessage(senderEmail, displayName, payload)
+	return c.broadcastBridgeMessage(senderEmail, recipientEmail, displayName, payload)
 }
 
-func (c *chat) broadcastBridgeMessage(senderEmail, displayName string, payload []byte) bool {
+func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
 	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
 	delivered := false
 	for _, participant := range c.roster(nil) {
-		if participant.bridge && NormalizeEmail(participant.user.Email) == senderEmail {
+		if participant.bridge || NormalizeEmail(participant.user.Email) != recipientEmail {
 			continue
 		}
 		if err := participant.sendPayload("MSG", []string{senderEmail, displayName}, payload); err == nil {
@@ -1153,7 +1155,7 @@ func (c *chat) flushBridgeMessages() {
 	c.bridgeMessages = nil
 	c.mu.Unlock()
 	for _, message := range messages {
-		c.broadcastBridgeMessage(message.senderEmail, message.displayName, message.payload)
+		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
 	}
 }
 

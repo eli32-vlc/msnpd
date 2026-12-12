@@ -10,9 +10,10 @@ import (
 const bridgeQueuedMessageLimit = 32
 
 type bridgeQueuedMessage struct {
-	senderEmail string
-	displayName string
-	payload     []byte
+	senderEmail    string
+	recipientEmail string
+	displayName    string
+	payload        []byte
 }
 
 func parseLegacyMIME(data []byte) (circleMIMEHeaders, []byte, bool) {
@@ -176,5 +177,5 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 			return false
 		}
 	}
-	return c.sendOrQueueBridgeMessage(n.user.Email, n.user.DisplayName, legacyPayload)
+	return c.sendOrQueueBridgeMessage(n.user.Email, recipient.Email, n.user.DisplayName, legacyPayload)
 }
