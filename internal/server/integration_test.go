@@ -2600,6 +2600,9 @@ func TestLegacyServiceCommands(t *testing.T) {
 	if _, err := store.SetUserProperty("bob@example.com", "MOB", "Y"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
 
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
 	dispatch.send("VER", "1", "MSNP11", "CVR0")
@@ -2642,6 +2645,23 @@ func TestLegacyServiceCommands(t *testing.T) {
 	ack := alice.expect("IPG")
 	if !strings.Contains(string(ack.Payload), `<NOTIFICATION id="6"`) || !strings.Contains(string(ack.Payload), `<MSG pri="1" id="1"`) {
 		t.Fatalf("unexpected PGD acknowledgement payload %q", ack.Payload)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "AL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "BL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	alice.sendPayload("PGD", []string{"11", "bob@example.com", "1"}, pagePayload)
+	blockedAck := alice.expect("IPG")
+	if !strings.Contains(string(blockedAck.Payload), `<MSG pri="1" id="413"`) {
+		t.Fatalf("blocked PGD did not fail: %q", blockedAck.Payload)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "BL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
 	}
 
 	bob.send("IMS", "7", "OFF")

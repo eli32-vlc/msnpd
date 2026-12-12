@@ -124,6 +124,11 @@ func (n *notificationSession) handleMobilePage(trid, targetEmail, deviceType str
 		fail("205", "591")
 		return
 	}
+	allowed, err := n.server.store.AllowsContact(target.Email, n.user.Email)
+	if err != nil || !allowed {
+		fail("220", "413")
+		return
+	}
 	properties, err := n.server.store.UserProperties(target.Email)
 	if err != nil {
 		fail("500", "580")
