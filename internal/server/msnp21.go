@@ -274,6 +274,10 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	selfMessage := NormalizeEmail(recipient.Email) == NormalizeEmail(n.user.Email)
+	if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") && !selfMessage {
+		n.send("201", trid)
+		return
+	}
 	if !selfMessage {
 		allowed, err := n.server.store.AllowsContact(recipient.Email, n.user.Email)
 		if err != nil || !allowed {
@@ -292,7 +296,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		}
 	}
 	bridgeStatus := bridgeSendUnavailable
-	if !selfMessage && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
+	if (!selfMessage || strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync")) && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
 		bridgeStatus = n.bridgeMSNP21SDG(recipient, inner, body)
 	}
 	if !delivered && bridgeStatus == bridgeSendQueueFull {

@@ -19,18 +19,22 @@ import (
 )
 
 var (
-	ErrUserExists             = errors.New("user already exists")
-	ErrInvalidCredentials     = errors.New("invalid credentials")
-	ErrUserNotFound           = errors.New("user not found")
-	ErrContactExists          = errors.New("contact already in list")
-	ErrContactMissing         = errors.New("contact not in list")
-	ErrConflictingLists       = errors.New("contact cannot be in both allow and block lists")
-	ErrGroupNotFound          = errors.New("group not found")
-	ErrGroupExists            = errors.New("group already exists")
-	ErrGroupLimit             = errors.New("group limit reached")
-	ErrGroupNameTooLong       = errors.New("group name too long")
-	ErrCannotRemoveOtherGroup = errors.New("cannot remove other contacts group")
-	ErrContactNotInGroup      = errors.New("contact not in group")
+	ErrUserExists                = errors.New("user already exists")
+	ErrInvalidCredentials        = errors.New("invalid credentials")
+	ErrUserNotFound              = errors.New("user not found")
+	ErrContactExists             = errors.New("contact already in list")
+	ErrContactMissing            = errors.New("contact not in list")
+	ErrConflictingLists          = errors.New("contact cannot be in both allow and block lists")
+	ErrGroupNotFound             = errors.New("group not found")
+	ErrGroupExists               = errors.New("group already exists")
+	ErrGroupLimit                = errors.New("group limit reached")
+	ErrGroupNameTooLong          = errors.New("group name too long")
+	ErrCannotRemoveOtherGroup    = errors.New("cannot remove other contacts group")
+	ErrContactNotInGroup         = errors.New("contact not in group")
+	ErrNamespaceNotFound         = errors.New("sharing namespace not found")
+	ErrNamespacePermissionDenied = errors.New("sharing namespace permission denied")
+	ErrNamespaceMemberMissing    = errors.New("sharing namespace member not found")
+	ErrNamespaceLastAdmin        = errors.New("sharing namespace requires an administrator")
 )
 
 type User struct {
@@ -107,6 +111,30 @@ type StorageProfile struct {
 	Modified               time.Time
 }
 
+type StorageSharedItem struct {
+	ResourceID  string
+	DisplayName string
+	CreatedAt   time.Time
+}
+
+type SharingNamespace struct {
+	ID                string
+	DisplayName       string
+	OwnerEmail        string
+	IsPresenceEnabled bool
+	Domain            string
+	CreatedAt         time.Time
+}
+
+type SharingNamespaceMember struct {
+	NamespaceID string
+	Email       string
+	Role        string
+	State       string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 type UserTile struct {
 	MimeType        string
 	StaticData      []byte
@@ -142,15 +170,16 @@ type Circle struct {
 }
 
 type CircleMembership struct {
-	CircleID      string
-	Email         string
-	Role          int
-	State         int
-	Blocking      bool
-	InviterEmail  string
-	InviterName   string
-	InviteMessage string
-	UpdatedAt     int64
+	CircleID          string
+	Email             string
+	Role              int
+	State             int
+	Blocking          bool
+	BlockingChangedAt int64
+	InviterEmail      string
+	InviterName       string
+	InviteMessage     string
+	UpdatedAt         int64
 }
 
 type UserCircle struct {
@@ -207,6 +236,7 @@ func (s *Store) globalAddressBookMaxSyncTime() (int64, error) {
 		UNION ALL SELECT updated_at FROM user_groups
 		UNION ALL SELECT updated_at FROM user_group_tombstones
 		UNION ALL SELECT updated_at FROM circle_memberships
+		UNION ALL SELECT blocking_changed_at FROM circle_memberships
 	)`).Scan(&maxSync)
 	return maxSync, err
 }
@@ -228,7 +258,8 @@ func (s *Store) addressBookMaxSyncTime(ownerEmail string) (int64, error) {
 		UNION ALL SELECT updated_at FROM user_groups WHERE user_id = ?
 		UNION ALL SELECT updated_at FROM user_group_tombstones WHERE user_id = ?
 		UNION ALL SELECT m.updated_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
-	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
+		UNION ALL SELECT m.blocking_changed_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
+	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.Email).Scan(&maxSync)
 	return maxSync, err
 }
 
@@ -333,6 +364,37 @@ func (s *Store) migrate() error {
 			created_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, source_id, target_id, relationship_name)
 		)`,
+		`CREATE TABLE IF NOT EXISTS storage_shared_items (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			resource_id TEXT NOT NULL,
+			display_name TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, resource_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS profile_expression_roles (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL,
+			state TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, role)
+		)`,
+		`CREATE TABLE IF NOT EXISTS sharing_namespaces (
+			id TEXT PRIMARY KEY,
+			owner_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			display_name TEXT NOT NULL,
+			is_presence_enabled INTEGER NOT NULL DEFAULT 1,
+			domain TEXT NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS sharing_namespace_roles (
+			namespace_id TEXT NOT NULL REFERENCES sharing_namespaces(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL,
+			state TEXT NOT NULL DEFAULT 'Accepted',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (namespace_id, user_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS contact_properties (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			contact_email TEXT NOT NULL COLLATE NOCASE,
@@ -404,6 +466,7 @@ func (s *Store) migrate() error {
 			role INTEGER NOT NULL,
 			state INTEGER NOT NULL,
 			blocking INTEGER NOT NULL DEFAULT 0,
+			blocking_changed_at INTEGER NOT NULL DEFAULT 0,
 			inviter_email TEXT NOT NULL DEFAULT '',
 			inviter_name TEXT NOT NULL DEFAULT '',
 			invite_message TEXT NOT NULL DEFAULT '',
@@ -621,6 +684,9 @@ func (s *Store) ensureAddressBookDeltaSchema() error {
 		{"user_groups", "guid", "TEXT NOT NULL DEFAULT ''"},
 		{"user_groups", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"user_groups", "deleted", "INTEGER NOT NULL DEFAULT 0"},
+		{"circle_memberships", "blocking_changed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"sharing_namespace_roles", "state", "TEXT NOT NULL DEFAULT 'Accepted'"},
+		{"sharing_namespace_roles", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, column := range columns {
 		exists, err := s.tableHasColumn(column.table, column.name)
@@ -647,6 +713,12 @@ func (s *Store) ensureAddressBookDeltaSchema() error {
 		}
 	}
 	if _, err := s.db.Exec(`UPDATE circle_memberships SET updated_at = updated_at * 1000 WHERE updated_at > 0 AND updated_at < 100000000000`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE circle_memberships SET blocking_changed_at = updated_at WHERE blocking != 0 AND blocking_changed_at = 0`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE sharing_namespace_roles SET updated_at = created_at WHERE updated_at = 0`); err != nil {
 		return err
 	}
 	type groupGUIDBackfill struct {
@@ -1202,6 +1274,250 @@ func (s *Store) HasStorageRelationship(email, sourceID, targetID string) (bool, 
 		return false, err
 	}
 	return count != 0, nil
+}
+
+func (s *Store) ShareStorageItem(email, resourceID, displayName string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO storage_shared_items (user_id, resource_id, display_name, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, resource_id) DO UPDATE SET display_name = excluded.display_name`, u.ID, resourceID, displayName, time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) StorageSharedItem(email, resourceID string) (*StorageSharedItem, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return nil, err
+	}
+	item := &StorageSharedItem{}
+	var createdAt int64
+	err = s.db.QueryRow(`SELECT resource_id, display_name, created_at FROM storage_shared_items WHERE user_id = ? AND resource_id = ?`, u.ID, resourceID).Scan(&item.ResourceID, &item.DisplayName, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	item.CreatedAt = time.UnixMilli(createdAt).UTC()
+	return item, nil
+}
+
+func (s *Store) SetProfileExpressionRole(email, role, state string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO profile_expression_roles (user_id, role, state, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, role) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at`, u.ID, role, state, time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) DeleteProfileExpressionRole(email, role string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`DELETE FROM profile_expression_roles WHERE user_id = ? AND role = ?`, u.ID, role)
+	return err
+}
+
+func (s *Store) HasProfileExpressionRole(email, role, state string) (bool, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return false, err
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM profile_expression_roles WHERE user_id = ? AND role = ? AND state = ?`, u.ID, role, state).Scan(&count); err != nil {
+		return false, err
+	}
+	return count != 0, nil
+}
+
+func (s *Store) CreateSharingNamespace(id, ownerEmail, displayName string, presenceEnabled bool, domain string) (*SharingNamespace, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO sharing_namespaces (id, owner_user_id, display_name, is_presence_enabled, domain, created_at) VALUES (?, ?, ?, ?, ?, ?)`, id, owner.ID, displayName, boolInt(presenceEnabled), domain, now.UnixMilli()); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO sharing_namespace_roles (namespace_id, user_id, role, state, created_at, updated_at) VALUES (?, ?, 'Admin', 'Accepted', ?, ?)`, id, owner.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SharingNamespace{ID: id, DisplayName: displayName, OwnerEmail: owner.Email, IsPresenceEnabled: presenceEnabled, Domain: domain, CreatedAt: now}, nil
+}
+
+func (s *Store) SharingNamespace(id string) (*SharingNamespace, error) {
+	row := s.db.QueryRow(`SELECT n.id, n.display_name, u.email, n.is_presence_enabled, n.domain, n.created_at FROM sharing_namespaces n JOIN users u ON u.id = n.owner_user_id WHERE n.id = ?`, strings.ToLower(id))
+	namespace := &SharingNamespace{}
+	var enabled int
+	var createdAt int64
+	err := row.Scan(&namespace.ID, &namespace.DisplayName, &namespace.OwnerEmail, &enabled, &namespace.Domain, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNamespaceNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	namespace.IsPresenceEnabled = enabled != 0
+	namespace.CreatedAt = time.UnixMilli(createdAt).UTC()
+	return namespace, nil
+}
+
+func (s *Store) DeleteSharingNamespace(id, actorEmail string) error {
+	actor, err := s.GetUser(actorEmail)
+	if err != nil {
+		return err
+	}
+	id = strings.ToLower(id)
+	if _, err := s.SharingNamespace(id); err != nil {
+		return err
+	}
+	var adminCount int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles WHERE namespace_id = ? AND user_id = ? AND role = 'Admin' AND state = 'Accepted'`, id, actor.ID).Scan(&adminCount); err != nil {
+		return err
+	}
+	if adminCount == 0 {
+		return ErrNamespacePermissionDenied
+	}
+	_, err = s.db.Exec(`DELETE FROM sharing_namespaces WHERE id = ?`, id)
+	return err
+}
+
+func (s *Store) SharingNamespaceRole(namespaceID, email string) (string, string, error) {
+	var role, state string
+	err := s.db.QueryRow(`SELECT r.role, r.state FROM sharing_namespace_roles r JOIN users u ON u.id = r.user_id WHERE r.namespace_id = ? AND u.email = ?`, strings.ToLower(namespaceID), NormalizeEmail(email)).Scan(&role, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNamespaceMemberMissing
+	}
+	if err == nil && state == "Deleted" {
+		return "", "", ErrNamespaceMemberMissing
+	}
+	return role, state, err
+}
+
+func (s *Store) requireSharingNamespaceAdmin(tx *sql.Tx, namespaceID, actorEmail string) error {
+	var count int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles r JOIN users u ON u.id = r.user_id WHERE r.namespace_id = ? AND u.email = ? AND r.role = 'Admin' AND r.state = 'Accepted'`, namespaceID, NormalizeEmail(actorEmail)).Scan(&count); err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrNamespacePermissionDenied
+	}
+	return nil
+}
+
+func (s *Store) SetSharingNamespaceRole(namespaceID, actorEmail, targetEmail, role, state string) error {
+	namespaceID = strings.ToLower(namespaceID)
+	target, err := s.GetUser(targetEmail)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.requireSharingNamespaceAdmin(tx, namespaceID, actorEmail); err != nil {
+		return err
+	}
+	var currentRole, currentState string
+	currentErr := tx.QueryRow(`SELECT role, state FROM sharing_namespace_roles WHERE namespace_id = ? AND user_id = ?`, namespaceID, target.ID).Scan(&currentRole, &currentState)
+	if currentErr != nil && !errors.Is(currentErr, sql.ErrNoRows) {
+		return currentErr
+	}
+	if currentErr == nil && currentRole == "Admin" && currentState == "Accepted" && (role != "Admin" || state != "Accepted") {
+		var admins int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles WHERE namespace_id = ? AND role = 'Admin' AND state = 'Accepted' AND user_id != ?`, namespaceID, target.ID).Scan(&admins); err != nil {
+			return err
+		}
+		if admins == 0 {
+			return ErrNamespaceLastAdmin
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO sharing_namespace_roles (namespace_id, user_id, role, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(namespace_id, user_id) DO UPDATE SET role = excluded.role, state = excluded.state, updated_at = excluded.updated_at`, namespaceID, target.ID, role, state, time.Now().UnixMilli(), time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) DeleteSharingNamespaceRole(namespaceID, actorEmail, targetEmail string) error {
+	namespaceID = strings.ToLower(namespaceID)
+	target, err := s.GetUser(targetEmail)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.requireSharingNamespaceAdmin(tx, namespaceID, actorEmail); err != nil {
+		return err
+	}
+	var role, state string
+	if err := tx.QueryRow(`SELECT role, state FROM sharing_namespace_roles WHERE namespace_id = ? AND user_id = ?`, namespaceID, target.ID).Scan(&role, &state); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNamespaceMemberMissing
+		}
+		return err
+	}
+	if state == "Deleted" {
+		return ErrNamespaceMemberMissing
+	}
+	if role == "Admin" && state == "Accepted" {
+		var admins int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles WHERE namespace_id = ? AND role = 'Admin' AND state = 'Accepted' AND user_id != ?`, namespaceID, target.ID).Scan(&admins); err != nil {
+			return err
+		}
+		if admins == 0 {
+			return ErrNamespaceLastAdmin
+		}
+	}
+	if _, err := tx.Exec(`UPDATE sharing_namespace_roles SET state = 'Deleted', updated_at = ? WHERE namespace_id = ? AND user_id = ?`, time.Now().UnixMilli(), namespaceID, target.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SharingNamespaceMembers(namespaceID string) ([]SharingNamespaceMember, int64, error) {
+	rows, err := s.db.Query(`SELECT u.email, r.role, r.state, r.created_at, r.updated_at FROM sharing_namespace_roles r JOIN users u ON u.id = r.user_id WHERE r.namespace_id = ? ORDER BY u.email`, strings.ToLower(namespaceID))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	members := make([]SharingNamespaceMember, 0)
+	var latest int64
+	for rows.Next() {
+		var member SharingNamespaceMember
+		var createdAt, updatedAt int64
+		if err := rows.Scan(&member.Email, &member.Role, &member.State, &createdAt, &updatedAt); err != nil {
+			return nil, 0, err
+		}
+		member.NamespaceID = strings.ToLower(namespaceID)
+		member.CreatedAt = time.UnixMilli(createdAt).UTC()
+		member.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+		if updatedAt > latest {
+			latest = updatedAt
+		}
+		members = append(members, member)
+	}
+	return members, latest, rows.Err()
+}
+
+func (s *Store) CircleMaxMembershipSyncTime(circleID string) (int64, error) {
+	var maxSync int64
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(updated_at), 0) FROM circle_memberships WHERE circle_id = ?`, normalizeCircleID(circleID)).Scan(&maxSync)
+	return maxSync, err
 }
 
 func (s *Store) UserTile(email string) (*UserTile, error) {
@@ -2856,7 +3172,7 @@ func (s *Store) CreateCircle(ownerEmail, name, ownerFriendly string, membershipA
 		return nil, err
 	}
 	if _, err := tx.Exec(
-		`INSERT INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+		`INSERT INTO circle_memberships (circle_id, user_id, role, state, blocking, blocking_changed_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?)`,
 		id, owner.ID, circleRoleAdmin, circleStateAccepted, s.nextSyncTime(),
 	); err != nil {
 		return nil, err
@@ -2889,14 +3205,14 @@ func (s *Store) Circle(id string) (*Circle, error) {
 
 func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, error) {
 	row := s.db.QueryRow(
-		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
 		 WHERE m.circle_id = ? AND u.email = ?`,
 		normalizeCircleID(circleID), NormalizeEmail(email),
 	)
 	membership := &CircleMembership{}
 	var blocking int
-	err := row.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt)
+	err := row.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.BlockingChangedAt, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCircleMemberMissing
 	}
@@ -2907,9 +3223,49 @@ func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, err
 	return membership, nil
 }
 
+func (s *Store) CircleMembersWithSyncTime(circleID string) ([]CircleMembership, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
+		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
+		 WHERE m.circle_id = ? ORDER BY u.email`,
+		normalizeCircleID(circleID),
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	var memberships []CircleMembership
+	for rows.Next() {
+		var membership CircleMembership
+		var blocking int
+		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.BlockingChangedAt, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		membership.Blocking = blocking != 0
+		memberships = append(memberships, membership)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	var maxSync int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(updated_at), 0) FROM circle_memberships WHERE circle_id = ?`, normalizeCircleID(circleID)).Scan(&maxSync); err != nil {
+		return nil, 0, err
+	}
+	return memberships, maxSync, nil
+}
+
 func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 	rows, err := s.db.Query(
-		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
 		 WHERE m.circle_id = ? ORDER BY u.email`,
 		normalizeCircleID(circleID),
@@ -2922,7 +3278,7 @@ func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 	for rows.Next() {
 		var membership CircleMembership
 		var blocking int
-		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
+		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.BlockingChangedAt, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
 			return nil, err
 		}
 		membership.Blocking = blocking != 0
@@ -2934,7 +3290,7 @@ func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 	rows, err := s.db.Query(
 		`SELECT c.id, c.name, owner.email, c.owner_friendly, c.membership_access, c.psm, c.current_media, c.created_at,
-		        m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
+		        m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m
 		 JOIN circles c ON c.id = m.circle_id
 		 JOIN users member ON member.id = m.user_id
@@ -2952,7 +3308,7 @@ func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 		var createdAt int64
 		var blocking int
 		membership := &userCircle.Membership
-		if err := rows.Scan(&userCircle.Circle.ID, &userCircle.Circle.Name, &userCircle.Circle.OwnerEmail, &userCircle.Circle.OwnerFriendly, &userCircle.Circle.MembershipAccess, &userCircle.Circle.PSM, &userCircle.Circle.CurrentMedia, &createdAt, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
+		if err := rows.Scan(&userCircle.Circle.ID, &userCircle.Circle.Name, &userCircle.Circle.OwnerEmail, &userCircle.Circle.OwnerFriendly, &userCircle.Circle.MembershipAccess, &userCircle.Circle.PSM, &userCircle.Circle.CurrentMedia, &createdAt, &membership.Role, &membership.State, &blocking, &membership.BlockingChangedAt, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
 			return nil, err
 		}
 		userCircle.Circle.CreatedAt = time.Unix(createdAt, 0)
@@ -2991,7 +3347,7 @@ func (s *Store) AddCircleMember(circleID, email string) error {
 	}
 	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
 		return tx.Exec(
-			`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+			`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, blocking_changed_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?)`,
 			circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
 		)
 	})
@@ -3161,7 +3517,7 @@ func (s *Store) finishCircleInvite(circleID, email string, state int) error {
 func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking bool) error {
 	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
 		return tx.Exec(
-			`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			`UPDATE circle_memberships SET blocking = ?, blocking_changed_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
 			boolInt(blocking), now, normalizeCircleID(circleID), NormalizeEmail(email),
 		)
 	})
@@ -3236,8 +3592,8 @@ func (s *Store) LeaveCircle(circleID, email string) error {
 	}
 	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
 		return tx.Exec(
-			`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-			circleRoleMember, circleStateEmpty, now, normalizeCircleID(circleID), NormalizeEmail(email),
+			`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, blocking_changed_at = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleMember, circleStateEmpty, now, now, normalizeCircleID(circleID), NormalizeEmail(email),
 		)
 	})
 	if err != nil {

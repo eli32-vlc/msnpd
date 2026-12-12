@@ -895,6 +895,21 @@ func soapMemberAddress(member *xmlNode) string {
 	return ""
 }
 
+func soapCircleMemberID(member *xmlNode) (string, bool) {
+	circleValue := xmlText(xmlChild(member, "CircleId"))
+	if circleValue == "" {
+		membershipID := xmlText(xmlChild(member, "MembershipId"))
+		parts := strings.SplitN(membershipID, "/", 2)
+		if len(parts) == 2 {
+			circleValue = parts[1]
+		}
+	}
+	if circleValue == "" || xmlText(xmlChild(member, "Type")) != "Circle" {
+		return "", false
+	}
+	return circleIDFromGUID(circleValue)
+}
+
 func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, error) {
 	if address := soapMemberAddress(member); address != "" {
 		return address, nil
@@ -907,20 +922,97 @@ func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, err
 	return s.contactEmailForMembershipUUID(user, parts[1])
 }
 
+func (s *Server) soapNamespaceMembershipAddress(member *xmlNode) (string, error) {
+	if address := soapMemberAddress(member); address != "" {
+		return address, nil
+	}
+	membershipID := xmlText(xmlChild(member, "MembershipId"))
+	if parts := strings.SplitN(membershipID, "/", 2); len(parts) == 2 {
+		membershipID = parts[1]
+	}
+	if membershipID == "" {
+		return "", errors.New("missing member address")
+	}
+	target, err := s.store.UserByUUID(membershipID)
+	if err != nil {
+		return "", err
+	}
+	return target.Email, nil
+}
+
 func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, add bool) (string, error) {
 	memberships := xmlPath(info.actionXML, "memberships")
 	if memberships == nil {
 		return "", errors.New("missing memberships")
 	}
 	type memberMutation struct {
-		list    string
-		role    string
-		address string
+		list           string
+		role           string
+		address        string
+		circleID       string
+		wasBlocking    bool
+		profileRole    string
+		profileState   string
+		namespaceID    string
+		namespaceRole  string
+		namespaceState string
 	}
 	var mutations []memberMutation
+	serviceHandle := xmlChild(info.actionXML, "serviceHandle")
+	namespaceID := ""
+	if xmlText(xmlChild(serviceHandle, "Type")) == "Namespace" || xmlPath(info.actionXML, "nsHandle", "Id") != nil {
+		if xmlText(xmlChild(serviceHandle, "Type")) != "Namespace" {
+			return "", errors.New("invalid namespace service handle")
+		}
+		var ok bool
+		namespaceID, ok = namespaceGUID(xmlText(xmlPath(info.actionXML, "nsHandle", "Id")))
+		if !ok {
+			return "", errors.New("invalid namespace handle")
+		}
+		if _, err := s.store.SharingNamespace(namespaceID); err != nil {
+			return "", err
+		}
+	}
 	for _, membership := range xmlChildren(memberships, "Membership") {
 		role := xmlText(xmlChild(membership, "MemberRole"))
 		list := ""
+		if namespaceID != "" {
+			if role != "Admin" && role != "AssistantAdmin" && role != "Member" {
+				return "", errors.New("unsupported namespace member role")
+			}
+			for _, member := range xmlChildren(xmlChild(membership, "Members"), "Member") {
+				state := xmlText(xmlChild(member, "State"))
+				if state != "Accepted" && state != "Pending" {
+					return "", errors.New("invalid namespace member state")
+				}
+				if xmlText(xmlChild(member, "Type")) != "Passport" {
+					return "", errors.New("unsupported namespace member type")
+				}
+				address, err := s.soapNamespaceMembershipAddress(member)
+				if err != nil || !ValidEmail(address) {
+					return "", errors.New("invalid namespace member address")
+				}
+				if _, err := s.store.GetUser(address); err != nil {
+					return "", err
+				}
+				mutations = append(mutations, memberMutation{namespaceID: namespaceID, namespaceRole: role, namespaceState: state, address: address})
+			}
+			continue
+		}
+		if role == "ProfileExpression" {
+			if xmlText(xmlChild(serviceHandle, "Type")) != "Profile" || !strings.EqualFold(xmlText(xmlChild(serviceHandle, "ForeignId")), "MyProfile") {
+				return "", errors.New("invalid profile service handle")
+			}
+			for _, member := range xmlChildren(xmlChild(membership, "Members"), "Member") {
+				profileRole := xmlText(xmlChild(member, "Id"))
+				profileState := xmlText(xmlChild(member, "State"))
+				if xmlText(xmlChild(member, "Type")) != "Role" || profileRole != "Allow" || profileState != "Accepted" {
+					return "", errors.New("invalid profile expression member")
+				}
+				mutations = append(mutations, memberMutation{role: role, profileRole: profileRole, profileState: profileState})
+			}
+			continue
+		}
 		switch role {
 		case "Allow":
 			list = "AL"
@@ -939,6 +1031,23 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 		}
 		members := xmlChild(membership, "Members")
 		for _, member := range xmlChildren(members, "Member") {
+			if circleID, ok := soapCircleMemberID(member); ok {
+				if role != "Block" {
+					return "", errors.New("unsupported circle member role")
+				}
+				circleMembership, err := s.store.CircleMembership(circleID, user.Email)
+				if err != nil {
+					return "", err
+				}
+				if circleMembership.State != circleStateAccepted {
+					return "", ErrCirclePermissionDenied
+				}
+				mutations = append(mutations, memberMutation{list: list, role: role, circleID: circleID, wasBlocking: circleMembership.Blocking})
+				continue
+			}
+			if xmlText(xmlChild(member, "Type")) == "Circle" {
+				return "", errors.New("invalid circle member")
+			}
 			address, err := s.soapMembershipAddress(user, member)
 			if err != nil || (!ValidEmail(address) && !ValidTelephoneAddress(address)) {
 				return "", errors.New("invalid member address")
@@ -964,6 +1073,42 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 		}
 	}
 	for _, mutation := range mutations {
+		if mutation.namespaceID != "" {
+			if add {
+				if err := s.store.SetSharingNamespaceRole(mutation.namespaceID, user.Email, mutation.address, mutation.namespaceRole, mutation.namespaceState); err != nil {
+					return "", err
+				}
+			} else if err := s.store.DeleteSharingNamespaceRole(mutation.namespaceID, user.Email, mutation.address); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if mutation.profileRole != "" {
+			if add {
+				if err := s.store.SetProfileExpressionRole(user.Email, mutation.profileRole, mutation.profileState); err != nil {
+					return "", err
+				}
+			} else if err := s.store.DeleteProfileExpressionRole(user.Email, mutation.profileRole); err != nil {
+				return "", err
+			}
+			continue
+		}
+		if mutation.circleID != "" {
+			if mutation.wasBlocking != add {
+				if err := s.store.SetCircleMembershipBlocking(mutation.circleID, user.Email, add); err != nil {
+					return "", err
+				}
+				s.notifyAddressBookChanged(user.Email)
+				if add {
+					s.hub.broadcastCircleBlocked(mutation.circleID, user.Email)
+					s.hub.broadcastCircleRoster(mutation.circleID)
+				} else {
+					s.hub.broadcastCirclePresence(mutation.circleID, user.Email)
+					s.hub.broadcastCircleRoster(mutation.circleID)
+				}
+			}
+			continue
+		}
 		if mutation.role == "Reverse" || mutation.role == "Pending" {
 			_, err := s.store.ClearPendingMembership(user.Email, mutation.address, mutation.role == "Reverse")
 			if errors.Is(err, ErrContactMissing) && (!add || mutation.role == "Pending") {
@@ -989,6 +1134,66 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 		action = "AddMember"
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, action, ""), nil
+}
+
+func namespaceGUID(value string) (string, bool) {
+	normalized, ok := normalizeMachineGUID(value)
+	if !ok {
+		return "", false
+	}
+	return strings.Trim(normalized, "{}"), true
+}
+
+func (s *Server) handleAddNamespace(user *User, info soapRequestInfo) (string, error) {
+	nsInfo := xmlChild(info.actionXML, "nsInfo")
+	displayName := xmlText(xmlChild(nsInfo, "DisplayName"))
+	circleAttributes := xmlChild(nsInfo, "CircleAttributes")
+	presenceValue := xmlText(xmlChild(circleAttributes, "IsPresenceEnabled"))
+	domain := xmlText(xmlChild(circleAttributes, "Domain"))
+	if displayName == "" || len(displayName) > 256 || (presenceValue != "true" && presenceValue != "false") || domain == "" || len(domain) > 128 {
+		return "", errors.New("invalid namespace")
+	}
+	roles := xmlChildren(xmlChild(info.actionXML, "roleIds"), "RoleId")
+	if len(roles) == 0 || len(roles) > 16 {
+		return "", errors.New("invalid namespace roles")
+	}
+	hasAdmin := false
+	for _, roleXML := range roles {
+		role := xmlText(roleXML)
+		if role != "Admin" && role != "AssistantAdmin" && role != "Member" {
+			return "", errors.New("invalid namespace role")
+		}
+		if role == "Admin" {
+			hasAdmin = true
+		}
+	}
+	if !hasAdmin {
+		return "", errors.New("missing namespace administrator role")
+	}
+	var namespace *SharingNamespace
+	for range 8 {
+		candidate := randomUUID()
+		created, err := s.store.CreateSharingNamespace(candidate, user.Email, displayName, presenceValue == "true", domain)
+		if err == nil {
+			namespace = created
+			break
+		}
+	}
+	if namespace == nil {
+		return "", errors.New("could not allocate namespace")
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "AddNamespace", xmlEscape(namespace.ID)), nil
+}
+
+func (s *Server) handleDeleteNamespace(user *User, info soapRequestInfo) (string, error) {
+	id, ok := namespaceGUID(xmlText(xmlPath(info.actionXML, "nsHandle", "Id")))
+	if !ok {
+		return "", errors.New("invalid namespace")
+	}
+	if err := s.store.DeleteSharingNamespace(id, user.Email); err != nil {
+		return "", err
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "DeleteNamespace", ""), nil
 }
 
 func (s *Server) handleAddService(info soapRequestInfo) (string, error) {
@@ -1131,6 +1336,14 @@ func mutationFaultMessage(err error) string {
 		return "Contact is in a conflicting list"
 	case errors.Is(err, errDynamicItemMissing):
 		return "DynamicItemDoesNotExist"
+	case errors.Is(err, ErrNamespaceNotFound):
+		return "sharing namespace not found"
+	case errors.Is(err, ErrNamespacePermissionDenied):
+		return "sharing namespace permission denied"
+	case errors.Is(err, ErrNamespaceMemberMissing):
+		return "sharing namespace member not found"
+	case errors.Is(err, ErrNamespaceLastAdmin):
+		return "sharing namespace requires an administrator"
 	default:
 		return "SOAP mutation failed"
 	}

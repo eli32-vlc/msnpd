@@ -20,17 +20,19 @@ type Config struct {
 	HTTPAuthTLSKey    string `yaml:"http_auth_tls_key"`
 	DatabasePath      string `yaml:"database_path"`
 	SignupEnabled     bool   `yaml:"signup_enabled"`
+	MPOPEndpointLimit int    `yaml:"mpop_endpoint_limit"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		PublicHost:       "127.0.0.1",
-		DispatchAddr:     "127.0.0.1:1863",
-		NotificationAddr: "127.0.0.1:1864",
-		SwitchboardAddr:  "127.0.0.1:1865",
-		HTTPAuthAddr:     "127.0.0.1:1866",
-		DatabasePath:     "msnpd.db",
-		SignupEnabled:    false,
+		PublicHost:        "127.0.0.1",
+		DispatchAddr:      "127.0.0.1:1863",
+		NotificationAddr:  "127.0.0.1:1864",
+		SwitchboardAddr:   "127.0.0.1:1865",
+		HTTPAuthAddr:      "127.0.0.1:1866",
+		DatabasePath:      "msnpd.db",
+		SignupEnabled:     false,
+		MPOPEndpointLimit: 10,
 	}
 }
 
@@ -62,6 +64,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if (cfg.HTTPAuthTLSCert == "") != (cfg.HTTPAuthTLSKey == "") {
 		return cfg, errors.New("http_auth_tls_cert and http_auth_tls_key must be configured together")
+	}
+	if cfg.MPOPEndpointLimit < 0 {
+		return cfg, errors.New("mpop_endpoint_limit must not be negative")
 	}
 	if cfg.HTTPAuthPublicURL != "" && !validHTTPAuthPublicURL(cfg.HTTPAuthPublicURL) {
 		return cfg, errors.New("http_auth_public_url must be an absolute http or https URL without a path, query, fragment, or userinfo")

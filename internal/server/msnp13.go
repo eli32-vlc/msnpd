@@ -469,10 +469,16 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 			continue
 		}
 		if session.dialect >= 21 {
-			if typeNumber != 3 && typeNumber != 10 {
+			messageType := ""
+			switch typeNumber {
+			case 3, 10:
+				messageType = "Signal/P2P"
+			case 6:
+				messageType = "Signal/ForceAbchSync"
+			default:
 				continue
 			}
-			converted := msnp21SignalP2PPayload(targetEmail, targetGUID, n.user.Email, "", payload)
+			converted := msnp21SignalPayload(messageType, targetEmail, targetGUID, n.user.Email, "", payload)
 			if err := session.sendPayload("SDG", []string{"0"}, converted); err == nil {
 				delivered = true
 			}
