@@ -30,7 +30,7 @@ func DefaultConfig() Config {
 		SwitchboardAddr:  "127.0.0.1:1865",
 		HTTPAuthAddr:     "127.0.0.1:1866",
 		DatabasePath:     "msnpd.db",
-		SignupEnabled:    true,
+		SignupEnabled:    false,
 	}
 }
 

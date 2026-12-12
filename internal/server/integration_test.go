@@ -134,6 +134,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	cfg.SwitchboardAddr = "127.0.0.1:0"
 	cfg.HTTPAuthAddr = "127.0.0.1:0"
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
+	cfg.SignupEnabled = true
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
