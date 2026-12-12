@@ -196,6 +196,33 @@ func waitForServerListener(t *testing.T, server *Server, name string) string {
 	return ""
 }
 
+func TestPPCRLConfigEndpointServesConfiguredFile(t *testing.T) {
+	cfg := DefaultConfig()
+	artifact := filepath.Join(t.TempDir(), "ppcrlconfig.bin")
+	payload := []byte("signed-test-ppcrconfig")
+	if err := os.WriteFile(artifact, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.PPCRLConfigFile = artifact
+	cfg, _ = startTestServerWithConfig(t, cfg)
+
+	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/ppcrlconfig.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("ppcrlconfig status %d", response.StatusCode)
+	}
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(data, payload) || response.Header.Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("unexpected ppcrlconfig response body/content type %q %q", data, response.Header.Get("Content-Type"))
+	}
+}
+
 func loginMSNP2(t *testing.T, cfg Config, store *Store, email, password string) *testClient {
 	t.Helper()
 	return loginMSNP(t, cfg, store, "MSNP2", email, password)

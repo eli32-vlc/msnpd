@@ -36,6 +36,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/login", s.handlePassportLogin)
 	mux.HandleFunc("/login2.srf", s.handlePassportLogin)
 	mux.HandleFunc("/ppcrlcheck.srf", s.handlePassportConfigCheck)
+	mux.HandleFunc("/ppcrlconfig.bin", s.handlePPCRLConfig)
 	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
@@ -154,6 +155,28 @@ func (s *Server) handleDeviceAddCredential(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, `<DeviceAddResponse><success>true</success><puid>%s</puid><DeviceTpmKeyState>0</DeviceTpmKeyState></DeviceAddResponse>`, puid)
+}
+
+func (s *Server) handlePPCRLConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.PPCRLConfigFile == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := os.ReadFile(s.cfg.PPCRLConfigFile)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodGet {
+		_, _ = w.Write(data)
+	}
 }
 
 func (s *Server) handlePassportConfigCheck(w http.ResponseWriter, r *http.Request) {
