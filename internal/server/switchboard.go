@@ -362,6 +362,7 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		tokens = append(tokens, token)
 	}
 	for i, ns := range recipients {
+		s.server.hub.bindInviteRecipient(tokens[i], ns)
 		rngArgs := []string{
 			fmt.Sprint(s.chat.id), s.server.publicServiceAddrWithOverride("switchboard", s.server.cfg.SwitchboardAddr, s.server.cfg.SwitchboardPublicAddr),
 			"CKI", tokens[i], s.user.Email, s.user.DisplayName,

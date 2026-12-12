@@ -6366,6 +6366,59 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 	}
 }
 
+func TestBridgeReinvitesReplacementLegacySession(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, membership := range []struct{ owner, email, name string }{
+		{"alice@example.com", "bob@example.com", "Bob"},
+		{"bob@example.com", "alice@example.com", "Alice"},
+	} {
+		if _, err := store.AddContact(membership.owner, "FL", membership.email, membership.name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddContact(membership.owner, "AL", membership.email, membership.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceTokens[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	sendMSNP21UserPUT(t, alice, "alice@example.com", aliceEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+
+	firstBody := "first bridged message"
+	alice.sendPayload("SDG", []string{"6"}, msnp21GroupSDGPayload("1:bob@example.com", "alice@example.com", aliceEndpoint, firstBody))
+	firstRNG := bob.expect("RNG")
+	if len(firstRNG.Args) < 6 || firstRNG.Args[4] != "alice@example.com" {
+		t.Fatalf("unexpected initial bridge RNG %#v", firstRNG.Args)
+	}
+	bob.send("OUT")
+	bob.expectEventuallyClosed()
+
+	replacement := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer replacement.conn.Close()
+	replacement.send("CHG", "5", "NLN", "2788999228:48")
+	replacement.expect("CHG")
+	secondBody := "second bridged message"
+	alice.sendPayload("SDG", []string{"7"}, msnp21GroupSDGPayload("1:bob@example.com", "alice@example.com", aliceEndpoint, secondBody))
+	secondRNG := replacement.expect("RNG")
+	if len(secondRNG.Args) < 6 || secondRNG.Args[4] != "alice@example.com" || secondRNG.Args[3] == firstRNG.Args[3] {
+		t.Fatalf("replacement legacy session was not reinvited %#v first=%#v", secondRNG.Args, firstRNG.Args)
+	}
+}
+
 type gatewayTestClient struct {
 	t         *testing.T
 	baseURL   string

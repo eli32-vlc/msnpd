@@ -39,6 +39,7 @@ type chatToken struct {
 	chat      *chat
 	email     string
 	createdAt time.Time
+	recipient *notificationSession
 }
 
 type chat struct {
@@ -132,6 +133,29 @@ func (h *hub) removeNotification(ns *notificationSession) {
 		if len(sessions) == 0 {
 			delete(h.circleSessions, circleID)
 		}
+	}
+	revokedInvites := make(map[*chat][]string)
+	for token, entry := range h.tokens {
+		if entry.recipient == ns {
+			delete(h.tokens, token)
+			revokedInvites[entry.chat] = append(revokedInvites[entry.chat], entry.email)
+		}
+	}
+	for c, emails := range revokedInvites {
+		c.mu.Lock()
+		for _, email := range emails {
+			stillInvited := false
+			for _, entry := range h.tokens {
+				if entry.chat == c && strings.EqualFold(entry.email, email) {
+					stillInvited = true
+					break
+				}
+			}
+			if !stillInvited {
+				delete(c.invitedRealUsers, NormalizeEmail(email))
+			}
+		}
+		c.mu.Unlock()
 	}
 	h.mu.Unlock()
 	if !hasMSNP21Endpoint {
@@ -1135,6 +1159,19 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 	}
 	c.mu.Unlock()
 	return token, nil
+}
+
+func (h *hub) bindInviteRecipient(token string, recipient *notificationSession) {
+	if recipient == nil || recipient.user == nil {
+		return
+	}
+	h.mu.Lock()
+	entry, ok := h.tokens[token]
+	if ok && strings.EqualFold(entry.email, NormalizeEmail(recipient.user.Email)) {
+		entry.recipient = recipient
+		h.tokens[token] = entry
+	}
+	h.mu.Unlock()
 }
 
 func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error) {
