@@ -3486,6 +3486,54 @@ func TestAddressBookDeltaSync(t *testing.T) {
 	}
 }
 
+func TestAddressBookDeltaSyncCircleTombstone(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	circle, err := store.CreateCircle("bob@example.com", "Circle One", "Bob", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddCircleMember(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "bob@example.com", "alice@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AcceptCircleInvite(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	circleContactID := "<contactId>" + circleGUID(circle.ID) + "</contactId>"
+	pagedBody := `<abView>MessengerClient8</abView><extendedContent>AB</extendedContent><filterOptions><DeltasOnly>false</DeltasOnly><LastChanged>0001-01-01T00:00:00</LastChanged></filterOptions>`
+	full := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, pagedBody))
+	if !strings.Contains(full, circleContactID) {
+		t.Fatalf("full sync missing active circle contact:\n%s", full)
+	}
+	baseline := soapSectionLastChange(t, full, "Ab")
+	if err := store.LeaveCircle(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	deltaBody := `<abView>MessengerClient8</abView><extendedContent>AB</extendedContent><filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + xmlEscape(baseline) + `</LastChanged></filterOptions>`
+	delta := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	contactIndex := strings.Index(delta, circleContactID)
+	deletedIndex := strings.Index(delta, "<fDeleted>true</fDeleted>")
+	if contactIndex < 0 || deletedIndex < contactIndex {
+		t.Fatalf("delta missing departed circle tombstone:\n%s", delta)
+	}
+}
+
 func TestFindMembershipDeltaSync(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
