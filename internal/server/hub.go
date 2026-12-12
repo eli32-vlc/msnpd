@@ -41,10 +41,12 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
+	bridgeMu            sync.Mutex
 	mu                  sync.Mutex
 	nextJoinOrder       uint64
 	participants        map[*switchboardSession]struct{}
 	pendingJoins        int
+	joining             int
 	emptySince          time.Time
 	bridgeMessages      []bridgeQueuedMessage
 	hadRealParticipants bool
@@ -1123,6 +1125,8 @@ func (c *chat) realParticipantsLocked() int {
 func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
+	c.bridgeMu.Lock()
+	defer c.bridgeMu.Unlock()
 	c.mu.Lock()
 	recipients := make([]*switchboardSession, 0, len(c.participants))
 	for participant := range c.participants {
@@ -1131,7 +1135,7 @@ func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName
 		}
 		recipients = append(recipients, participant)
 	}
-	if len(recipients) == 0 {
+	if len(recipients) == 0 || c.joining > 0 || len(c.bridgeMessages) > 0 {
 		if len(c.bridgeMessages) < bridgeQueuedMessageLimit {
 			c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, recipientEmail: recipientEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
 		}
@@ -1157,8 +1161,16 @@ func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName s
 	return delivered
 }
 
-func (c *chat) flushBridgeMessages() {
+func (c *chat) completeJoin(ss *switchboardSession) {
+	c.bridgeMu.Lock()
+	defer c.bridgeMu.Unlock()
 	c.mu.Lock()
+	if ss.joining {
+		ss.joining = false
+		if c.joining > 0 {
+			c.joining--
+		}
+	}
 	messages := append([]bridgeQueuedMessage(nil), c.bridgeMessages...)
 	c.bridgeMessages = nil
 	c.mu.Unlock()
@@ -1194,6 +1206,8 @@ func (c *chat) join(ss *switchboardSession) {
 	}
 	ss.joinOrder = c.nextJoinOrder
 	c.nextJoinOrder++
+	ss.joining = true
+	c.joining++
 	c.participants[ss] = struct{}{}
 	c.hadRealParticipants = true
 	c.emptySince = time.Time{}
@@ -1204,6 +1218,12 @@ func (c *chat) leave(ss *switchboardSession) {
 	c.mu.Lock()
 	_, existed := c.participants[ss]
 	delete(c.participants, ss)
+	if ss.joining {
+		ss.joining = false
+		if c.joining > 0 {
+			c.joining--
+		}
+	}
 	lastPop := true
 	for participant := range c.participants {
 		if strings.EqualFold(participant.user.Email, ss.user.Email) {

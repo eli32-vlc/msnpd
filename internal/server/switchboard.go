@@ -14,6 +14,7 @@ type switchboardSession struct {
 	machineGUID string
 	joinOrder   uint64
 	bridge      bool
+	joining     bool
 }
 
 func (s *Server) serveSwitchboard(c *wireConn) {
@@ -100,7 +101,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		s.chat = chat
 		chat.join(s)
 		s.send("USR", trid, "OK", user.Email, user.DisplayName)
-		chat.flushBridgeMessages()
+		chat.completeJoin(s)
 		return true
 
 	case "ANS":
@@ -152,7 +153,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			s.send("IRO", args...)
 		}
 		s.send("ANS", trid, "OK")
-		chat.flushBridgeMessages()
+		chat.completeJoin(s)
 		firstPop := true
 		for _, participant := range roster {
 			if strings.EqualFold(participant.user.Email, user.Email) {

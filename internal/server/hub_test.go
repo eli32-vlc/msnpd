@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -150,5 +151,23 @@ func TestBridgeChatDoesNotReuseInvitationAfterParticipantLeaves(t *testing.T) {
 	c.leave(participant)
 	if found := h.findBridgeChat("alice@example.com", "bob@example.com"); found != nil {
 		t.Fatalf("stale invitation reused chat %d", found.id)
+	}
+}
+
+func TestBridgeMessagesWaitForJoinCompletion(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	conn := &memoryConn{}
+	recipient := &switchboardSession{conn: newWireConn(conn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
+	c.join(recipient)
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello")
+	if !c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload) {
+		t.Fatal("bridge message was not accepted")
+	}
+	if conn.buf.Len() != 0 {
+		t.Fatalf("message arrived before join completion: %q", conn.buf.String())
+	}
+	c.completeJoin(recipient)
+	if !strings.Contains(conn.buf.String(), "hello") {
+		t.Fatalf("queued message missing after join completion: %q", conn.buf.String())
 	}
 }
