@@ -1501,6 +1501,20 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("MSNP21 offline message used stale sender name %#v: %v", secondOfflineMessages, err)
 	}
 
+	roamingName := "Alice Roaming Offline"
+	storageTicket := storageToken(t, cfg, "alice@example.com", "secret")
+	roamingRename := `<profile><ResourceID>` + storageHexCID("alice@example.com") + `!106</ResourceID><ExpressionProfile><DisplayName>` + roamingName + `</DisplayName></ExpressionProfile></profile>`
+	renameResponse := schematizedStoreRequest(t, cfg, "UpdateProfile", storageTicket, roamingRename, "")
+	if renamed := readResponseText(t, renameResponse); !strings.Contains(renamed, "<UpdateProfileResponse") {
+		t.Fatalf("roaming rename failed %s", renamed)
+	}
+	aliceSecond.sendPayload("SDG", []string{"70"}, secondOfflinePayload)
+	aliceSecond.expect("MSG")
+	secondOfflineMessages, err = store.OfflineMessages("dave@example.com")
+	if err != nil || len(secondOfflineMessages) != 2 || secondOfflineMessages[1].SenderName != roamingName {
+		t.Fatalf("roaming rename was not used for offline sender %#v: %v", secondOfflineMessages, err)
+	}
+
 	badSDG := bytes.Replace(sdgPayload, []byte("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)
 	alice.sendPayload("SDG", []string{"7"}, badSDG)
 	if denied := alice.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "7" {

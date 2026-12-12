@@ -244,7 +244,12 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	if !delivered && !bridged && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
-		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
+		sender, senderErr := n.server.store.GetUser(n.user.Email)
+		if senderErr != nil {
+			n.send("500", trid)
+			return
+		}
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, sender.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {
 			n.sendOIMSentNotification(message)
 		} else if errors.Is(err, ErrOfflineMailboxFull) {
