@@ -5236,6 +5236,9 @@ func TestSharingServiceCircleMembersAndNamespaces(t *testing.T) {
 	if !strings.Contains(delta, `<Member xsi:type="CircleMember">`) || !strings.Contains(delta, `<CircleId>`+guid+`</CircleId>`) || !strings.Contains(delta, `<Deleted>true</Deleted>`) {
 		t.Fatalf("FindMembership delta missing circle unblock tombstone:\n%s", delta)
 	}
+	if deltaWatermark := soapSectionLastChange(t, delta, "Service"); deltaWatermark == blockedSince {
+		t.Fatalf("circle unblock did not advance the membership watermark: %s", deltaWatermark)
+	}
 
 	namespaceBody := `<nsInfo><DisplayName>Test Namespace</DisplayName><CircleAttributes><IsPresenceEnabled>true</IsPresenceEnabled><Domain>WindowsLive</Domain></CircleAttributes></nsInfo><roleIds><RoleId>Admin</RoleId></roleIds>`
 	created := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddNamespace", token, namespaceBody))
@@ -5261,11 +5264,15 @@ func TestSharingServiceCircleMembersAndNamespaces(t *testing.T) {
 	if err != nil || role != "Member" || state != "Pending" {
 		t.Fatalf("unexpected namespace role %q %q: %v", role, state, err)
 	}
+	pendingLastAdmin := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, namespaceMemberBody("alice@example.com", "Admin", "Pending")))
+	if !strings.Contains(pendingLastAdmin, "sharing namespace requires an administrator") {
+		t.Fatalf("last namespace administrator became pending: %s", pendingLastAdmin)
+	}
 	namespaceFindBody := func(deltasOnly, lastChange string) string {
 		return `<nsHandle><Id>` + namespaceID + `</Id></nsHandle><serviceFilter><Handles><ServiceHandle><Id>0</Id><Type>Namespace</Type><ForeignId></ForeignId></ServiceHandle></Handles></serviceFilter><View>Full</View><deltasOnly>` + deltasOnly + `</deltasOnly><lastChange>` + lastChange + `</lastChange>`
 	}
 	findNamespace := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "FindMembership", token, namespaceFindBody("false", "0001-01-01T00:00:00")))
-	if !strings.Contains(findNamespace, `<Type>Namespace</Type>`) || !strings.Contains(findNamespace, `<DisplayName>Test Namespace</DisplayName>`) || !strings.Contains(findNamespace, `<PassportName>bob@example.com</PassportName>`) || !strings.Contains(findNamespace, `<State>Pending</State>`) {
+	if !strings.Contains(findNamespace, `<Type>Namespace</Type>`) || !strings.Contains(findNamespace, `<DisplayName>Test Namespace</DisplayName>`) || !strings.Contains(findNamespace, `<PassportName>bob@example.com</PassportName>`) || !strings.Contains(findNamespace, `<State>Pending</State>`) || !strings.Contains(findNamespace, `<MembershipId>`+userUUID("bob@example.com")+`</MembershipId>`) {
 		t.Fatalf("namespace memberships were not rendered: %s", findNamespace)
 	}
 	namespaceXML, err := parseXMLTree([]byte(findNamespace))
@@ -5280,7 +5287,16 @@ func TestSharingServiceCircleMembersAndNamespaces(t *testing.T) {
 	if !strings.Contains(deleteLastAdmin, "sharing namespace requires an administrator") {
 		t.Fatalf("last namespace administrator was not protected: %s", deleteLastAdmin)
 	}
-	deleteNamespaceMember := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "DeleteMember", token, namespaceMemberBody("bob@example.com", "Member", "Pending")))
+	promoteNamespaceMember := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, namespaceMemberBody("bob@example.com", "Admin", "Accepted")))
+	if !strings.Contains(promoteNamespaceMember, `<AddMemberResponse`) {
+		t.Fatalf("namespace role update failed: %s", promoteNamespaceMember)
+	}
+	role, state, err = store.SharingNamespaceRole(namespaceID, "bob@example.com")
+	if err != nil || role != "Admin" || state != "Accepted" {
+		t.Fatalf("namespace role was not updated %q %q: %v", role, state, err)
+	}
+	namespaceDeleteByIDBody := `<nsHandle><Id>` + namespaceID + `</Id></nsHandle><serviceHandle><Id>0</Id><Type>Namespace</Type><ForeignId></ForeignId></serviceHandle><memberships><Membership><MemberRole>Admin</MemberRole><Members><Member xsi:type="PassportMember"><Type>Passport</Type><State>Accepted</State><MembershipId>` + userUUID("bob@example.com") + `</MembershipId></Member></Members></Membership></memberships>`
+	deleteNamespaceMember := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "DeleteMember", token, namespaceDeleteByIDBody))
 	if !strings.Contains(deleteNamespaceMember, `<DeleteMemberResponse`) {
 		t.Fatalf("namespace DeleteMember failed: %s", deleteNamespaceMember)
 	}
@@ -5396,6 +5412,42 @@ func TestCircleAddressBookDeltaSync(t *testing.T) {
 	invalidText := readSOAPText(t, invalidDelta)
 	if !strings.Contains(invalidText, `<errorcode xmlns="http://www.msn.com/webservices/AddressBook">FullSyncRequired</errorcode>`) {
 		t.Fatalf("invalid circle delta did not require full sync:\n%s", invalidText)
+	}
+}
+
+func TestIndividualAddressBookIncludesCircleMembershipDeltas(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootABBody := func(filter string) string {
+		return `<abView>MessengerClient8</abView><extendedContent>AB</extendedContent>` + filter
+	}
+	initial := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, rootABBody("")))
+	watermark := soapSectionLastChange(t, initial, "Ab")
+	circle, err := store.CreateCircle("alice@example.com", "Circle One", "Alice", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddCircleMember(circle.ID, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "alice@example.com", "bob@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	filter := `<filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + watermark + `</LastChanged></filterOptions>`
+	delta := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, rootABBody(filter)))
+	if !strings.Contains(delta, `<contactType>Circle</contactType>`) || !strings.Contains(delta, circleGUID(circle.ID)) {
+		t.Fatalf("individual address-book delta missing circle membership:\n%s", delta)
 	}
 }
 
@@ -5748,8 +5800,13 @@ func TestCircleRosterRejectsDeclinedInvitee(t *testing.T) {
 
 func TestAddressBookSyncSignalBridgesAcrossEndpointDialects(t *testing.T) {
 	cfg, store := startTestServer(t)
-	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
-		t.Fatal(err)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	tokens, secret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
 	token := tokens[tokenDomainMessengerClear]
@@ -5774,6 +5831,23 @@ func TestAddressBookSyncSignalBridgesAcrossEndpointDialects(t *testing.T) {
 	legacyFrame := legacy.expect("UBN")
 	if len(legacyFrame.Args) != 2 || legacyFrame.Args[1] != "6" || !bytes.Equal(legacyFrame.Payload, modernPayload) {
 		t.Fatalf("MSNP21 address-book sync signal did not bridge to legacy %#v %q", legacyFrame.Args, legacyFrame.Payload)
+	}
+
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	bobModernEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	bobLegacyEndpoint := "{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"
+	bobModern := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobModernEndpoint)
+	bobLegacy := loginMSNPSSO(t, cfg, "MSNP16", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobLegacyEndpoint)
+	crossPayload := []byte("cross-account sync")
+	crossSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + modernEndpoint + "\r\nService-Channel: PD\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/ForceAbchSync\r\nContent-Length: " + fmt.Sprint(len(crossPayload)) + "\r\n\r\n" + string(crossPayload))
+	modern.sendPayload("SDG", []string{"32"}, crossSDG)
+	bobModern.expect("SDG")
+	selfPayload := []byte("bob self sync")
+	selfSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:bob@example.com;epid=" + bobModernEndpoint + "\r\nService-Channel: PD\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/ForceAbchSync\r\nContent-Length: " + fmt.Sprint(len(selfPayload)) + "\r\n\r\n" + string(selfPayload))
+	bobModern.sendPayload("SDG", []string{"33"}, selfSDG)
+	bobLegacyFrame := bobLegacy.expect("UBN")
+	if !bytes.Equal(bobLegacyFrame.Payload, selfPayload) {
+		t.Fatalf("cross-account address-book sync signal reached a legacy endpoint %q", bobLegacyFrame.Payload)
 	}
 }
 
