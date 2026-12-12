@@ -922,6 +922,24 @@ func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, err
 	return s.contactEmailForMembershipUUID(user, parts[1])
 }
 
+func (s *Server) soapNamespaceMembershipAddress(member *xmlNode) (string, error) {
+	if address := soapMemberAddress(member); address != "" {
+		return address, nil
+	}
+	membershipID := xmlText(xmlChild(member, "MembershipId"))
+	if parts := strings.SplitN(membershipID, "/", 2); len(parts) == 2 {
+		membershipID = parts[1]
+	}
+	if membershipID == "" {
+		return "", errors.New("missing member address")
+	}
+	target, err := s.store.UserByUUID(membershipID)
+	if err != nil {
+		return "", err
+	}
+	return target.Email, nil
+}
+
 func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, add bool) (string, error) {
 	memberships := xmlPath(info.actionXML, "memberships")
 	if memberships == nil {
@@ -970,7 +988,7 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 				if xmlText(xmlChild(member, "Type")) != "Passport" {
 					return "", errors.New("unsupported namespace member type")
 				}
-				address, err := s.soapMembershipAddress(user, member)
+				address, err := s.soapNamespaceMembershipAddress(member)
 				if err != nil || !ValidEmail(address) {
 					return "", errors.New("invalid namespace member address")
 				}
