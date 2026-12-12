@@ -77,6 +77,10 @@ type endpointDataSnapshot struct {
 	machineGUID    string
 	capabilities   string
 	peCapabilities string
+	peVersion      string
+	peVersionSet   bool
+	peType         string
+	peTypeSet      bool
 	name           string
 	nameSet        bool
 	idle           bool
@@ -93,9 +97,19 @@ func (n *notificationSession) setEndpointCapabilities(capabilities string) {
 	n.statusMu.Unlock()
 }
 
-func (n *notificationSession) setEndpointPECapabilities(capabilities string) {
+func (n *notificationSession) setEndpointPEProperties(capabilities string, capabilitiesSet bool, version string, versionSet bool, endpointType string, endpointTypeSet bool) {
 	n.statusMu.Lock()
-	n.endpointPECapabilities = normalizeCapabilities(capabilities)
+	if capabilitiesSet {
+		n.endpointPECapabilities = normalizeCapabilities(capabilities)
+	}
+	if versionSet {
+		n.endpointPEVersion = version
+		n.endpointPEVersionSet = true
+	}
+	if endpointTypeSet {
+		n.endpointPEType = endpointType
+		n.endpointPETypeSet = true
+	}
 	n.statusMu.Unlock()
 }
 
@@ -123,6 +137,10 @@ func (n *notificationSession) endpointSnapshot() endpointDataSnapshot {
 		machineGUID:    n.machineGUID,
 		capabilities:   capabilities,
 		peCapabilities: n.endpointPECapabilities,
+		peVersion:      n.endpointPEVersion,
+		peVersionSet:   n.endpointPEVersionSet,
+		peType:         n.endpointPEType,
+		peTypeSet:      n.endpointPETypeSet,
 		name:           n.endpointName,
 		nameSet:        n.endpointNameSet,
 		idle:           n.endpointIdle,

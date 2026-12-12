@@ -57,15 +57,66 @@ func (n *notificationSession) sendMSNP21ProfileNotification() {
 	n.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(n.user.Email)+";epid="+msnp21ZeroEndpoint, "1:"+NormalizeEmail(n.user.Email), "Partial", "application/user+xml", body))
 }
 
-func userDataPayloadField(payload []byte, name string) string {
+var userDataPayloadFieldOrder = []string{"PSM", "CurrentMedia", "MachineGuid", "LOC", "SignatureSound", "RUM", "DDP", "ColorScheme", "Scene"}
+
+func userDataPayloadFields(payload []byte) map[string]string {
+	fields := make(map[string]string)
 	if len(payload) == 0 {
-		return ""
+		return fields
 	}
 	root, err := parseXMLTree(payload)
 	if err != nil {
-		return ""
+		return fields
 	}
-	return xmlText(xmlChild(root, name))
+	for _, child := range root.children {
+		fields[child.name] = xmlRawText(child)
+	}
+	return fields
+}
+
+func renderUserDataPayload(fields map[string]string) []byte {
+	if len(fields) == 0 {
+		return nil
+	}
+	var out strings.Builder
+	out.WriteString(`<Data>`)
+	written := make(map[string]bool, len(fields))
+	for _, name := range userDataPayloadFieldOrder {
+		value, ok := fields[name]
+		if !ok {
+			continue
+		}
+		written[name] = true
+		out.WriteString(`<` + name + `>` + xmlEscape(value) + `</` + name + `>`)
+	}
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		if !written[name] {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		out.WriteString(`<` + name + `>` + xmlEscape(fields[name]) + `</` + name + `>`)
+	}
+	out.WriteString(`</Data>`)
+	return []byte(out.String())
+}
+
+func userDataPayloadField(payload []byte, name string) string {
+	return userDataPayloadFields(payload)[name]
+}
+
+func mergeUserDataPayloadFields(existing []byte, updates map[string]string) ([]byte, bool) {
+	fields := userDataPayloadFields(existing)
+	for field, value := range updates {
+		fields[field] = value
+	}
+	merged := renderUserDataPayload(fields)
+	if len(merged) > maxUUXPayloadBytes {
+		return nil, false
+	}
+	return merged, true
 }
 
 func msnp21Capabilities(value string) string {
@@ -95,8 +146,18 @@ func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
 	var out strings.Builder
 	for _, endpoint := range endpoints {
 		out.WriteString(`<sep n="IM" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
-		if endpoint.snapshot.peCapabilities != "" {
-			out.WriteString(`<sep n="PE" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(msnp21Capabilities(endpoint.snapshot.peCapabilities)) + `</Capabilities></sep>`)
+		if endpoint.snapshot.peCapabilities != "" || endpoint.snapshot.peVersionSet || endpoint.snapshot.peTypeSet {
+			peData := ""
+			if endpoint.snapshot.peVersionSet {
+				peData += `<VER>` + xmlEscape(endpoint.snapshot.peVersion) + `</VER>`
+			}
+			if endpoint.snapshot.peTypeSet {
+				peData += `<TYP>` + xmlEscape(endpoint.snapshot.peType) + `</TYP>`
+			}
+			if endpoint.snapshot.peCapabilities != "" {
+				peData += `<Capabilities>` + xmlEscape(msnp21Capabilities(endpoint.snapshot.peCapabilities)) + `</Capabilities>`
+			}
+			out.WriteString(`<sep n="PE" epid="` + xmlEscape(endpoint.guid) + `">` + peData + `</sep>`)
 		}
 		if includePrivate {
 			privateData := ""
@@ -144,7 +205,7 @@ func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bo
 			userTile = `<UserTileLocation>` + xmlEscape(msnobj) + `</UserTileLocation>`
 		}
 	}
-	peService := `<s n="PE">` + userTile + `<FriendlyName>` + xmlEscape(changedUser.DisplayName) + `</FriendlyName><PSM>` + xmlEscape(userDataPayloadField(uux, "PSM")) + `</PSM></s>`
+	peService := `<s n="PE">` + userTile + `<FriendlyName>` + xmlEscape(changedUser.DisplayName) + `</FriendlyName><RUM>` + xmlEscape(userDataPayloadField(uux, "RUM")) + `</RUM><PSM>` + xmlEscape(userDataPayloadField(uux, "PSM")) + `</PSM><DDP>` + xmlEscape(userDataPayloadField(uux, "DDP")) + `</DDP><ColorScheme>` + xmlEscape(userDataPayloadField(uux, "ColorScheme")) + `</ColorScheme><Scene>` + xmlEscape(userDataPayloadField(uux, "Scene")) + `</Scene><SignatureSound>` + xmlEscape(userDataPayloadField(uux, "SignatureSound")) + `</SignatureSound></s>`
 	return `<user>` + imService + peService + h.msnp21EndpointXML(changedUser.Email, selfViewer) + `</user>`
 }
 
@@ -334,6 +395,7 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	psm := ""
 	friendlyNameSet := false
 	friendlyName := ""
+	personalFields := make(map[string]string)
 	for _, service := range xmlChildrenNamed(document, "s") {
 		switch service.attrs["n"] {
 		case "IM":
@@ -361,11 +423,21 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 				psmSet = true
 				psm = xmlRawText(node)
 			}
+			for _, field := range []string{"RUM", "DDP", "Scene", "ColorScheme", "SignatureSound"} {
+				if node := xmlChild(service, field); node != nil {
+					personalFields[field] = xmlRawText(node)
+				}
+			}
 		}
 	}
 
 	imCapabilities := ""
 	peCapabilities := ""
+	peCapabilitiesSet := false
+	peVersion := ""
+	peVersionSet := false
+	peType := ""
+	peTypeSet := false
 	var privateNodes []*xmlNode
 	for _, endpoint := range xmlChildrenNamed(document, "sep") {
 		switch endpoint.attrs["n"] {
@@ -380,7 +452,28 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		case "PE":
 			if node := xmlChild(endpoint, "Capabilities"); node != nil {
 				peCapabilities = normalizeCapabilities(xmlText(node))
+				peCapabilitiesSet = true
 				if !validCapabilities(xmlText(node)) {
+					n.send("201", trid)
+					return
+				}
+			}
+			if node := xmlChild(endpoint, "VER"); node != nil {
+				peVersion = xmlRawText(node)
+				peVersionSet = true
+				if len(peVersion) > 128 {
+					n.send("201", trid)
+					return
+				}
+			}
+			if node := xmlChild(endpoint, "TYP"); node != nil {
+				peType = xmlText(node)
+				peTypeSet = true
+				if len(peType) == 0 || len(peType) > 10 {
+					n.send("201", trid)
+					return
+				}
+				if _, err := strconv.ParseUint(peType, 10, 32); err != nil {
 					n.send("201", trid)
 					return
 				}
@@ -447,6 +540,30 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		updates = append(updates, update)
 	}
 
+	if first && psmSet && psm == "" {
+		psmSet = false
+	}
+	userDataUpdated := psmSet || currentMediaSet || len(personalFields) != 0
+	var mergedUserData []byte
+	if userDataUpdated {
+		metadataUpdates := make(map[string]string, len(personalFields)+2)
+		if psmSet {
+			metadataUpdates["PSM"] = psm
+		}
+		if currentMediaSet {
+			metadataUpdates["CurrentMedia"] = currentMedia
+		}
+		for field, value := range personalFields {
+			metadataUpdates[field] = value
+		}
+		var ok bool
+		mergedUserData, ok = mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), metadataUpdates)
+		if !ok {
+			n.send("201", trid)
+			return
+		}
+	}
+
 	if friendlyNameSet && friendlyName != "" {
 		currentUser, err := n.server.store.GetUser(n.user.Email)
 		if err != nil {
@@ -467,36 +584,26 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	if imCapabilities != "" {
 		n.setEndpointCapabilities(imCapabilities)
 	}
-	if peCapabilities != "" {
-		n.setEndpointPECapabilities(peCapabilities)
+	if peCapabilitiesSet || peVersionSet || peTypeSet {
+		n.setEndpointPEProperties(peCapabilities, peCapabilitiesSet, peVersion, peVersionSet, peType, peTypeSet)
 	}
 	for _, update := range updates {
 		n.setPrivateEndpointData(update.name, update.nameSet, update.idle, update.idleSet, update.clientType, update.clientTypeSet, update.state, update.stateSet)
 	}
 
-	if first && psmSet && psm == "" {
-		psmSet = false
-	}
 	if newStatus != "" {
 		n.setPresence(newStatus, capabilities, msnobj)
 	} else if msnobjSet {
 		n.setPresence(status, capabilities, msnobj)
 	}
-	if psmSet || currentMediaSet {
-		oldUUX := n.server.hub.userUUXPayload(n.user.Email)
-		if !psmSet {
-			psm = userDataPayloadField(oldUUX, "PSM")
-		}
-		if !currentMediaSet {
-			currentMedia = userDataPayloadField(oldUUX, "CurrentMedia")
-		}
+	if userDataUpdated {
 		if psmSet {
 			if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
 				n.send("500", trid)
 				return
 			}
 		}
-		n.server.hub.setUserUUX(n.user.Email, []byte(`<Data><PSM>`+xmlEscape(psm)+`</PSM><CurrentMedia>`+xmlEscape(currentMedia)+`</CurrentMedia></Data>`))
+		n.server.hub.setUserUUX(n.user.Email, mergedUserData)
 	}
 
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})

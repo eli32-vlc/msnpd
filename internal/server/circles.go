@@ -307,6 +307,43 @@ func circleUUIDHighLow(uuid string) (high, low uint32, err error) {
 	return uint32(high64), uint32(node64), nil
 }
 
+func addressBookNotificationPayload(email string) ([]byte, error) {
+	high, low, err := circleUUIDHighLow(userUUID(email))
+	if err != nil {
+		return nil, err
+	}
+	payload := fmt.Sprintf(`<NOTIFICATION id="0" siteid="45705" siteurl="http://contacts.msn.com">
+	<TO pid="0x%08x:0x%08x" name="%s">
+		<VIA agent="messenger" />
+	</TO>
+	<MSG id="0">
+		<SUBSCR url="s.htm" />
+		<ACTION url="a.htm" />
+		<BODY>
+			&lt;NotificationData xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"&gt;
+				&lt;Service&gt;ABCHInternal&lt;/Service&gt;
+				&lt;CID&gt;%s&lt;/CID&gt;
+				&lt;LastModifiedDate&gt;%s&lt;/LastModifiedDate&gt;
+				&lt;HasNewItem&gt;false&lt;/HasNewItem&gt;
+			&lt;/NotificationData&gt;
+		</BODY>
+	</MSG>
+</NOTIFICATION>`, low, high, xmlEscape(email), xmlEscape(deterministicCID(email)), xmlEscape(soapNow()))
+	return []byte(strings.ReplaceAll(payload, "\n", "\r\n")), nil
+}
+
+func (s *Server) notifyAddressBookChanged(email string) {
+	payload, err := addressBookNotificationPayload(email)
+	if err != nil {
+		return
+	}
+	for _, session := range s.hub.notificationSessions(email) {
+		if session.dialect >= 8 {
+			session.sendPayload("NOT", nil, payload)
+		}
+	}
+}
+
 func circleABNotificationPayload(email, circleID string) ([]byte, error) {
 	high, low, err := circleUUIDHighLow(userUUID(email))
 	if err != nil {
@@ -332,6 +369,7 @@ func circleABNotificationPayload(email, circleID string) ([]byte, error) {
 }
 
 func (s *Server) notifyCircleAddressBook(email, circleID string) {
+	s.notifyAddressBookChanged(email)
 	payload, err := circleABNotificationPayload(email, circleID)
 	if err != nil {
 		return

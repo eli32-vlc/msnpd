@@ -77,6 +77,7 @@ func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverse
 	for _, reverse := range s.hub.notificationSessions(targetEmail) {
 		sendReverseListUpdate(reverse, user, reverseRevision, added, pending)
 	}
+	s.notifyAddressBookChanged(targetEmail)
 }
 
 func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, add bool) error {
@@ -130,6 +131,74 @@ func (s *Server) handleABFind(user *User, info soapRequestInfo) (string, error) 
 	out.WriteString(`<ABFindResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindResult>`)
 	renderABMetadata(&out, user, scope.watermark, dynamicWatermark)
 	out.WriteString(`</ABFindResult></ABFindResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func (s *Server) handleABFindByContacts(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("address book does not exist")
+	}
+	contactIDs := xmlChild(info.actionXML, "contactIds")
+	if contactIDs == nil {
+		return "", errors.New("missing contact identifiers")
+	}
+	guidNodes := xmlChildren(contactIDs, "guid")
+	if len(guidNodes) == 0 || len(guidNodes) > 256 {
+		return "", errors.New("invalid contact identifiers")
+	}
+	allGroups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return "", err
+	}
+	scope, err := s.addressBookSyncScope(user.Email, false, "")
+	if err != nil {
+		return "", err
+	}
+	_, dynamicLastChanged, err := s.store.DynamicItems(user.Email, 0, false)
+	if err != nil {
+		return "", err
+	}
+	seen := make(map[string]bool, len(guidNodes))
+	var contacts []Contact
+	for _, guidNode := range guidNodes {
+		email, err := s.contactEmailForUUID(user, xmlText(guidNode), true)
+		if err != nil {
+			if errors.Is(err, ErrContactMissing) {
+				continue
+			}
+			return "", err
+		}
+		if seen[email] {
+			continue
+		}
+		seen[email] = true
+		contact, err := s.store.ContactFlags(user.Email, email)
+		if err != nil {
+			if errors.Is(err, ErrContactMissing) {
+				continue
+			}
+			return "", err
+		}
+		contacts = append(contacts, contact)
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<ABFindByContactsResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindByContactsResult><contacts>`)
+	for _, contact := range contacts {
+		fragments, err := s.store.ContactProfileFragments(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		contactGroups, err := s.store.ContactGroups(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups), fragments)
+	}
+	out.WriteString(`</contacts>`)
+	renderABMetadata(&out, user, scope.watermark, soapTimeFromMilli(dynamicLastChanged))
+	out.WriteString(`</ABFindByContactsResult></ABFindByContactsResponse>`)
 	finishSOAP(&out)
 	return out.String(), nil
 }
@@ -885,6 +954,18 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 		action = "AddMember"
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, action, ""), nil
+}
+
+func (s *Server) handleAddService(info soapRequestInfo) (string, error) {
+	serviceType := xmlText(xmlFind(xmlChild(info.actionXML, "serviceInfo"), "Type"))
+	if !strings.EqualFold(serviceType, "Messenger") {
+		return "", errors.New("unsupported service type")
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<AddServiceResponse xmlns="http://www.msn.com/webservices/AddressBook"><AddServiceResult>1</AddServiceResult></AddServiceResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
 }
 
 func (s *Server) handleDynamicItemMutation(user *User, info soapRequestInfo, add bool) (string, error) {

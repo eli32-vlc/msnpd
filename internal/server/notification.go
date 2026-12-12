@@ -46,6 +46,10 @@ type notificationSession struct {
 	msnobj                 string
 	endpointCapabilities   string
 	endpointPECapabilities string
+	endpointPEVersion      string
+	endpointPEVersionSet   bool
+	endpointPEType         string
+	endpointPETypeSet      bool
 	endpointName           string
 	endpointNameSet        bool
 	endpointIdle           bool
