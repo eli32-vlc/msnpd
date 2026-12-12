@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCaptureRoundTripperLogsHTTPBodies(t *testing.T) {
@@ -60,5 +63,39 @@ func TestCaptureRoundTripperLogsHTTPBodies(t *testing.T) {
 	}
 	if responseEvent.Direction != "server-to-client" || responseEvent.PayloadText != "response-body" || responseEvent.Headers["X-Test"] != "response" {
 		t.Fatalf("unexpected response event %#v", responseEvent)
+	}
+}
+
+func TestServeHTTPCaptureUsesExistingListener(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer upstream.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	log := &logger{enc: json.NewEncoder(&output), errOut: io.Discard}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serveHTTPCapture(ctx, ln, upstream.URL, log, "capture.jsonl")
+	}()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get("http://" + ln.Addr().String() + "/")
+	if err != nil {
+		cancel()
+		t.Fatalf("HTTP capture proxy request failed: %v", err)
+	}
+	resp.Body.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serve HTTP capture: %v", err)
+	}
+	if !strings.Contains(output.String(), "client-to-server") || !strings.Contains(output.String(), "server-to-client") {
+		t.Fatalf("missing HTTP capture events: %s", output.String())
 	}
 }
