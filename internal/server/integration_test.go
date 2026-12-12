@@ -4213,6 +4213,10 @@ func TestHTTPGatewayWEBLogin(t *testing.T) {
 	if len(response.Args) < 3 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
 		t.Fatalf("unexpected WEB login response %#v", response.Args)
 	}
+	profile := alice.expect("MSG")
+	if strings.Contains(string(profile.Payload), "MSPAuth: "+token) {
+		t.Fatalf("WEB profile reused the short-lived sign-in token %q", profile.Payload)
+	}
 }
 
 func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {
