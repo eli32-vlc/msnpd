@@ -69,9 +69,9 @@ func (s *Server) groupIDForUUID(user *User, uuidValue string) (int, error) {
 	return 0, ErrGroupNotFound
 }
 
-func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverseRevision int, added bool) {
+func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverseRevision int, added bool, pending bool) {
 	for _, reverse := range s.hub.notificationSessions(targetEmail) {
-		sendReverseListUpdate(reverse, user, reverseRevision, added)
+		sendReverseListUpdate(reverse, user, reverseRevision, added, pending)
 	}
 }
 
@@ -93,6 +93,165 @@ func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, 
 	return nil
 }
 
+func renderABMetadata(out *strings.Builder, user *User, watermark string) {
+	out.WriteString(`<ab><abId>` + zeroABID + `</abId><abInfo><name>My Address Book</name><ownerPuid>0</ownerPuid><OwnerCID>`)
+	out.WriteString(deterministicCID(user.Email))
+	out.WriteString(`</OwnerCID><ownerEmail>`)
+	out.WriteString(xmlEscape(user.Email))
+	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot></abInfo><lastChange>`)
+	out.WriteString(watermark)
+	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+	out.WriteString(watermark)
+	out.WriteString(`</createDate><propertiesChanged /></ab>`)
+}
+
+func (s *Server) handleABFind(user *User, info soapRequestInfo) (string, error) {
+	ownerPUID := xmlText(xmlFind(info.actionXML, "ownerPuid"))
+	if ownerPUID == "" {
+		return "", errors.New("missing owner puid")
+	}
+	scope, err := s.addressBookSyncScope(user.Email, false, "")
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<ABFindResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindResult>`)
+	renderABMetadata(&out, user, scope.watermark)
+	out.WriteString(`</ABFindResult></ABFindResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func (s *Server) handleABUpdate(user *User, info soapRequestInfo) (string, error) {
+	ab := xmlChild(info.actionXML, "ab")
+	if ab == nil || !strings.EqualFold(xmlText(xmlChild(ab, "abId")), zeroABID) {
+		return "", errors.New("address book does not exist")
+	}
+	abInfo := xmlChild(ab, "abInfo")
+	if abInfo == nil || !strings.EqualFold(xmlText(xmlChild(abInfo, "ownerEmail")), user.Email) {
+		return "", errors.New("invalid address book owner")
+	}
+	if xmlText(xmlChild(abInfo, "fDefault")) != "true" || strings.EqualFold(xmlText(xmlChild(abInfo, "IsBot")), "true") {
+		return "", errors.New("unsupported address book properties")
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABUpdate", ""), nil
+}
+
+func (s *Server) handleABAdd(user *User, info soapRequestInfo) (string, error) {
+	abInfo := xmlChild(info.actionXML, "abInfo")
+	if abInfo == nil || !strings.EqualFold(xmlText(xmlChild(abInfo, "ownerEmail")), user.Email) {
+		return "", errors.New("invalid address book owner")
+	}
+	if def := xmlText(xmlChild(abInfo, "fDefault")); def != "" && def != "true" && def != "1" {
+		return "", errors.New("non-default address books are unsupported")
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABAdd", zeroABID), nil
+}
+
+func (s *Server) removeContactResource(user *User, targetEmail string, breakConnection bool) error {
+	forwardMutation, err := s.store.RemoveContact(user.Email, "FL", targetEmail)
+	if err != nil && !errors.Is(err, ErrContactMissing) {
+		return err
+	}
+	if err == nil {
+		s.notifyReverseMembership(targetEmail, user, forwardMutation.ReverseRevision, false, forwardMutation.PendingReverse)
+		for _, session := range s.hub.notificationSessions(user.Email) {
+			sendFLN(session, targetEmail)
+		}
+	}
+	if !breakConnection {
+		return nil
+	}
+	wasAllowed, beforeErr := s.store.AllowsContact(user.Email, targetEmail)
+	if _, err := s.store.RemoveContact(user.Email, "AL", targetEmail); err != nil && !errors.Is(err, ErrContactMissing) {
+		return err
+	}
+	allowed, afterErr := s.store.AllowsContact(user.Email, targetEmail)
+	if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+		s.hub.notifyPrivacyPresence(user.Email, targetEmail, allowed)
+	}
+	return nil
+}
+
+func (s *Server) handleDeleteContact(user *User, info soapRequestInfo) (string, error) {
+	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+	if err != nil {
+		return "", err
+	}
+	if err := s.removeContactResource(user, email, false); err != nil {
+		return "", err
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "DeleteContact", ""), nil
+}
+
+func (s *Server) handleCreateContact(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	email := ""
+	displayName := ""
+	if contactHandle := xmlFind(info.actionXML, "contactHandle"); contactHandle != nil {
+		email = NormalizeEmail(xmlText(xmlChild(contactHandle, "Email")))
+		displayName = email
+	} else if contactInfo := xmlFind(info.actionXML, "contactInfo"); contactInfo != nil {
+		number := xmlText(xmlFind(contactInfo, "number"))
+		if number != "" {
+			email = NormalizeEmail("tel:" + number)
+			displayName = email
+		}
+		if quickName := xmlText(xmlChild(contactInfo, "quickName")); quickName != "" {
+			displayName = quickName
+		}
+	}
+	if !ValidEmail(email) && !ValidTelephoneAddress(email) {
+		return "", errors.New("invalid contact email")
+	}
+	var target *User
+	if !ValidTelephoneAddress(email) {
+		var err error
+		target, err = s.store.GetUser(email)
+		if err != nil {
+			return "", err
+		}
+		if displayName == "" {
+			displayName = target.DisplayName
+		}
+	}
+	mutation, err := s.store.AddContact(user.Email, "FL", email, displayName)
+	if err != nil {
+		return "", err
+	}
+	if mutation.ForwardAdded {
+		s.notifyReverseMembership(email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
+		s.hub.broadcastPresence(email)
+	}
+	now := soapNow()
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<CreateContactResponse xmlns="http://www.msn.com/webservices/AddressBook"><CreateContactResult><contactId>`)
+	out.WriteString(userUUID(email))
+	out.WriteString(`</contactId><contactInfo><contactType>LivePending</contactType><quickName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</quickName>`)
+	if !ValidTelephoneAddress(email) {
+		out.WriteString(`<passportName>`)
+		out.WriteString(xmlEscape(email))
+		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
+	}
+	out.WriteString(`<displayName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</displayName><puid>0</puid><CID>`)
+	out.WriteString(deterministicCID(email))
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>false</isMobileIMEnabled><isMessengerUser>true</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><IsHidden>false</IsHidden><Gender>Unspecified</Gender><TimeZone>None</TimeZone><IsAutoUpdateDisabled>false</IsAutoUpdateDisabled><IsShellContact>false</IsShellContact><TrustLevel>0</TrustLevel><PropertiesChanged /></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><CreateDate>`)
+	out.WriteString(now)
+	out.WriteString(`</CreateDate><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange><CreatedBy>96</CreatedBy></CreateContactResult></CreateContactResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
 func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, error) {
 	if !validSOAPABID(info) {
 		return "", errors.New("invalid address book")
@@ -102,8 +261,9 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 		return "", errors.New("missing contacts")
 	}
 	type contactAddition struct {
-		email       string
-		displayName string
+		email          string
+		displayName    string
+		profileUpdates []ContactProfileFragmentUpdate
 	}
 	var additions []contactAddition
 	for _, contactXML := range xmlChildren(contacts, "Contact") {
@@ -129,7 +289,11 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 		if displayName == "" {
 			displayName = email
 		}
-		additions = append(additions, contactAddition{email: email, displayName: displayName})
+		profileUpdates, err := soapContactProfileUpdates(contactInfo, nil, true, false)
+		if err != nil {
+			return "", err
+		}
+		additions = append(additions, contactAddition{email: email, displayName: displayName, profileUpdates: profileUpdates})
 	}
 	if len(additions) == 0 {
 		return "", errors.New("missing contacts")
@@ -146,8 +310,15 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 			}
 			return "", err
 		}
+		profileUpdates, err := mergeContactProfileUpdates(user.Email, addition.email, s.store, addition.profileUpdates)
+		if err != nil {
+			return "", err
+		}
+		if err := s.store.ReplaceContactProfileFragments(user.Email, addition.email, profileUpdates); err != nil {
+			return "", err
+		}
 		if mutation.ForwardAdded {
-			s.notifyReverseMembership(addition.email, user, mutation.ReverseRevision, true)
+			s.notifyReverseMembership(addition.email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
 			s.hub.broadcastPresence(addition.email)
 		}
 		if firstGUID == "" {
@@ -181,7 +352,7 @@ func (s *Server) handleABContactDelete(user *User, info soapRequestInfo) (string
 			}
 			return "", err
 		}
-		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false)
+		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false, mutation.PendingReverse)
 		for _, session := range s.hub.notificationSessions(user.Email) {
 			sendFLN(session, email)
 		}
@@ -220,6 +391,10 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 	}
 	for _, update := range updates {
 		properties := strings.Fields(xmlText(xmlChild(update.xml, "propertiesChanged")))
+		profileUpdates, err := soapContactProfileUpdates(update.info, properties, false, update.isMe)
+		if err != nil {
+			return "", err
+		}
 		for _, property := range properties {
 			switch property {
 			case "DisplayName", "QuickName", "ContactQuickName", "ContactDisplayName":
@@ -242,8 +417,20 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 				}
 			}
 		}
+		profileUpdates, err = mergeContactProfileUpdates(user.Email, update.email, s.store, profileUpdates)
+		if err != nil {
+			return "", err
+		}
+		if err := s.store.ReplaceContactProfileFragments(user.Email, update.email, profileUpdates); err != nil {
+			return "", err
+		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactUpdate", ""), nil
+}
+
+func (s *Server) mpopEnabledForUser(email string) bool {
+	value, err := s.store.UserProperty(email, "MSN.IM.MPOP")
+	return err != nil || value != "0"
 }
 
 func (s *Server) applySOAPContactAnnotations(user *User, email string, contactInfo *xmlNode, isMe bool) error {
@@ -268,6 +455,16 @@ func (s *Server) applySOAPContactAnnotations(user *User, email string, contactIn
 				return errors.New("invalid GTC annotation")
 			}
 			if _, err := s.store.SetPrivacy(user.Email, "GTC", mapped); err != nil {
+				return err
+			}
+		case "MSN.IM.MPOP":
+			if !isMe || value == "" {
+				continue
+			}
+			if value != "0" && value != "1" {
+				return errors.New("invalid MPOP annotation")
+			}
+			if _, err := s.store.SetUserProperty(user.Email, "MSN.IM.MPOP", value); err != nil {
 				return err
 			}
 		case "MSN.IM.BLP":
@@ -400,7 +597,7 @@ func (s *Server) handleABGroupDelete(user *User, info soapRequestInfo) (string, 
 			return "", err
 		}
 		for _, removed := range removal.RemovedContacts {
-			s.notifyReverseMembership(removed.Email, user, removed.ReverseRevision, false)
+			s.notifyReverseMembership(removed.Email, user, removed.ReverseRevision, false, false)
 		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupDelete", ""), nil
@@ -526,7 +723,7 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 				return "", err
 			}
 			if mutation.ForwardAdded {
-				s.notifyReverseMembership(contact.email, user, mutation.ReverseRevision, true)
+				s.notifyReverseMembership(contact.email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
 				s.hub.broadcastPresence(contact.email)
 			}
 		}
@@ -602,6 +799,7 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 	}
 	type memberMutation struct {
 		list    string
+		role    string
 		address string
 	}
 	var mutations []memberMutation
@@ -613,6 +811,14 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 			list = "AL"
 		case "Block":
 			list = "BL"
+		case "Reverse":
+			if !add {
+				return "", errors.New("unsupported member role")
+			}
+		case "Pending":
+			if add {
+				return "", errors.New("unsupported member role")
+			}
 		default:
 			return "", errors.New("unsupported member role")
 		}
@@ -639,10 +845,20 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 					return "", ErrConflictingLists
 				}
 			}
-			mutations = append(mutations, memberMutation{list: list, address: address})
+			mutations = append(mutations, memberMutation{list: list, role: role, address: address})
 		}
 	}
 	for _, mutation := range mutations {
+		if mutation.role == "Reverse" || mutation.role == "Pending" {
+			_, err := s.store.ClearPendingMembership(user.Email, mutation.address, mutation.role == "Reverse")
+			if errors.Is(err, ErrContactMissing) && (!add || mutation.role == "Pending") {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
 		if err := s.applySOAPPrivacyMutation(user, mutation.address, mutation.list, add); err != nil {
 			if errors.Is(err, ErrContactExists) && add {
 				continue

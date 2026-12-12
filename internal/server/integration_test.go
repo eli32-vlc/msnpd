@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,6 +134,7 @@ func startTestServer(t *testing.T) (Config, *Store) {
 	cfg.SwitchboardAddr = "127.0.0.1:0"
 	cfg.HTTPAuthAddr = "127.0.0.1:0"
 	cfg.DatabasePath = filepath.Join(t.TempDir(), "msnpd.db")
+	cfg.SignupEnabled = true
 	store, err := OpenStore(cfg.DatabasePath)
 	if err != nil {
 		t.Fatal(err)
@@ -750,7 +752,7 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 	alice := loginMSNPTWN(t, cfg, "MSNP10", "alice@example.com", "secret")
 	alice.send("SYN", "4", "0", "0")
 	syn := alice.expect("SYN")
-	if len(syn.Args) != 5 || syn.Args[2] != "0" || syn.Args[3] != "0" || syn.Args[4] != "1" {
+	if len(syn.Args) != 5 || syn.Args[1] == "0" || syn.Args[2] == "0" || syn.Args[3] != "0" || syn.Args[4] != "1" {
 		t.Fatalf("unexpected MSNP10 SYN args %#v", syn.Args)
 	}
 	gtc := alice.expect("GTC")
@@ -763,7 +765,7 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 		t.Fatalf("unexpected MSNP10 MFN args %#v", prp.Args)
 	}
 	lsg := alice.expect("LSG")
-	if len(lsg.Args) != 2 || lsg.Args[0] != "Other Contacts" || lsg.Args[1] != "0" {
+	if len(lsg.Args) != 2 || lsg.Args[0] != "Other Contacts" || len(lsg.Args[1]) != 36 {
 		t.Fatalf("unexpected MSNP10 LSG args %#v", lsg.Args)
 	}
 
@@ -776,23 +778,23 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 
 	alice.send("ADC", "6", "FL", "N=bob@example.com", "F=Bob")
 	adc := alice.expect("ADC")
-	if len(adc.Args) != 5 || adc.Args[1] != "FL" || adc.Args[2] != "N=bob@example.com" || adc.Args[3] != "F=Bob" || adc.Args[4] != "C=bob@example.com" {
+	if len(adc.Args) != 5 || adc.Args[1] != "FL" || adc.Args[2] != "N=bob@example.com" || adc.Args[3] != "F=Bob" || adc.Args[4] != "C="+userUUID("bob@example.com") {
 		t.Fatalf("unexpected MSNP10 ADC args %#v", adc.Args)
 	}
 	reverse := bob.expect("ADC")
-	if len(reverse.Args) != 4 || reverse.Args[0] != "0" || reverse.Args[1] != "RL" || reverse.Args[2] != "N=alice@example.com" {
-		t.Fatalf("unexpected reverse ADC args %#v", reverse.Args)
+	if len(reverse.Args) != 4 || reverse.Args[0] != "0" || reverse.Args[1] != "PL" || reverse.Args[2] != "N=alice@example.com" {
+		t.Fatalf("unexpected pending ADC args %#v", reverse.Args)
 	}
 
-	alice.send("ADC", "7", "FL", "C=bob@example.com", groupID)
+	alice.send("ADC", "7", "FL", "C="+userUUID("bob@example.com"), groupID)
 	groupADC := alice.expect("ADC")
-	if len(groupADC.Args) != 4 || groupADC.Args[2] != "C=bob@example.com" || groupADC.Args[3] != groupID {
+	if len(groupADC.Args) != 4 || groupADC.Args[2] != "C="+userUUID("bob@example.com") || groupADC.Args[3] != groupID {
 		t.Fatalf("unexpected group ADC args %#v", groupADC.Args)
 	}
 
-	alice.send("SBP", "10", "bob@example.com", "MFN", "Bobby")
+	alice.send("SBP", "10", userUUID("bob@example.com"), "MFN", "Bobby")
 	sbp := alice.expect("SBP")
-	if len(sbp.Args) != 4 || sbp.Args[1] != "bob@example.com" || sbp.Args[2] != "MFN" || sbp.Args[3] != "Bobby" {
+	if len(sbp.Args) != 4 || sbp.Args[1] != userUUID("bob@example.com") || sbp.Args[2] != "MFN" || sbp.Args[3] != "Bobby" {
 		t.Fatalf("unexpected SBP args %#v", sbp.Args)
 	}
 	contact, err := store.ContactFlags("alice@example.com", "bob@example.com")
@@ -816,10 +818,97 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 		t.Fatalf("MFN did not update display name %q", user.DisplayName)
 	}
 
-	alice.send("REM", "9", "FL", "bob@example.com", groupID)
+	alice.send("REM", "9", "FL", userUUID("bob@example.com"), groupID)
 	rem := alice.expect("REM")
-	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != "bob@example.com" || rem.Args[3] != groupID {
+	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != userUUID("bob@example.com") || rem.Args[3] != groupID {
 		t.Fatalf("unexpected MSNP10 REM args %#v", rem.Args)
+	}
+
+	alice.send("RMG", "10", groupID)
+	rmg := alice.expect("RMG")
+	if len(rmg.Args) != 2 || rmg.Args[1] != groupID {
+		t.Fatalf("unexpected MSNP10 RMG args %#v", rmg.Args)
+	}
+
+	alice.send("ADC", "11", "AL", "N=bob@example.com")
+	alice.expect("ADC")
+	alice.send("REM", "12", "AL", "bob@example.com")
+	remAllow := alice.expect("REM")
+	if len(remAllow.Args) != 3 || remAllow.Args[1] != "AL" || remAllow.Args[2] != "bob@example.com" {
+		t.Fatalf("unexpected MSNP10 allow REM args %#v", remAllow.Args)
+	}
+}
+
+func TestPendingMembershipLegacyLifecycle(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP10", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("SYN", "4", "0", "0")
+	alice.expect("SYN")
+	alice.expect("GTC")
+	alice.expect("BLP")
+	alice.expect("PRP")
+	alice.expect("LSG")
+	entry := alice.expect("LST")
+	if len(entry.Args) < 3 || entry.Args[0] != "N=bob@example.com" || entry.Args[2] != "16" {
+		t.Fatalf("pending contact missing from MSNP10 sync %#v", entry.Args)
+	}
+
+	alice.send("ADC", "5", "RL", "N=bob@example.com")
+	adc := alice.expect("ADC")
+	if len(adc.Args) != 3 || adc.Args[1] != "RL" || adc.Args[2] != "N=bob@example.com" {
+		t.Fatalf("unexpected ADC RL response %#v", adc.Args)
+	}
+	pending, err := store.IsPendingMembership("alice@example.com", "bob@example.com")
+	if err != nil || pending {
+		t.Fatalf("ADC RL did not clear pending membership: %v %v", pending, err)
+	}
+	contacts, err := store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(contacts) != 1 || contactListMaskForDialect(contacts[0], 10) != 8 {
+		t.Fatalf("cleared pending contact did not become reverse-only: %#v", contacts)
+	}
+
+	if _, err := store.AddContact("carol@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	alice.send("REM", "6", "PL", "carol@example.com")
+	rem := alice.expect("REM")
+	if len(rem.Args) != 3 || rem.Args[1] != "PL" || rem.Args[2] != "carol@example.com" {
+		t.Fatalf("unexpected REM PL response %#v", rem.Args)
+	}
+	pending, err = store.IsPendingMembership("alice@example.com", "carol@example.com")
+	if err != nil || pending {
+		t.Fatalf("REM PL did not clear pending membership: %v %v", pending, err)
+	}
+	contacts, err = store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, contact := range contacts {
+		if contact.Email == "carol@example.com" {
+			t.Fatalf("dismissed pending contact remains visible: %#v", contacts)
+		}
+	}
+	alice.send("REM", "7", "PL", "carol@example.com")
+	missing := alice.expect("216")
+	if len(missing.Args) == 0 || missing.Args[0] != "7" {
+		t.Fatalf("unexpected repeated REM PL response %#v", missing.Args)
 	}
 }
 
@@ -888,7 +977,7 @@ func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
 
 	alice.send("ADC", "7", "FL", "N=tel:+15551111222", "F=John")
 	telADC := alice.expect("ADC")
-	if len(telADC.Args) != 5 || telADC.Args[2] != "N=tel:+15551111222" || telADC.Args[4] != "C=tel:+15551111222" {
+	if len(telADC.Args) != 5 || telADC.Args[2] != "N=tel:+15551111222" || telADC.Args[4] != "C="+userUUID("tel:+15551111222") {
 		t.Fatalf("unexpected telephone ADC args %#v", telADC.Args)
 	}
 	flags, err := store.ContactFlags("alice@example.com", "tel:+15551111222")
@@ -936,7 +1025,7 @@ func TestMSNP12SyncNetworkIDAndLKP(t *testing.T) {
 	alice.send("SYN", "4", "0", "0")
 	alice.expect("SYN")
 	lst := alice.expect("LST")
-	if len(lst.Args) != 6 || lst.Args[0] != "N=bob@example.com" || lst.Args[1] != "F=Bob" || lst.Args[2] != "C=bob@example.com" || lst.Args[3] != "1" || lst.Args[4] != "1" || lst.Args[5] != "0" {
+	if len(lst.Args) != 6 || lst.Args[0] != "N=bob@example.com" || lst.Args[1] != "F=Bob" || lst.Args[2] != "C="+userUUID("bob@example.com") || lst.Args[3] != "1" || lst.Args[4] != "1" || len(lst.Args[5]) != 36 {
 		t.Fatalf("unexpected MSNP12 LST args %#v", lst.Args)
 	}
 	telLST := alice.expect("LST")
@@ -1383,6 +1472,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
 		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -2154,6 +2244,13 @@ func TestMSNP16MPOPEndpointUUXAndSwitchboard(t *testing.T) {
 	if len(ubn.Args) != 2 || ubn.Args[0] != "alice@example.com;{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" || ubn.Args[1] != "6" || string(ubn.Payload) != string(endpointNotification) {
 		t.Fatalf("unexpected endpoint UBN %#v payload %q", ubn.Args, ubn.Payload)
 	}
+	broadcastNotification := []byte(`<SNM opcode="SNM" priority="1"/>`)
+	aliceA.sendPayload("UUN", []string{"11", "alice@example.com", "1"}, broadcastNotification)
+	aliceA.expect("UUN")
+	broadcastUBN := aliceB.expect("UBN")
+	if len(broadcastUBN.Args) != 2 || broadcastUBN.Args[0] != "alice@example.com;{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}" || broadcastUBN.Args[1] != "1" {
+		t.Fatalf("unexpected untargeted endpoint UBN %#v", broadcastUBN.Args)
+	}
 
 	bobSB.conn.Close()
 	endpointBYE := aliceSB.expect("BYE")
@@ -2342,6 +2439,29 @@ func TestMSNP16MPOPLoginSupersessionRules(t *testing.T) {
 	}
 }
 
+func TestMSNP16MPOPAnnotationDisablesMultipleEndpoints(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetUserProperty("alice@example.com", "MSN.IM.MPOP", "0"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokenAndSecret(t, cfg, "alice@example.com", "secret")
+
+	endpointA := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	profile := endpointA.expect("MSG")
+	if !strings.Contains(string(profile.Payload), "MPOPEnabled: 0") {
+		t.Fatalf("MPOP-disabled profile payload: %s", profile.Payload)
+	}
+	endpointB := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, secret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer endpointB.conn.Close()
+	out := endpointA.expect("OUT")
+	if len(out.Args) != 1 || out.Args[0] != "OTH" {
+		t.Fatalf("MPOP-disabled first endpoint was not superseded %#v", out.Args)
+	}
+}
+
 func TestMSNP16DuplicateEndpointIsSuperseded(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
@@ -2480,6 +2600,104 @@ func TestRSTAuthFailureIsSOAPBodyFault(t *testing.T) {
 	}
 	if !strings.Contains(envelope.Body.Fault.Code, "FailedAuthentication") {
 		t.Fatalf("unexpected SOAP fault %#v", envelope.Body.Fault)
+	}
+}
+
+func TestLegacyServiceCommands(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SetUserProperty("bob@example.com", "MOB", "Y"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP11", "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVQ", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "7.0.0777", "msmsgs")
+	cvq := dispatch.expect("CVQ")
+	if len(cvq.Args) < 6 || cvq.Args[0] != "2" {
+		t.Fatalf("unexpected CVQ response %#v", cvq.Args)
+	}
+	dispatch.conn.Close()
+
+	bob := loginMSNPTWN(t, cfg, "MSNP11", "bob@example.com", "secret")
+	defer bob.conn.Close()
+	bob.expect("SBS")
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.expect("SBS")
+	bob.send("CHG", "3", "NLN", "1073791012")
+	bob.expect("CHG")
+	alice.send("CHG", "3", "NLN", "1073791012")
+	alice.expect("CHG")
+
+	alice.send("URL", "4", "COMPOSE", "bob@example.com")
+	serviceURL := alice.expect("URL")
+	if len(serviceURL.Args) != 4 || serviceURL.Args[0] != "4" || !strings.Contains(serviceURL.Args[1], "compose") || !strings.Contains(serviceURL.Args[2], "/ppsecure/md5auth.srf?lc=1033") {
+		t.Fatalf("unexpected URL response %#v", serviceURL.Args)
+	}
+	alice.send("GSB", "5")
+	gsb := alice.expect("SBS")
+	if len(gsb.Args) != 2 || gsb.Args[0] != "5" || gsb.Args[1] != "null" {
+		t.Fatalf("unexpected GSB response %#v", gsb.Args)
+	}
+
+	pagePayload := []byte(`<TEXT xml:space="preserve" enc="utf-8">hello &amp; &#x3A;</TEXT>`)
+	alice.sendPayload("PGD", []string{"6", "bob@example.com", "1"}, pagePayload)
+	incoming := bob.expect("IPG")
+	if !strings.Contains(string(incoming.Payload), "hello &amp; :") || !strings.Contains(string(incoming.Payload), `name="alice@example.com"`) {
+		t.Fatalf("unexpected incoming IPG payload %q", incoming.Payload)
+	}
+	ack := alice.expect("IPG")
+	if !strings.Contains(string(ack.Payload), `<NOTIFICATION id="6"`) || !strings.Contains(string(ack.Payload), `<MSG pri="1" id="1"`) {
+		t.Fatalf("unexpected PGD acknowledgement payload %q", ack.Payload)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "AL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "BL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	alice.sendPayload("PGD", []string{"11", "bob@example.com", "1"}, pagePayload)
+	blockedAck := alice.expect("IPG")
+	if !strings.Contains(string(blockedAck.Payload), `<MSG pri="1" id="413"`) {
+		t.Fatalf("blocked PGD did not fail: %q", blockedAck.Payload)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "BL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	bob.send("IMS", "7", "OFF")
+	ims := bob.expect("IMS")
+	if len(ims.Args) != 3 || ims.Args[1] != "0" || ims.Args[2] != "OFF" {
+		t.Fatalf("unexpected IMS response %#v", ims.Args)
+	}
+	alice.send("XFR", "8", "SB")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) < 5 {
+		t.Fatalf("unexpected XFR response %#v", xfr.Args)
+	}
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer aliceSB.conn.Close()
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "bob@example.com")
+	cal := aliceSB.expect("217")
+	if len(cal.Args) == 0 || cal.Args[0] != "2" {
+		t.Fatalf("unexpected disabled IMS CAL response %#v", cal.Args)
 	}
 }
 
@@ -2648,8 +2866,8 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 		t.Fatalf("ADL did not store list bits %#v: %v", flags, err)
 	}
 	reverseADL := bob.expect("ADL")
-	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="8"`) {
-		t.Fatalf("unexpected reverse ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)
+	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="16"`) {
+		t.Fatalf("unexpected pending ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)
 	}
 
 	removeAllowPayload := []byte(`<ml><d n="example.com"><c n="bob" l="2" t="1"/></d></ml>`)
@@ -2671,8 +2889,8 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 		t.Fatalf("RML did not clear FL %#v: %v", flags, err)
 	}
 	reverseRML := bob.expect("RML")
-	if len(reverseRML.Args) != 1 || reverseRML.Args[0] != "0" || !strings.Contains(string(reverseRML.Payload), `l="8"`) {
-		t.Fatalf("unexpected reverse RML %#v payload %q", reverseRML.Args, reverseRML.Payload)
+	if len(reverseRML.Args) != 1 || reverseRML.Args[0] != "0" || !strings.Contains(string(reverseRML.Payload), `l="16"`) {
+		t.Fatalf("unexpected pending RML %#v payload %q", reverseRML.Args, reverseRML.Payload)
 	}
 }
 
@@ -2753,6 +2971,11 @@ func TestMSNP13UUNRelay(t *testing.T) {
 	ubn := bob.expect("UBN")
 	if len(ubn.Args) != 2 || ubn.Args[0] != "alice@example.com" || ubn.Args[1] != "1" || string(ubn.Payload) != string(payload) {
 		t.Fatalf("unexpected UBN %#v payload %q", ubn.Args, ubn.Payload)
+	}
+	alice.sendPayload("UUN", []string{"5", "bob@example.com", "4"}, []byte("goawyplzthxbye"))
+	rejected := alice.expect("201")
+	if len(rejected.Args) == 0 || rejected.Args[0] != "5" {
+		t.Fatalf("unexpected remote endpoint-control rejection %#v", rejected.Args)
 	}
 }
 
@@ -3362,12 +3585,34 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 			t.Fatalf("FindMembership missing %s member %s:\n%s", check.role, check.email, text)
 		}
 	}
-	if !strings.Contains(text, "<MemberRole>Pending</MemberRole><Members></Members>") {
-		t.Fatalf("FindMembership missing empty Pending membership:\n%s", text)
+	if !strings.Contains(text, "<MembershipId>Pending/"+userUUID("dave@example.com")+"</MembershipId>") || !strings.Contains(text, "<State>Pending</State>") {
+		t.Fatalf("FindMembership missing pending membership for dave:\n%s", text)
 	}
 	if !strings.Contains(text, "<CreatorPassportName>alice@example.com</CreatorPassportName>") {
 		t.Fatalf("FindMembership missing owner namespace:\n%s", text)
 	}
+}
+
+func membershipMemberSection(t *testing.T, text, role, email string) string {
+	t.Helper()
+	roleIndex := strings.Index(text, "<MemberRole>"+role+"</MemberRole>")
+	if roleIndex < 0 {
+		t.Fatalf("membership response missing role %s:\n%s", role, text)
+	}
+	roleEnd := strings.Index(text[roleIndex:], "</Membership>")
+	if roleEnd < 0 {
+		t.Fatalf("membership role %s is unterminated:\n%s", role, text)
+	}
+	roleText := text[roleIndex : roleIndex+roleEnd]
+	memberIndex := strings.Index(roleText, "<MembershipId>"+role+"/"+userUUID(email)+"</MembershipId>")
+	if memberIndex < 0 {
+		return ""
+	}
+	memberEnd := strings.Index(roleText[memberIndex:], "</Member>")
+	if memberEnd < 0 {
+		t.Fatalf("membership member %s/%s is unterminated:\n%s", role, email, text)
+	}
+	return roleText[memberIndex : memberIndex+memberEnd]
 }
 
 func soapSectionLastChange(t *testing.T, text, section string) string {
@@ -3549,6 +3794,7 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
 		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -3558,6 +3804,9 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("erin@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
 	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
@@ -3570,8 +3819,17 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 	if !strings.Contains(full, "<MemberRole>Allow</MemberRole>") || !strings.Contains(full, "dave@example.com") {
 		t.Fatalf("full membership sync missing baseline members:\n%s", full)
 	}
+	if pendingDave := membershipMemberSection(t, full, "Pending", "dave@example.com"); !strings.Contains(pendingDave, "<State>Pending</State>") {
+		t.Fatalf("full membership sync does not expose dave as pending:\n%s", full)
+	}
+	if reverseDave := membershipMemberSection(t, full, "Reverse", "dave@example.com"); reverseDave != "" {
+		t.Fatalf("full membership sync exposes an unhandled invitation as reverse:\n%s", full)
+	}
 	baseline := soapSectionLastChange(t, full, "OwnerNamespace")
 
+	if _, err := store.ClearPendingMembership("alice@example.com", "erin@example.com", true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.RemoveContact("alice@example.com", "AL", "bob@example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -3598,6 +3856,24 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 	if !strings.Contains(delta, "<MemberRole>Reverse</MemberRole>") {
 		t.Fatalf("membership delta missing reverse role:\n%s", delta)
 	}
+	pendingDave := membershipMemberSection(t, delta, "Pending", "dave@example.com")
+	if !strings.Contains(pendingDave, "<Deleted>true</Deleted>") {
+		t.Fatalf("membership delta missing pending withdrawal tombstone:\n%s", delta)
+	}
+	pendingCarol := membershipMemberSection(t, delta, "Pending", "carol@example.com")
+	if !strings.Contains(pendingCarol, "<State>Pending</State>") || !strings.Contains(pendingCarol, "<Deleted>false</Deleted>") {
+		t.Fatalf("membership delta missing new pending invitation:\n%s", delta)
+	}
+	if reverseDave := membershipMemberSection(t, delta, "Reverse", "dave@example.com"); reverseDave != "" {
+		t.Fatalf("membership delta reports an unhandled invitation as reverse:\n%s", delta)
+	}
+	if reverseCarol := membershipMemberSection(t, delta, "Reverse", "carol@example.com"); reverseCarol != "" {
+		t.Fatalf("membership delta reports a new unhandled invitation as reverse:\n%s", delta)
+	}
+	reverseErin := membershipMemberSection(t, delta, "Reverse", "erin@example.com")
+	if !strings.Contains(reverseErin, "<State>Accepted</State>") || !strings.Contains(reverseErin, "<Deleted>false</Deleted>") {
+		t.Fatalf("membership delta missing accepted reverse membership:\n%s", delta)
+	}
 }
 
 func TestSOAPContactAndGroupMutations(t *testing.T) {
@@ -3607,6 +3883,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
 		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -3618,6 +3895,26 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	}
 	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
 
+	createContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "CreateContact", token, `<contactHandle><Email>erin@example.com</Email><Cid>0</Cid><Puid>0</Puid><CircleId>00000000-0000-0000-0000-000000000000</CircleId></contactHandle>`)
+	defer createContact.Body.Close()
+	createContactBody, err := io.ReadAll(createContact.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if createContact.StatusCode != http.StatusOK || !strings.Contains(string(createContactBody), "<contactId>"+userUUID("erin@example.com")+"</contactId>") {
+		t.Fatalf("CreateContact status %d response %s", createContact.StatusCode, createContactBody)
+	}
+	flags, err := store.ContactFlags("alice@example.com", "erin@example.com")
+	if err != nil || !flags.Forward {
+		t.Fatalf("created contact missing forward membership: %#v %v", flags, err)
+	}
+	manageConnection := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ManageWLConnection", token, `<contactId>`+userUUID("erin@example.com")+`</contactId><connection>true</connection><presence>true</presence><action>1</action><relationshipType>1</relationshipType><relationshipRole>0</relationshipRole>`)
+	defer manageConnection.Body.Close()
+	if manageConnection.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(manageConnection.Body)
+		t.Fatalf("individual ManageWLConnection status %d response %s", manageConnection.StatusCode, body)
+	}
+
 	addContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactAdd", token, abID+`<contacts><Contact><contactInfo><passportName>bob@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts><options><EnableAllowListManagement>true</EnableAllowListManagement></options>`)
 	defer addContact.Body.Close()
 	addContactBody, err := io.ReadAll(addContact.Body)
@@ -3627,7 +3924,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	if addContact.StatusCode != http.StatusOK || !strings.Contains(string(addContactBody), "<guid>"+userUUID("bob@example.com")+"</guid>") {
 		t.Fatalf("ABContactAdd status %d response %s", addContact.StatusCode, addContactBody)
 	}
-	flags, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	flags, err = store.ContactFlags("alice@example.com", "bob@example.com")
 	if err != nil || !flags.Forward {
 		t.Fatalf("contact was not added forward: %#v %v", flags, err)
 	}
@@ -3743,6 +4040,45 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	if err != nil || !flags.Forward {
 		t.Fatalf("ungrouped contact lost forward membership: %#v %v", flags, err)
 	}
+	abAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABAdd", token, `<abInfo><name/><ownerPuid>0</ownerPuid><ownerEmail>alice@example.com</ownerEmail><fDefault>true</fDefault></abInfo>`)
+	defer abAdd.Body.Close()
+	abAddBody, err := io.ReadAll(abAdd.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abAdd.StatusCode != http.StatusOK || !strings.Contains(string(abAddBody), "<ABAddResult>00000000-0000-0000-0000-000000000000</ABAddResult>") {
+		t.Fatalf("ABAdd status %d response %s", abAdd.StatusCode, abAddBody)
+	}
+
+	abFind := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFind", token, `<ownerPuid>0</ownerPuid>`)
+	defer abFind.Body.Close()
+	abFindBody, err := io.ReadAll(abFind.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abFind.StatusCode != http.StatusOK || !strings.Contains(string(abFindBody), "<ABFindResult>") || !strings.Contains(string(abFindBody), "<ownerEmail>alice@example.com</ownerEmail>") {
+		t.Fatalf("ABFind status %d response %s", abFind.StatusCode, abFindBody)
+	}
+	abUpdate := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABUpdate", token, `<ab><abId>00000000-0000-0000-0000-000000000000</abId><abInfo><name>My Address Book</name><ownerPuid>0</ownerPuid><ownerEmail>alice@example.com</ownerEmail><fDefault>true</fDefault><IsBot>false</IsBot></abInfo><propertiesChanged>Name </propertiesChanged></ab>`)
+	defer abUpdate.Body.Close()
+	if abUpdate.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(abUpdate.Body)
+		t.Fatalf("ABUpdate status %d response %s", abUpdate.StatusCode, body)
+	}
+
+	if _, err := store.AddContact("alice@example.com", "AL", "dave@example.com", "Dave"); err != nil {
+		t.Fatal(err)
+	}
+	breakConnection := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "BreakConnection", token, `<contactId>`+userUUID("dave@example.com")+`</contactId><deleteContact>true</deleteContact><blockContact>true</blockContact>`)
+	defer breakConnection.Body.Close()
+	if breakConnection.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(breakConnection.Body)
+		t.Fatalf("contact BreakConnection status %d response %s", breakConnection.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "dave@example.com")
+	if err != nil || flags.Forward || flags.Allow || !flags.Block {
+		t.Fatalf("contact after break connection: %#v %v", flags, err)
+	}
 
 	deleteContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactDelete", token, abID+`<contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact></contacts>`)
 	defer deleteContact.Body.Close()
@@ -3776,6 +4112,136 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	if err != nil || !flags.Forward {
 		t.Fatalf("telephone contact after add: %#v %v", flags, err)
 	}
+
+	createTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "CreateContact", token, `<contactInfo><phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>+15557654321</number></ContactPhone></phones></contactInfo>`)
+	defer createTelephone.Body.Close()
+	if createTelephone.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(createTelephone.Body)
+		t.Fatalf("telephone CreateContact status %d response %s", createTelephone.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "tel:+15557654321")
+	if err != nil || !flags.Forward {
+		t.Fatalf("created telephone contact missing forward membership: %#v %v", flags, err)
+	}
+
+	breakTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "BreakConnection", token, `<contactId>`+userUUID("tel:+15557654321")+`</contactId><deleteContact>true</deleteContact><blockContact>true</blockContact>`)
+	defer breakTelephone.Body.Close()
+	if breakTelephone.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(breakTelephone.Body)
+		t.Fatalf("telephone BreakConnection block status %d response %s", breakTelephone.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "tel:+15557654321")
+	if err != nil || !flags.Forward {
+		t.Fatalf("failed telephone break connection removed contact: %#v %v", flags, err)
+	}
+
+	deleteTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "DeleteContact", token, `<contactId>`+userUUID("tel:+15551234567")+`</contactId>`)
+	defer deleteTelephone.Body.Close()
+	if deleteTelephone.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteTelephone.Body)
+		t.Fatalf("DeleteContact status %d response %s", deleteTelephone.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "tel:+15551234567")
+	if err == nil && flags.Forward {
+		t.Fatalf("telephone contact after delete: %#v %v", flags, err)
+	}
+}
+
+func TestSOAPContactRichProfiles(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
+
+	addBody := abID + `<contacts><Contact><contactInfo><passportName>bob@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType><firstName>Robert</firstName><lastName>Example</lastName><comment>first note</comment><emails><ContactEmail><contactEmailType>ContactEmailPersonal</contactEmailType><email>bob@example.com</email><isMessengerEnabled>true</isMessengerEnabled></ContactEmail></emails><phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>+1555000111</number><isMessengerEnabled>false</isMessengerEnabled></ContactPhone></phones><annotations><Annotation><Name>AB.JobTitle</Name><Value>Engineer</Value></Annotation></annotations></contactInfo></Contact></contacts><options><EnableAllowListManagement>true</EnableAllowListManagement></options>`
+	add := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactAdd", token, addBody)
+	defer add.Body.Close()
+	if add.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(add.Body)
+		t.Fatalf("rich ABContactAdd status %d response %s", add.StatusCode, body)
+	}
+
+	find := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID))
+	for _, want := range []string{
+		"<firstName>Robert</firstName>",
+		"<lastName>Example</lastName>",
+		"<comment>first note</comment>",
+		"<contactEmailType>ContactEmailPersonal</contactEmailType>",
+		"<number>+1555000111</number>",
+		"<Name>AB.JobTitle</Name><Value>Engineer</Value>",
+	} {
+		if !strings.Contains(find, want) {
+			t.Fatalf("initial rich profile missing %q:\n%s", want, find)
+		}
+	}
+
+	updateBody := abID + `<contacts><Contact><contactId>` + userUUID("bob@example.com") + `</contactId><contactInfo><comment>updated note</comment><annotations><Annotation><Name>AB.NickName</Name><Value>Bobby</Value></Annotation><Annotation><Name>AB.JobTitle</Name><Value>Architect</Value></Annotation></annotations></contactInfo><propertiesChanged>Comment Annotation</propertiesChanged></Contact></contacts>`
+	update := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, updateBody)
+	defer update.Body.Close()
+	if update.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(update.Body)
+		t.Fatalf("rich ABContactUpdate status %d response %s", update.StatusCode, body)
+	}
+
+	find = readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID))
+	for _, want := range []string{
+		"<comment>updated note</comment>",
+		"<lastName>Example</lastName>",
+		"<displayName>Bobby</displayName>",
+		"<Name>AB.JobTitle</Name><Value>Architect</Value>",
+		"<Name>AB.NickName</Name><Value>Bobby</Value>",
+	} {
+		if !strings.Contains(find, want) {
+			t.Fatalf("updated rich profile missing %q:\n%s", want, find)
+		}
+	}
+	if strings.Contains(find, "<comment>first note</comment>") {
+		t.Fatalf("old comment survived update:\n%s", find)
+	}
+
+	selfUpdateBody := abID + `<contacts><Contact><contactId>` + userUUID("alice@example.com") + `</contactId><contactInfo><contactType>Me</contactType><firstName>Alice</firstName><comment>self note</comment><annotations><Annotation><Name>MSN.IM.MPOP</Name><Value>0</Value></Annotation></annotations></contactInfo><propertiesChanged>FirstName Comment Annotation</propertiesChanged></Contact></contacts>`
+	selfUpdate := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactUpdate", token, selfUpdateBody)
+	defer selfUpdate.Body.Close()
+	if selfUpdate.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(selfUpdate.Body)
+		t.Fatalf("self rich ABContactUpdate status %d response %s", selfUpdate.StatusCode, body)
+	}
+	find = readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID))
+	if !strings.Contains(find, "<comment>self note</comment>") {
+		t.Fatalf("self rich profile missing comment:\n%s", find)
+	}
+	if !strings.Contains(find, "<Name>MSN.IM.MPOP</Name><Value>0</Value>") {
+		t.Fatalf("self rich profile missing MPOP annotation:\n%s", find)
+	}
+	mpop, err := store.UserProperty("alice@example.com", "MSN.IM.MPOP")
+	if err != nil || mpop != "0" {
+		t.Fatalf("MPOP property after self update %q %v", mpop, err)
+	}
+
+	deleteBody := abID + `<contacts><Contact><contactId>` + userUUID("bob@example.com") + `</contactId></Contact></contacts>`
+	deleteContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABContactDelete", token, deleteBody)
+	defer deleteContact.Body.Close()
+	if deleteContact.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteContact.Body)
+		t.Fatalf("rich ABContactDelete status %d response %s", deleteContact.StatusCode, body)
+	}
+	fragments, err := store.ContactProfileFragments("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fragments) != 0 {
+		t.Fatalf("profile fragments survived contact delete: %#v", fragments)
+	}
 }
 
 func TestSOAPMembershipMutations(t *testing.T) {
@@ -3784,10 +4250,18 @@ func TestSOAPMembershipMutations(t *testing.T) {
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+		{"eve@example.com", "Eve"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("eve@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
 	}
 	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
@@ -3828,6 +4302,37 @@ func TestSOAPMembershipMutations(t *testing.T) {
 	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
 	if err == nil && flags.Block {
 		t.Fatalf("block member after DeleteMember: %#v %v", flags, err)
+	}
+
+	addReverse := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, membershipBody("Reverse", "dave@example.com"))
+	defer addReverse.Body.Close()
+	if addReverse.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(addReverse.Body)
+		t.Fatalf("AddMember Reverse status %d response %s", addReverse.StatusCode, body)
+	}
+	pending, err := store.IsPendingMembership("alice@example.com", "dave@example.com")
+	if err != nil || pending {
+		t.Fatalf("AddMember Reverse did not clear pending membership: %v %v", pending, err)
+	}
+
+	deletePending := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "DeleteMember", token, membershipBody("Pending", "eve@example.com"))
+	defer deletePending.Body.Close()
+	if deletePending.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deletePending.Body)
+		t.Fatalf("DeleteMember Pending status %d response %s", deletePending.StatusCode, body)
+	}
+	pending, err = store.IsPendingMembership("alice@example.com", "eve@example.com")
+	if err != nil || pending {
+		t.Fatalf("DeleteMember Pending did not clear pending membership: %v %v", pending, err)
+	}
+	contacts, err := store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, contact := range contacts {
+		if contact.Email == "eve@example.com" {
+			t.Fatalf("dismissed SOAP pending contact remains visible: %#v", contacts)
+		}
 	}
 }
 
@@ -4280,6 +4785,64 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 	nudgeMSG := bobSB.expect("MSG")
 	if !strings.Contains(string(nudgeMSG.Payload), "Content-Type: text/x-msnmsgr-datacast") || !strings.Contains(string(nudgeMSG.Payload), "ID: 1") {
 		t.Fatalf("MSNP21 nudge did not bridge %q", nudgeMSG.Payload)
+	}
+
+	emoticonBody := "smile\t<msnobj Creator=\"bob@example.com\" Type=\"2\" SHA1D=\"abc\"/>"
+	emoticonPayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/x-mms-emoticon\r\n\r\n" + emoticonBody)
+	bobSB.sendPayload("MSG", []string{"21", "A"}, emoticonPayload)
+	bobSB.expect("ACK")
+	emoticonSDG := alice.expect("SDG")
+	if !strings.Contains(string(emoticonSDG.Payload), "Message-Type: CustomEmoticon") || !strings.Contains(string(emoticonSDG.Payload), "Content-Type: text/x-mms-emoticon") || !strings.HasSuffix(string(emoticonSDG.Payload), emoticonBody) {
+		t.Fatalf("legacy custom emoticon did not bridge %q", emoticonSDG.Payload)
+	}
+	legacyWinkObject := `<msnobj Creator="bob@example.com" Type="8" SHA1D="winkdata" Location="0" Friendly="wink"/>`
+	legacyWinkPayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/x-msnmsgr-datacast\r\n\r\nID: 2\r\nData: " + legacyWinkObject + "\r\n")
+	bobSB.sendPayload("MSG", []string{"22", "A"}, legacyWinkPayload)
+	bobSB.expect("ACK")
+	legacyWinkSDG := alice.expect("SDG")
+	if !strings.Contains(string(legacyWinkSDG.Payload), "Message-Type: Wink") || !strings.HasSuffix(string(legacyWinkSDG.Payload), legacyWinkObject) {
+		t.Fatalf("legacy wink did not bridge %q", legacyWinkSDG.Payload)
+	}
+	winkObject := `<msnobj Creator="alice@example.com" Type="8" SHA1D="winkdata" Location="0" Friendly="wink"/>`
+	winkSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + aliceEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Wink\r\nContent-Type: Text/plain; charset=UTF-8\r\nContent-Length: " + fmt.Sprint(len(winkObject)) + "\r\n\r\n" + winkObject)
+	alice.sendPayload("SDG", []string{"62"}, winkSDG)
+	winkMSG := bobSB.expect("MSG")
+	if !strings.Contains(string(winkMSG.Payload), "Content-Type: text/x-msnmsgr-datacast") || !strings.Contains(string(winkMSG.Payload), "ID: 2\r\nData: "+winkObject) {
+		t.Fatalf("MSNP21 wink did not bridge %q", winkMSG.Payload)
+	}
+
+	legacyP2PFrame := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	legacyP2P := append([]byte("MIME-Version: 1.0\r\nContent-Type: application/x-msnmsgrp2p\r\nP2P-Dest: alice@example.com\r\n\r\n"), legacyP2PFrame...)
+	bobSB.sendPayload("MSG", []string{"23", "D"}, legacyP2P)
+	bobSB.expect("ACK")
+	p2pSDG := alice.expect("SDG")
+	if !strings.Contains(string(p2pSDG.Payload), "Message-Type: Data") || !strings.Contains(string(p2pSDG.Payload), "Bridging-Offsets: 0") || !bytes.HasSuffix(p2pSDG.Payload, legacyP2PFrame) {
+		t.Fatalf("legacy P2P data did not bridge %q", p2pSDG.Payload)
+	}
+	p2pChunks := []byte("aaaabbbbb")
+	p2pDataSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + aliceEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Data\r\nContent-Type: application/x-msnmsgrp2p\r\nContent-Transfer-Encoding: binary\r\nBridging-Offsets: 0,4\r\nContent-Length: " + fmt.Sprint(len(p2pChunks)) + "\r\n\r\n" + string(p2pChunks))
+	alice.sendPayload("SDG", []string{"63"}, p2pDataSDG)
+	firstP2P := bobSB.expect("MSG")
+	if !strings.Contains(string(firstP2P.Payload), "P2P-Dest: bob@example.com") || !bytes.HasSuffix(firstP2P.Payload, []byte("aaaa")) {
+		t.Fatalf("first MSNP21 P2P chunk did not bridge %q", firstP2P.Payload)
+	}
+	secondP2P := bobSB.expect("MSG")
+	if !bytes.HasSuffix(secondP2P.Payload, []byte("bbbbb")) {
+		t.Fatalf("second MSNP21 P2P chunk did not bridge %q", secondP2P.Payload)
+	}
+
+	slp := []byte("INVITE MSNMSGR:bob@example.com MSNSLP/1.0\r\nTo: <msnmsgr:bob@example.com>\r\nFrom: <msnmsgr:alice@example.com>\r\nContent-Length: 0\r\n\r\n")
+	signalSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + aliceEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/P2P\r\nContent-Length: " + fmt.Sprint(len(slp)) + "\r\n\r\n" + string(slp))
+	alice.sendPayload("SDG", []string{"64"}, signalSDG)
+	signalUBN := bob.expect("UBN")
+	if len(signalUBN.Args) != 2 || signalUBN.Args[1] != "3" || string(signalUBN.Payload) != string(slp) {
+		t.Fatalf("MSNP21 P2P signal did not bridge %#v %q", signalUBN.Args, signalUBN.Payload)
+	}
+	bob.sendPayload("UUN", []string{"7", "alice@example.com", "3"}, slp)
+	bob.expect("UUN")
+	reverseSignal := alice.expect("SDG")
+	if !strings.Contains(string(reverseSignal.Payload), "Message-Type: Signal/P2P") || !strings.Contains(string(reverseSignal.Payload), "From: 1:bob@example.com;epid="+msnp21ZeroEndpoint) || !bytes.HasSuffix(reverseSignal.Payload, slp) {
+		t.Fatalf("legacy P2P signal did not bridge %q", reverseSignal.Payload)
 	}
 
 	bobSB.send("OUT")
@@ -4895,10 +5458,14 @@ func storageToken(t *testing.T, cfg Config, email, password string) string {
 }
 
 const testUserTilePNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+const testUserTileDynamicBase64 = "TVNDRgAAAAA="
 
 func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
 		t.Fatal(err)
 	}
 	token := storageToken(t, cfg, "alice@example.com", "secret")
@@ -4927,17 +5494,25 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 		t.Fatalf("UpdateProfile did not update user display name %q", user.DisplayName)
 	}
 
-	documentBody := `<parentHandle><RelationshipName>/UserTiles</RelationshipName><Alias><Name>` + cid + `</Name><NameSpace>MyCidStuff</NameSpace></Alias></parentHandle><document xsi:type="Photo"><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document><relationshipName>Messenger User Tile</relationshipName>`
+	documentBody := `<parentHandle><RelationshipName>/UserTiles</RelationshipName><Alias><Name>` + cid + `</Name><NameSpace>MyCidStuff</NameSpace></Alias></parentHandle><document xsi:type="Photo"><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileDynamic</DocumentStreamType><MimeType>application/vnd.ms-cab-compressed</MimeType><Data>` + testUserTileDynamicBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document><relationshipName>Messenger User Tile</relationshipName>`
 	response = schematizedStoreRequest(t, cfg, "CreateDocument", token, documentBody, "")
 	created := readResponseText(t, response)
 	if !strings.Contains(created, "<CreateDocumentResult>"+storageCID+"!205</CreateDocumentResult>") {
 		t.Fatalf("CreateDocument failed %s", created)
 	}
 	assertWellFormedXML(t, []byte(created))
+	bobToken := storageToken(t, cfg, "bob@example.com", "secret")
+	bobCID := deterministicCID("bob@example.com")
+	bobStorageCID := storageHexCID("bob@example.com")
+	modernDocumentBody := `<parentHandle><RelationshipName>/MyProfile/ExpressionProfile</RelationshipName><Alias><Name>` + bobCID + `</Name><NameSpace>MyCidStuff</NameSpace></Alias></parentHandle><document xsi:type="Photo"><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document><relationshipName>ProfilePhoto</relationshipName>`
+	response = schematizedStoreRequest(t, cfg, "CreateDocument", bobToken, modernDocumentBody, "")
+	if modernCreated := readResponseText(t, response); !strings.Contains(modernCreated, "<CreateDocumentResult>"+bobStorageCID+"!205</CreateDocumentResult>") {
+		t.Fatalf("modern CreateDocument failed %s", modernCreated)
+	}
 
 	response = schematizedStoreRequest(t, cfg, "GetProfile", token, profileBody, "")
 	profile = readResponseText(t, response)
-	for _, expected := range []string{"<DisplayName>Roaming Alice</DisplayName>", "<PersonalStatus>Roaming status</PersonalStatus>", "<Photo>", "UserTileStatic", "UserTileSmall", "/storage/usertile/" + cid + "/static", "/storage/usertile/" + cid + "/small"} {
+	for _, expected := range []string{"<DisplayName>Roaming Alice</DisplayName>", "<PersonalStatus>Roaming status</PersonalStatus>", "<Photo>", "UserTileStatic", "UserTileDynamic", "UserTileSmall", "/storage/usertile/" + cid + "/static", "/storage/usertile/" + cid + "/dynamic", "/storage/usertile/" + cid + "/small"} {
 		if !strings.Contains(profile, expected) {
 			t.Fatalf("storage profile missing %s: %s", expected, profile)
 		}
@@ -4974,12 +5549,37 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	if smallResponse.StatusCode != http.StatusOK || smallResponse.Header.Get("Content-Type") != "image/png" || len(smallData) == 0 || bytes.Equal(smallData, staticData) {
 		t.Fatalf("unexpected small tile response status %d type %q bytes %d", smallResponse.StatusCode, smallResponse.Header.Get("Content-Type"), len(smallData))
 	}
+	dynamicResponse, err := http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + cid + "/dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamicData, err := io.ReadAll(dynamicResponse.Body)
+	dynamicResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dynamicResponse.StatusCode != http.StatusOK || dynamicResponse.Header.Get("Content-Type") != "application/vnd.ms-cab-compressed" || base64.StdEncoding.EncodeToString(dynamicData) != testUserTileDynamicBase64 {
+		t.Fatalf("unexpected dynamic tile response status %d type %q bytes %d", dynamicResponse.StatusCode, dynamicResponse.Header.Get("Content-Type"), len(dynamicData))
+	}
 
 	updateDocument := `<document xsi:type="Photo"><ResourceID>` + storageCID + `!205</ResourceID><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document>`
 	response = schematizedStoreRequest(t, cfg, "UpdateDocument", token, updateDocument, "")
 	updatedDocument := readResponseText(t, response)
 	if !strings.Contains(updatedDocument, "<UpdateDocumentResponse") {
 		t.Fatalf("UpdateDocument failed %s", updatedDocument)
+	}
+
+	dynamicResponse, err = http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + cid + "/dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamicData, err = io.ReadAll(dynamicResponse.Body)
+	dynamicResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dynamicResponse.StatusCode != http.StatusOK || base64.StdEncoding.EncodeToString(dynamicData) != testUserTileDynamicBase64 {
+		t.Fatalf("static update lost dynamic tile status %d bytes %d", dynamicResponse.StatusCode, len(dynamicData))
 	}
 
 	response = schematizedStoreRequest(t, cfg, "CreateProfile", token, `<profile><ExpressionProfile><PersonalStatus>created status</PersonalStatus><RoleDefinitionName>ExpressionProfileDefault</RoleDefinitionName></ExpressionProfile></profile>`, "")
@@ -4991,9 +5591,27 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	if shared := readResponseText(t, response); !strings.Contains(shared, "<ShareItemResult>shared</ShareItemResult>") {
 		t.Fatalf("ShareItem failed %s", shared)
 	}
-	response = schematizedStoreRequest(t, cfg, "CreateRelationships", token, `<relationships><Relationship><SourceID>`+storageCID+`!118</SourceID><TargetID>`+storageCID+`!205</TargetID></Relationship></relationships>`, "")
+	response = schematizedStoreRequest(t, cfg, "CreateRelationships", token, `<relationships><Relationship><SourceID>`+storageCID+`!118</SourceID><SourceType>SubProfile</SourceType><TargetID>`+storageCID+`!205</TargetID><TargetType>Photo</TargetType><RelationshipName>ProfilePhoto</RelationshipName></Relationship></relationships>`, "")
 	if relationships := readResponseText(t, response); !strings.Contains(relationships, "<CreateRelationshipsResponse") {
 		t.Fatalf("CreateRelationships failed %s", relationships)
+	}
+	hasRelationship, err := store.HasStorageRelationship("alice@example.com", storageCID+"!118", storageCID+"!205")
+	if err != nil || !hasRelationship {
+		t.Fatalf("CreateRelationships did not persist relationship: %v", err)
+	}
+	response = schematizedStoreRequest(t, cfg, "DeleteRelationships", token, `<sourceHandle><ResourceID>`+storageCID+`!118</ResourceID></sourceHandle><targetHandles><ObjectHandle><ResourceID>`+storageCID+`!205</ResourceID></ObjectHandle></targetHandles>`, "")
+	if deletedRelationships := readResponseText(t, response); !strings.Contains(deletedRelationships, "<DeleteRelationshipsResponse") {
+		t.Fatalf("DeleteRelationships failed %s", deletedRelationships)
+	}
+	hasRelationship, err = store.HasStorageRelationship("alice@example.com", storageCID+"!118", storageCID+"!205")
+	if err != nil || hasRelationship {
+		t.Fatalf("DeleteRelationships did not remove relationship: %v", err)
+	}
+
+	response = schematizedStoreRequest(t, cfg, "GetProfile", token, profileBody, "")
+	profile = readResponseText(t, response)
+	if strings.Contains(profile, "<Photo>") {
+		t.Fatalf("deleted relationship left photo attached: %s", profile)
 	}
 	response = schematizedStoreRequest(t, cfg, "GetItemVersion", token, `<spaceVersionRequests><SpaceVersionRequest><SpaceHandle><RelationshipName>MySpace</RelationshipName><Alias><NameSpace>MyStuff</NameSpace><Name>alice@example.com</Name></Alias></SpaceHandle><LastModifiedDate>2004-01-01T00:00:00.0000000-08:00</LastModifiedDate></SpaceVersionRequest></spaceVersionRequests><spaceRequestFilter><SpaceFilterAttributes>Annotation</SpaceFilterAttributes><FilterValue>1</FilterValue></spaceRequestFilter>`, "")
 	versions := readResponseText(t, response)
@@ -5035,6 +5653,130 @@ func TestSchematizedStoreCreateProfileSyncsPresence(t *testing.T) {
 	ubx := bob.expect("UBX")
 	if !strings.Contains(string(ubx.Payload), "<PSM>created roaming status</PSM>") {
 		t.Fatalf("CreateProfile did not publish roaming status %q", ubx.Payload)
+	}
+}
+
+func TestPassportAccountSignupAndPasswordChange(t *testing.T) {
+	cfg, store := startTestServer(t)
+	base := "http://" + cfg.HTTPAuthAddr
+
+	nexus, err := http.Get(base + "/rdr/pprdr.asp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nexus.Body.Close()
+	passportURLs := nexus.Header.Get("PassportURLs")
+	if !strings.Contains(passportURLs, "DAReg="+base+"/signup") || !strings.Contains(passportURLs, "Properties="+base+"/account/profile") {
+		t.Fatalf("Passport nexus missing account URLs %q", passportURLs)
+	}
+
+	if strings.Contains(passportNexusURLs(base, base, false), "DAReg=") {
+		t.Fatal("Passport nexus advertises disabled signup")
+	}
+
+	form := url.Values{
+		"email":        {"newuser@example.com"},
+		"display_name": {"New User"},
+		"password":     {"secret1"},
+		"confirm":      {"secret1"},
+	}
+	response, err := http.PostForm(base+"/signup", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		t.Fatalf("signup status %d", response.StatusCode)
+	}
+	if _, err := store.AuthenticatePassword("newuser@example.com", "secret1"); err != nil {
+		t.Fatalf("signup did not create a working account: %v", err)
+	}
+	response, err = http.PostForm(base+"/signup", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusConflict {
+		t.Fatalf("duplicate signup status %d", response.StatusCode)
+	}
+	oldToken, err := store.CreateAuthTokenWithSecret("newuser@example.com", time.Hour, tokenDomainMessenger, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	change := url.Values{
+		"email":            {"newuser@example.com"},
+		"current_password": {"wrong"},
+		"new_password":     {"secret2"},
+		"confirm":          {"secret2"},
+	}
+	response, err = http.PostForm(base+"/account/profile", change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong-password change status %d", response.StatusCode)
+	}
+	change.Set("current_password", "secret1")
+	response, err = http.PostForm(base+"/account/profile", change)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("password change status %d", response.StatusCode)
+	}
+	if _, err := store.AuthenticatePassword("newuser@example.com", "secret1"); err == nil {
+		t.Fatal("old password still authenticates")
+	}
+	if _, err := store.AuthenticatePassword("newuser@example.com", "secret2"); err != nil {
+		t.Fatalf("new password does not authenticate: %v", err)
+	}
+	if _, err := store.AuthenticateTokenIdentity(oldToken, tokenDomainMessenger); err == nil {
+		t.Fatal("password change did not revoke old Passport token")
+	}
+
+	noRedirect := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	md5Response, err := noRedirect.PostForm(base+"/ppsecure/md5auth.srf", url.Values{
+		"login":  {"newuser@example.com"},
+		"passwd": {"secret2"},
+		"rru":    {"/account/profile"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md5Response.Body.Close()
+	if md5Response.StatusCode != http.StatusFound || md5Response.Header.Get("Location") != base+"/account/profile" {
+		t.Fatalf("md5auth redirect status %d location %q", md5Response.StatusCode, md5Response.Header.Get("Location"))
+	}
+	md5Response, err = noRedirect.PostForm(base+"/ppsecure/md5auth.srf", url.Values{
+		"login":  {"newuser@example.com"},
+		"passwd": {"secret2"},
+		"ru":     {"https://evil.example/steal"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	md5Response.Body.Close()
+	if md5Response.StatusCode != http.StatusFound || md5Response.Header.Get("Location") != base+"/" {
+		t.Fatalf("md5auth unsafe redirect status %d location %q", md5Response.StatusCode, md5Response.Header.Get("Location"))
+	}
+	shaToken, err := store.CreateAuthTokenWithSecret("newuser@example.com", time.Hour, tokenDomainMessenger, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaResponse, err := noRedirect.PostForm(base+"/ppsecure/sha1auth.srf", url.Values{
+		"token": {"t=" + shaToken + "&ru=" + url.QueryEscape(base+"/mail/inbox")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shaResponse.Body.Close()
+	if shaResponse.StatusCode != http.StatusFound || shaResponse.Header.Get("Location") != base+"/mail/inbox" {
+		t.Fatalf("sha1auth redirect status %d location %q", shaResponse.StatusCode, shaResponse.Header.Get("Location"))
 	}
 }
 

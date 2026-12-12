@@ -29,10 +29,13 @@ type Server struct {
 
 	oimChallengeMu sync.Mutex
 	oimChallenges  map[string]oimLockKeyChallenge
+
+	signupMu       sync.Mutex
+	signupAttempts map[string]signupAttempt
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 }
 
 func (s *Server) setBoundAddr(name, addr string) {

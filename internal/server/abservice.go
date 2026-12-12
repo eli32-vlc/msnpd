@@ -246,11 +246,23 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 				response, err = s.renderABFindContactsPaged(user, info)
 			}
 		case "CreateContact":
-			response, err = s.handleCircleCreateContact(user, info)
+			if _, ok := circleIDFromGUID(info.abID); ok {
+				response, err = s.handleCircleCreateContact(user, info)
+			} else {
+				response, err = s.handleCreateContact(user, info)
+			}
 		case "ManageWLConnection":
 			response, err = s.handleManageWLConnection(user, info)
 		case "BreakConnection":
 			response, err = s.handleBreakConnection(user, info)
+		case "ABFind":
+			response, err = s.handleABFind(user, info)
+		case "ABUpdate":
+			response, err = s.handleABUpdate(user, info)
+		case "ABAdd":
+			response, err = s.handleABAdd(user, info)
+		case "DeleteContact":
+			response, err = s.handleDeleteContact(user, info)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":
@@ -485,9 +497,21 @@ func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, erro
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups))
+		fragments, err := s.store.ContactProfileFragments(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups), fragments)
 	}
-	renderABMeContact(&out, user, scope.watermark)
+	meFragments, err := s.store.ContactProfileFragments(user.Email, user.Email)
+	if err != nil {
+		return "", err
+	}
+	mpop := "0"
+	if s.mpopEnabledForUser(user.Email) {
+		mpop = "1"
+	}
+	renderABMeContact(&out, user, scope.watermark, meFragments, mpop)
 	out.WriteString(`</contacts><ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
 	out.WriteString(deterministicCID(user.Email))
 	out.WriteString(`</OwnerCID><ownerEmail>`)
@@ -556,7 +580,11 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups))
+		fragments, err := s.store.ContactProfileFragments(user.Email, contact.Email)
+		if err != nil {
+			return "", err
+		}
+		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups), fragments)
 	}
 	for _, userCircle := range userCircles {
 		active := userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse
@@ -568,7 +596,15 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 			renderCirclePseudoContact(&out, userCircle, soapTimeFromMilli(userCircle.Membership.UpdatedAt))
 		}
 	}
-	renderABMeContact(&out, user, scope.watermark)
+	meFragments, err := s.store.ContactProfileFragments(user.Email, user.Email)
+	if err != nil {
+		return "", err
+	}
+	mpop := "0"
+	if s.mpopEnabledForUser(user.Email) {
+		mpop = "1"
+	}
+	renderABMeContact(&out, user, scope.watermark, meFragments, mpop)
 	out.WriteString(`</Contacts>`)
 	if includeCircleResult {
 		ticket, err := s.signedCircleTicket(user.Email)
@@ -617,7 +653,22 @@ func renderABGroup(out *strings.Builder, ownerEmail string, group Group) {
 	out.WriteString(`</lastChange></Group>`)
 }
 
-func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []string) {
+func contactProfileFragmentXML(fragments map[string]ContactProfileFragment, tag string) string {
+	if fragments == nil {
+		return ""
+	}
+	return fragments[tag].Fragment
+}
+
+func writeContactProfileFragment(out *strings.Builder, fragments map[string]ContactProfileFragment, tag, fallback string) {
+	if fragment := contactProfileFragmentXML(fragments, tag); fragment != "" {
+		out.WriteString(fragment)
+		return
+	}
+	out.WriteString(fallback)
+}
+
+func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []string, fragments map[string]ContactProfileFragment) {
 	displayName := contact.DisplayName
 	if displayName == "" {
 		displayName = contact.Email
@@ -626,22 +677,15 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	out.WriteString(`<Contact><contactId>`)
 	out.WriteString(userUUID(contact.Email))
 	out.WriteString(`</contactId><contactInfo>`)
+	writeContactProfileFragment(out, fragments, "emails", "")
+	phoneFallback := ""
 	if telephone {
-		out.WriteString(`<phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>`)
-		out.WriteString(xmlEscape(strings.TrimPrefix(contact.Email, "tel:")))
-		out.WriteString(`</number><isMessengerEnabled>true</isMessengerEnabled></ContactPhone></phones>`)
+		phoneFallback = `<phones><ContactPhone><contactPhoneType>ContactPhoneMobile</contactPhoneType><number>` + xmlEscape(strings.TrimPrefix(contact.Email, "tel:")) + `</number><isMessengerEnabled>true</isMessengerEnabled></ContactPhone></phones>`
 	}
-	out.WriteString(`<contactType>Regular</contactType><quickName>`)
-	out.WriteString(xmlEscape(displayName))
-	out.WriteString(`</quickName>`)
-	if !telephone {
-		out.WriteString(`<passportName>`)
-		out.WriteString(xmlEscape(contact.Email))
-		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
-	}
-	out.WriteString(`<displayName>`)
-	out.WriteString(xmlEscape(displayName))
-	out.WriteString(`</displayName><puid>0</puid>`)
+	writeContactProfileFragment(out, fragments, "phones", phoneFallback)
+	writeContactProfileFragment(out, fragments, "locations", "")
+	writeContactProfileFragment(out, fragments, "webSites", "")
+	writeContactProfileFragment(out, fragments, "annotations", "")
 	if len(contactGroups) > 0 {
 		out.WriteString(`<groupIds>`)
 		for _, guid := range contactGroups {
@@ -651,20 +695,50 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 		}
 		out.WriteString(`</groupIds>`)
 	}
-	out.WriteString(`<CID>`)
+	out.WriteString(`<contactType>Regular</contactType><quickName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</quickName>`)
+	writeContactProfileFragment(out, fragments, "firstName", "")
+	writeContactProfileFragment(out, fragments, "MiddleName", "")
+	writeContactProfileFragment(out, fragments, "lastName", "")
+	writeContactProfileFragment(out, fragments, "Suffix", "")
+	writeContactProfileFragment(out, fragments, "NameTitle", "")
+	if !telephone {
+		out.WriteString(`<passportName>`)
+		out.WriteString(xmlEscape(contact.Email))
+		out.WriteString(`</passportName>`)
+	}
+	out.WriteString(`<displayName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</displayName><puid>0</puid><CID>`)
 	out.WriteString(deterministicCID(contact.Email))
-	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>`)
-	out.WriteString(strconv.FormatBool(telephone))
-	out.WriteString(`</isMobileIMEnabled><isMessengerUser>`)
-	out.WriteString(strconv.FormatBool(true))
-	out.WriteString(`</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>`)
+	out.WriteString(`</CID>`)
+	writeContactProfileFragment(out, fragments, "comment", "")
+	writeContactProfileFragment(out, fragments, "isMobileIMEnabled", `<isMobileIMEnabled>`+strconv.FormatBool(telephone)+`</isMobileIMEnabled>`)
+	out.WriteString(`<isMessengerUser>true</isMessengerUser>`)
+	writeContactProfileFragment(out, fragments, "isFavorite", `<isFavorite>false</isFavorite>`)
+	writeContactProfileFragment(out, fragments, "isSmtp", `<isSmtp>false</isSmtp>`)
+	writeContactProfileFragment(out, fragments, "hasSpace", `<hasSpace>false</hasSpace>`)
+	writeContactProfileFragment(out, fragments, "spotWatchState", `<spotWatchState>NoDevice</spotWatchState>`)
+	writeContactProfileFragment(out, fragments, "birthdate", `<birthdate>0001-01-01T00:00:00</birthdate>`)
+	writeContactProfileFragment(out, fragments, "primaryEmailType", `<primaryEmailType>ContactEmailPersonal</primaryEmailType>`)
+	writeContactProfileFragment(out, fragments, "PrimaryLocation", `<PrimaryLocation>ContactLocationPersonal</PrimaryLocation>`)
+	writeContactProfileFragment(out, fragments, "PrimaryPhone", `<PrimaryPhone>ContactPhonePersonal</PrimaryPhone>`)
+	writeContactProfileFragment(out, fragments, "IsPrivate", `<IsPrivate>false</IsPrivate>`)
+	writeContactProfileFragment(out, fragments, "Anniversary", "")
+	writeContactProfileFragment(out, fragments, "Gender", `<Gender>Unspecified</Gender>`)
+	writeContactProfileFragment(out, fragments, "TimeZone", `<TimeZone>None</TimeZone>`)
+	out.WriteString(`<IsPassportNameHidden>false</IsPassportNameHidden>`)
+	writeContactProfileFragment(out, fragments, "IsNotMobileVisible", `<IsNotMobileVisible>false</IsNotMobileVisible>`)
+	writeContactProfileFragment(out, fragments, "FileAs", "")
+	out.WriteString(`</contactInfo><propertiesChanged /><fDeleted>`)
 	out.WriteString(strconv.FormatBool(!contact.Forward))
 	out.WriteString(`</fDeleted><lastChange>`)
 	out.WriteString(soapTimeFromMilli(contact.UpdatedAt))
 	out.WriteString(`</lastChange></Contact>`)
 }
 
-func renderABMeContact(out *strings.Builder, user *User, now string) {
+func renderABMeContact(out *strings.Builder, user *User, now string, fragments map[string]ContactProfileFragment, mpop string) {
 	gtc := "0"
 	if user.GTC == "A" {
 		gtc = "1"
@@ -679,19 +753,51 @@ func renderABMeContact(out *strings.Builder, user *User, now string) {
 	}
 	out.WriteString(`<Contact><contactId>`)
 	out.WriteString(userUUID(user.Email))
-	out.WriteString(`</contactId><contactInfo><annotations><Annotation><Name>MSN.IM.MBEA</Name><Value>0</Value></Annotation><Annotation><Name>MSN.IM.GTC</Name><Value>`)
+	out.WriteString(`</contactId><contactInfo>`)
+	writeContactProfileFragment(out, fragments, "emails", "")
+	writeContactProfileFragment(out, fragments, "phones", "")
+	writeContactProfileFragment(out, fragments, "locations", "")
+	writeContactProfileFragment(out, fragments, "webSites", "")
+	out.WriteString(`<annotations><Annotation><Name>MSN.IM.MBEA</Name><Value>0</Value></Annotation><Annotation><Name>MSN.IM.MPOP</Name><Value>`)
+	out.WriteString(mpop)
+	out.WriteString(`</Value></Annotation><Annotation><Name>MSN.IM.GTC</Name><Value>`)
 	out.WriteString(gtc)
 	out.WriteString(`</Value></Annotation><Annotation><Name>MSN.IM.BLP</Name><Value>`)
 	out.WriteString(blp)
 	out.WriteString(`</Value></Annotation></annotations><contactType>Me</contactType><quickName>`)
 	out.WriteString(xmlEscape(user.DisplayName))
-	out.WriteString(`</quickName><passportName>`)
+	out.WriteString(`</quickName>`)
+	writeContactProfileFragment(out, fragments, "firstName", "")
+	writeContactProfileFragment(out, fragments, "MiddleName", "")
+	writeContactProfileFragment(out, fragments, "lastName", "")
+	writeContactProfileFragment(out, fragments, "Suffix", "")
+	writeContactProfileFragment(out, fragments, "NameTitle", "")
+	out.WriteString(`<passportName>`)
 	out.WriteString(xmlEscape(user.Email))
-	out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden><displayName>`)
+	out.WriteString(`</passportName><displayName>`)
 	out.WriteString(xmlEscape(user.DisplayName))
 	out.WriteString(`</displayName><puid>0</puid><CID>`)
 	out.WriteString(deterministicCID(user.Email))
-	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>false</isMobileIMEnabled><isMessengerUser>false</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
+	out.WriteString(`</CID>`)
+	writeContactProfileFragment(out, fragments, "comment", "")
+	writeContactProfileFragment(out, fragments, "isMobileIMEnabled", `<isMobileIMEnabled>false</isMobileIMEnabled>`)
+	out.WriteString(`<isMessengerUser>false</isMessengerUser>`)
+	writeContactProfileFragment(out, fragments, "isFavorite", `<isFavorite>false</isFavorite>`)
+	writeContactProfileFragment(out, fragments, "isSmtp", `<isSmtp>false</isSmtp>`)
+	writeContactProfileFragment(out, fragments, "hasSpace", `<hasSpace>false</hasSpace>`)
+	writeContactProfileFragment(out, fragments, "spotWatchState", `<spotWatchState>NoDevice</spotWatchState>`)
+	writeContactProfileFragment(out, fragments, "birthdate", `<birthdate>0001-01-01T00:00:00</birthdate>`)
+	writeContactProfileFragment(out, fragments, "primaryEmailType", `<primaryEmailType>ContactEmailPersonal</primaryEmailType>`)
+	writeContactProfileFragment(out, fragments, "PrimaryLocation", `<PrimaryLocation>ContactLocationPersonal</PrimaryLocation>`)
+	writeContactProfileFragment(out, fragments, "PrimaryPhone", `<PrimaryPhone>ContactPhonePersonal</PrimaryPhone>`)
+	writeContactProfileFragment(out, fragments, "IsPrivate", `<IsPrivate>false</IsPrivate>`)
+	writeContactProfileFragment(out, fragments, "Anniversary", "")
+	writeContactProfileFragment(out, fragments, "Gender", `<Gender>Unspecified</Gender>`)
+	writeContactProfileFragment(out, fragments, "TimeZone", `<TimeZone>None</TimeZone>`)
+	out.WriteString(`<IsPassportNameHidden>false</IsPassportNameHidden>`)
+	writeContactProfileFragment(out, fragments, "IsNotMobileVisible", `<IsNotMobileVisible>false</IsNotMobileVisible>`)
+	writeContactProfileFragment(out, fragments, "FileAs", "")
+	out.WriteString(`</contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
 	out.WriteString(now)
 	out.WriteString(`</lastChange></Contact>`)
 }
@@ -701,7 +807,7 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 	if err != nil {
 		return "", err
 	}
-	var allowContacts, blockContacts, reverseContacts []Contact
+	var allowContacts, blockContacts, reverseContacts, pendingContacts []Contact
 	if scope.delta {
 		ownChanges, err := s.store.OwnMembershipChanges(user.Email, scope.sinceMS)
 		if err != nil {
@@ -713,6 +819,33 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 		if err != nil {
 			return "", err
 		}
+		pendingContacts, err = s.store.PendingMembershipChanges(user.Email, scope.sinceMS)
+		if err != nil {
+			return "", err
+		}
+		pendingByEmail := make(map[string]Contact, len(pendingContacts))
+		for _, pending := range pendingContacts {
+			pendingByEmail[pending.Email] = pending
+		}
+		hiddenReverse, err := s.store.hiddenReversePendingEmails(user.Email)
+		if err != nil {
+			return "", err
+		}
+		visibleReverse := reverseContacts[:0]
+		for _, reverse := range reverseContacts {
+			pending, hasPending := pendingByEmail[reverse.Email]
+			if hiddenReverse[reverse.Email] {
+				continue
+			}
+			if reverse.Reverse && hasPending && pending.Pending {
+				continue
+			}
+			if !reverse.Reverse && hasPending && !pending.Pending && pending.PendingChangedAt == reverse.ForwardChangedAt {
+				continue
+			}
+			visibleReverse = append(visibleReverse, reverse)
+		}
+		reverseContacts = visibleReverse
 	} else {
 		contacts, err := s.store.CombinedContacts(user.Email)
 		if err != nil {
@@ -720,7 +853,8 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 		}
 		allowContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Allow })
 		blockContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Block })
-		reverseContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse })
+		reverseContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse && !c.ReverseHidden && !c.Pending })
+		pendingContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Pending })
 	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
@@ -728,7 +862,7 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 	renderMembershipRole(&out, "Allow", allowContacts, !scope.delta)
 	renderMembershipRole(&out, "Block", blockContacts, !scope.delta)
 	renderMembershipRole(&out, "Reverse", reverseContacts, !scope.delta)
-	renderMembershipRole(&out, "Pending", nil, !scope.delta)
+	renderMembershipRole(&out, "Pending", pendingContacts, !scope.delta)
 	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Messenger</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
 	out.WriteString(scope.watermark)
 	out.WriteString(`</LastChange><Deleted>false</Deleted></Service></Services><OwnerNamespace><Info><Handle><Id>00000000-0000-0000-0000-000000000000</Id><IsPassportNameHidden>false</IsPassportNameHidden><CID>0</CID></Handle><CreatorPuid>0</CreatorPuid><CreatorCID>`)
@@ -775,6 +909,8 @@ func membershipRoleState(role string, contact Contact) (bool, int64) {
 		return !contact.Block, contact.BlockChangedAt
 	case "Reverse":
 		return !contact.Reverse, contact.ForwardChangedAt
+	case "Pending":
+		return !contact.Pending, contact.PendingChangedAt
 	default:
 		return false, 0
 	}
@@ -798,7 +934,11 @@ func renderMembershipMember(out *strings.Builder, role string, contact Contact) 
 	} else {
 		out.WriteString(`Passport`)
 	}
-	out.WriteString(`</Type><State>Accepted</State><Deleted>`)
+	state := "Accepted"
+	if role == "Pending" && contact.Pending {
+		state = "Pending"
+	}
+	out.WriteString(`</Type><State>` + state + `</State><Deleted>`)
 	out.WriteString(strconv.FormatBool(deleted))
 	out.WriteString(`</Deleted><LastChanged>`)
 	out.WriteString(soapTimeFromMilli(lastChanged))
