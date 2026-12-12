@@ -65,6 +65,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/Config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/etc/MsgrConfig", s.handleMsgrConfig)
+	mux.HandleFunc("/~Live.ConfigServer/", s.handleLiveConfigServer)
+	mux.HandleFunc("/~Live.ConfigServer.PSA/", s.handleLiveConfigServer)
 	mux.HandleFunc("/etc/text-ad-service", s.handleTextAdService)
 	mux.HandleFunc("/svcs/mms/tabs.asp", s.handleLegacyTabs)
 	mux.HandleFunc("/svcs/mms/portal.asp", s.handleLegacyPortal)

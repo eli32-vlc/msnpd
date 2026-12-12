@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -6781,6 +6782,37 @@ func TestMsgrConfigGetModern(t *testing.T) {
 	}
 }
 
+func TestLiveConfigServerEndpoints(t *testing.T) {
+	cfg, _ := startTestServer(t)
+
+	clientConfig, err := http.Get("http://" + cfg.HTTPAuthAddr + "/~Live.ConfigServer/~/~/~/~/~op-GetClientConfig/~ts-26121205/~Country-00/~CLCID-0409/~PLCID-0409/config.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientText := readResponseText(t, clientConfig)
+	if !strings.Contains(clientText, "<MsgrConfig>") || !strings.Contains(clientText, "<P2PConfig>") {
+		t.Fatalf("unexpected Live.ConfigServer client config %q", clientText)
+	}
+
+	psaConfig, err := http.Get("http://" + cfg.HTTPAuthAddr + "/~Live.ConfigServer.PSA/~/~/~/~/~op-GetConfig/~ts-26121217/~m-en-US/config.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	psaText := readResponseText(t, psaConfig)
+	assertSOAPXMLWellFormed(t, []byte(psaText))
+	for _, required := range []string{
+		`<key>CDPServiceDomain</key><string>directory.services.live.com</string>`,
+		`<key>AbchServiceDomain</key><string>contacts.msn.com</string>`,
+		`<key>SupServiceTag</key><string>sup.live.com</string>`,
+		`<key>WarmUpBackendServiceTags</key><array>`,
+		`<string>CDPServiceDomain,DefaultAuthPolicy</string>`,
+	} {
+		if !strings.Contains(psaText, required) {
+			t.Fatalf("PSA config missing %s in %q", required, psaText)
+		}
+	}
+}
+
 func TestMsgrConfigSOAP(t *testing.T) {
 	cfg, _ := startTestServer(t)
 	requestBody := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetClientConfig xmlns="http://www.msn.com/webservices/Messenger/Client"><clientinfo><Country>US</Country><CLCID>0809</CLCID><PLCID>0409</PLCID><GeoID>242</GeoID></clientinfo></GetClientConfig></soap:Body></soap:Envelope>`
@@ -7410,6 +7442,10 @@ func TestModernCompanionServices(t *testing.T) {
 		return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soap:Header><SOAPApplicationHeader xmlns="http://profile.live.com/"><ApplicationId>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationId><Scenario>Initial</Scenario></SOAPApplicationHeader><SOAPUserHeader xmlns="http://profile.live.com/"><TicketToken>t=` + tokens[tokenDomainDirectory] + `&amp;p=</TicketToken></SOAPUserHeader></soap:Header><soap:Body><` + action + ` xmlns="http://profile.live.com/"><request>` + inner + `</request></` + action + `></soap:Body></soap:Envelope>`
 	}
 	bobCID := deterministicCID("bob@example.com")
+	puidValue, err := strconv.ParseUint(puidFromUUID(userUUID("bob@example.com")), 16, 64)
+	if err != nil || bobCID != strconv.FormatInt(int64(puidValue), 10) {
+		t.Fatalf("CID does not match signed PUID representation: cid=%s err=%v", bobCID, err)
+	}
 	getBody := directorySOAP("Get", `<ViewName>WLX.DC.CoreProfile</ViewName><Id><Ns1>Cid</Ns1><V1>`+bobCID+`</V1></Id>`)
 	directoryResponse := postXML("/profile/profile.asmx", getBody)
 	directoryText := readResponseText(t, directoryResponse)
@@ -7425,6 +7461,16 @@ func TestModernCompanionServices(t *testing.T) {
 		if !strings.Contains(directoryText, want) {
 			t.Fatalf("directory Get missing %q:\n%s", want, directoryText)
 		}
+	}
+
+	messengerClearToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainMessengerClear, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	messengerClearBody := strings.Replace(getBody, tokens[tokenDomainDirectory], messengerClearToken, 1)
+	messengerClearText := readResponseText(t, postXML("/profile/profile.asmx", messengerClearBody))
+	if !strings.Contains(messengerClearText, `<GetResponse xmlns="http://profile.live.com/">`) {
+		t.Fatalf("Directory rejected a real-client messenger ticket:\n%s", messengerClearText)
 	}
 
 	if err := store.ShareStorageItem("bob@example.com", storageObjectID("bob@example.com", "118"), "Messenger Roaming Identity"); err != nil {

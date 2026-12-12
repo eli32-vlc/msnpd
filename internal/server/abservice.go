@@ -500,16 +500,11 @@ func deterministicCID(email string) string {
 }
 
 func cidFromUUID(uuidValue string) string {
-	compact := strings.ReplaceAll(uuidValue, "-", "")
-	if len(compact) != 32 {
+	puid, err := strconv.ParseUint(puidFromUUID(uuidValue), 16, 64)
+	if err != nil {
 		return "0"
 	}
-	cidHex := compact[16:32]
-	raw, err := hex.DecodeString(cidHex)
-	if err != nil || len(raw) != 8 {
-		return "0"
-	}
-	return strconv.FormatInt(int64(binary.LittleEndian.Uint64(raw)), 10)
+	return strconv.FormatInt(int64(puid), 10)
 }
 
 func puidFromUUID(uuidValue string) string {

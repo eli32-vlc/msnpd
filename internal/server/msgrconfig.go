@@ -208,3 +208,80 @@ func (s *Server) handleMsgrConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	_, _ = w.Write([]byte(s.renderMsgrConfig(r, modern)))
 }
+
+func plistXMLString(key, value string) string {
+	return `<key>` + xmlEscape(key) + `</key><string>` + xmlEscape(value) + `</string>`
+}
+
+func (s *Server) renderPSAConfig(r *http.Request) string {
+	baseURL := s.msgrConfigBaseURL(r)
+	var out strings.Builder
+	out.WriteString(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>`)
+	for _, item := range [][2]string{
+		{"AbchApplicationId", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"AbchFindContactsFullSyncFirstPageSize", "50"},
+		{"AbchFindContactsPageSize", "200"},
+		{"AbchServiceDomain", "contacts.msn.com"},
+		{"AbchServiceUrl", "https://contacts.msn.com/abservice/abservice.asmx"},
+		{"ApplicationGuid", "AD79C686-A93B-441F-A701-F67F1EEFB16C"},
+		{"CDPApplicationGuid", "9B0DD013-3C2F-4d69-A4E4-0757FE33B0C7"},
+		{"CDPProfileServiceUrl", "https://directory.services.live.com/profile/profile.asmx"},
+		{"CDPServiceDomain", "directory.services.live.com"},
+		{"DefaultAuthPolicy", "MBI"},
+		{"DefaultServiceDomain", "live.com"},
+		{"LiveFileStoreDomain", "livefilestore.com"},
+		{"MailServiceDomain", "mail.live.com"},
+		{"MessengerApplicationId", "PROD0121MRI8R?C_"},
+		{"MessengerApplicationKey", "R48!JWGWT$G4J74_"},
+		{"MessengerHttpGatewayAddress", "gateway.messenger.hotmail.com"},
+		{"MSNPDomain", "messengerclear.live.com"},
+		{"MSNPPolicy", "MBI_KEY_OLD"},
+		{"MsnDomain", "msn.com"},
+		{"PsaCatalogUrlFormat", baseURL + "/~Live.ConfigServer.PSA/~/~/~/~/~op-GetConfig/~ts-%@/~m-%@/config.xml"},
+		{"SharingApplicationId", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"SharingServiceUrl", "https://contacts.msn.com/abservice/SharingService.asmx"},
+		{"StorageServiceDomain", "storage.msn.com"},
+		{"StorageServiceUrl", "https://storage.msn.com/storageservice/SchematizedStore.asmx"},
+		{"StsServiceMetadataUrl", "https://nexus.passport.com/federationmetadata/2006-12/FederationMetaData.xml"},
+		{"SupApplicationID", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"SupServiceAuthPolicy", "MBI"},
+		{"SupServiceTag", "sup.live.com"},
+		{"SupServiceUrl", "https://sup.live.com/whatsnew/whatsnewservice.asmx"},
+	} {
+		out.WriteString(plistXMLString(item[0], item[1]))
+	}
+	out.WriteString(`<key>WarmUpBackendServiceTags</key><array>`)
+	for _, tag := range []string{
+		"MsnDomain,DefaultAuthPolicy",
+		"LiveFileStoreDomain,DefaultAuthPolicy",
+		"DefaultServiceDomain,DefaultAuthPolicy",
+		"SupServiceTag,SupServiceAuthPolicy",
+		"MailServiceDomain,DefaultAuthPolicy",
+		"StorageServiceDomain,DefaultAuthPolicy",
+		"CDPServiceDomain,DefaultAuthPolicy",
+		"AbchServiceDomain,DefaultAuthPolicy",
+		"MSNPDomain,DefaultAuthPolicy",
+		"MSNPDomain,MSNPPolicy",
+	} {
+		out.WriteString(`<string>` + xmlEscape(tag) + `</string>`)
+	}
+	out.WriteString(`</array></dict></plist>`)
+	return out.String()
+}
+
+func (s *Server) handleLiveConfigServer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	if strings.HasPrefix(r.URL.Path, "/~Live.ConfigServer.PSA/") && strings.Contains(r.URL.Path, "~op-GetConfig") {
+		_, _ = w.Write([]byte(s.renderPSAConfig(r)))
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/~Live.ConfigServer/") && strings.Contains(r.URL.Path, "~op-GetClientConfig") {
+		_, _ = w.Write([]byte(s.renderMsgrConfig(r, true)))
+		return
+	}
+	http.NotFound(w, r)
+}
