@@ -2373,10 +2373,14 @@ func (s *Store) OwnMembershipChanges(ownerEmail string, since int64) ([]Contact,
 
 func (s *Store) ReverseMembershipChanges(ownerEmail string, since int64) ([]Contact, error) {
 	rows, err := s.db.Query(
-		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at, c.forward_changed_at, c.allow_changed_at, c.block_changed_at
-		 FROM contacts c JOIN users u ON u.id = c.user_id
-		 WHERE c.contact_email = ? AND c.forward_changed_at > ? ORDER BY u.email`,
-		NormalizeEmail(ownerEmail), since,
+		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at,
+			CASE WHEN p.deleted = 2 AND p.updated_at > c.forward_changed_at THEN p.updated_at ELSE c.forward_changed_at END,
+			c.allow_changed_at, c.block_changed_at
+		 FROM contacts c
+		 JOIN users u ON u.id = c.user_id
+		 LEFT JOIN pending_memberships p ON p.contact_email = u.email AND p.user_id = (SELECT id FROM users WHERE email = ?)
+		 WHERE c.contact_email = ? AND (c.forward_changed_at > ? OR (p.deleted = 2 AND p.updated_at > ?)) ORDER BY u.email`,
+		NormalizeEmail(ownerEmail), NormalizeEmail(ownerEmail), since, since,
 	)
 	if err != nil {
 		return nil, err

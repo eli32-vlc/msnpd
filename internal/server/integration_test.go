@@ -1458,6 +1458,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
 		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -3542,6 +3543,9 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.AddContact("erin@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
 	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
@@ -3779,6 +3783,7 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 		{"bob@example.com", "Bob"},
 		{"carol@example.com", "Carol"},
 		{"dave@example.com", "Dave"},
+		{"erin@example.com", "Erin"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -3788,6 +3793,9 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("erin@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
 	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
@@ -3808,6 +3816,9 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 	}
 	baseline := soapSectionLastChange(t, full, "OwnerNamespace")
 
+	if _, err := store.ClearPendingMembership("alice@example.com", "erin@example.com", true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.RemoveContact("alice@example.com", "AL", "bob@example.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -3847,6 +3858,10 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 	}
 	if reverseCarol := membershipMemberSection(t, delta, "Reverse", "carol@example.com"); reverseCarol != "" {
 		t.Fatalf("membership delta reports a new unhandled invitation as reverse:\n%s", delta)
+	}
+	reverseErin := membershipMemberSection(t, delta, "Reverse", "erin@example.com")
+	if !strings.Contains(reverseErin, "<State>Accepted</State>") || !strings.Contains(reverseErin, "<Deleted>false</Deleted>") {
+		t.Fatalf("membership delta missing accepted reverse membership:\n%s", delta)
 	}
 }
 
