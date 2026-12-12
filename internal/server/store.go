@@ -162,6 +162,9 @@ const (
 	tokenDomainContacts       = "contacts.msn.com"
 	tokenDomainWebProfile     = "webprofile.msnpd.local"
 	tokenDomainStorage        = "storage.msn.com"
+	tokenDomainWhatsUp        = "sup.live.com"
+	tokenDomainDirectory      = "directory.services.live.com"
+	tokenDomainRPST           = "rpstauth.live.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
 )
 

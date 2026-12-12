@@ -1549,7 +1549,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 
 	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
 	defer alice.conn.Close()
-	aliceInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
+	aliceInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><VER>Windows Live Messenger:15.4.3538.0513</VER><TYP>1</TYP><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "5", aliceInitialBody)
 	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
 	defer bob.conn.Close()
@@ -1560,15 +1560,15 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 
 	initial := expectNFYFrom(t, bob, "1:alice@example.com")
 	initialText := string(initial.Payload)
-	if len(initial.Args) != 1 || initial.Args[0] != "PUT" || !strings.Contains(initialText, "Content-Type: application/user+xml") || !strings.Contains(initialText, "NotifType: Full") || !strings.Contains(initialText, "From: 1:alice@example.com") || !strings.Contains(initialText, "<Status>NLN</Status>") || !strings.Contains(initialText, "<FriendlyName>Alice</FriendlyName>") || !strings.Contains(initialText, "<PSM>roaming sign-in status</PSM>") || !strings.Contains(initialText, `epid="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"`) || !strings.Contains(initialText, `<sep n="PE"`) {
+	if len(initial.Args) != 1 || initial.Args[0] != "PUT" || !strings.Contains(initialText, "Content-Type: application/user+xml") || !strings.Contains(initialText, "NotifType: Full") || !strings.Contains(initialText, "From: 1:alice@example.com") || !strings.Contains(initialText, "<Status>NLN</Status>") || !strings.Contains(initialText, "<FriendlyName>Alice</FriendlyName>") || !strings.Contains(initialText, "<PSM>roaming sign-in status</PSM>") || !strings.Contains(initialText, `epid="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"`) || !strings.Contains(initialText, `<sep n="PE"`) || !strings.Contains(initialText, `<VER>Windows Live Messenger:15.4.3538.0513</VER>`) || !strings.Contains(initialText, `<TYP>1</TYP>`) {
 		t.Fatalf("unexpected MSNP21 initial presence %#v %q", initial.Args, initialText)
 	}
 
-	putBody := `<user><s n="IM"><Status>BSY</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice Renamed</FriendlyName><PSM>msnp21 status</PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>BSY</State></sep></user>`
+	putBody := `<user><s n="IM"><Status>BSY</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Alice Renamed</FriendlyName><RUM>remote status</RUM><PSM>msnp21 status</PSM><DDP>dynamic tile</DDP><ColorScheme>-16776961</ColorScheme><Scene>beach</Scene><SignatureSound>signature sound</SignatureSound></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Alice PC</EpName><Idle>false</Idle><State>BSY</State></sep></user>`
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "6", putBody)
 	update := expectNFYFrom(t, bob, "1:alice@example.com")
 	updateText := string(update.Payload)
-	if !strings.Contains(updateText, "<Status>BSY</Status>") || !strings.Contains(updateText, "<PSM>msnp21 status</PSM>") || !strings.Contains(updateText, "NotifType: Partial") {
+	if !strings.Contains(updateText, "<Status>BSY</Status>") || !strings.Contains(updateText, "<PSM>msnp21 status</PSM>") || !strings.Contains(updateText, "<RUM>remote status</RUM>") || !strings.Contains(updateText, "<DDP>dynamic tile</DDP>") || !strings.Contains(updateText, "<ColorScheme>-16776961</ColorScheme>") || !strings.Contains(updateText, "<Scene>beach</Scene>") || !strings.Contains(updateText, "<SignatureSound>signature sound</SignatureSound>") || !strings.Contains(updateText, "NotifType: Partial") {
 		t.Fatalf("unexpected MSNP21 presence update %q", updateText)
 	}
 
@@ -5934,5 +5934,166 @@ func TestSchematizedStoreAuthenticationBoundaries(t *testing.T) {
 	unauthenticatedText := readResponseText(t, unauthenticated)
 	if unauthenticated.StatusCode == http.StatusOK || !strings.Contains(unauthenticatedText, "Authentication failed") {
 		t.Fatalf("unauthenticated storage request accepted: %d %s", unauthenticated.StatusCode, unauthenticatedText)
+	}
+}
+
+func TestModernCompanionServices(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, fixture := range []struct {
+		email string
+		name  string
+	}{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(fixture.email, fixture.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	pngData := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 1, 2, 3, 4}
+	if err := store.SaveUserTile("bob@example.com", "image/png", pngData, pngData, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveStorageRelationship("bob@example.com", storageObjectID("bob@example.com", "118"), storageObjectID("bob@example.com", "205"), "ProfilePhoto"); err != nil {
+		t.Fatal(err)
+	}
+	roamingBob := "Roaming Bob"
+	if err := store.UpdateStorageProfile("bob@example.com", nil, &roamingBob); err != nil {
+		t.Fatal(err)
+	}
+
+	domains := []string{tokenDomainContacts, tokenDomainWhatsUp, tokenDomainDirectory, tokenDomainRPST}
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains("alice@example.com", "secret", domains...)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rstText := readResponseText(t, response)
+	tokens := make(map[string]string)
+	for _, domain := range domains {
+		tokens[domain] = extractCompactTokenForDomain(t, rstText, domain)
+	}
+
+	postXML := func(path, body string) *http.Response {
+		t.Helper()
+		request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "text/xml")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return response
+	}
+	directorySOAP := func(action, inner string) string {
+		return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soap:Header><SOAPApplicationHeader xmlns="http://profile.live.com/"><ApplicationId>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationId><Scenario>Initial</Scenario></SOAPApplicationHeader><SOAPUserHeader xmlns="http://profile.live.com/"><TicketToken>t=` + tokens[tokenDomainDirectory] + `&amp;p=</TicketToken></SOAPUserHeader></soap:Header><soap:Body><` + action + ` xmlns="http://profile.live.com/"><request>` + inner + `</request></` + action + `></soap:Body></soap:Envelope>`
+	}
+	bobCID := deterministicCID("bob@example.com")
+	getBody := directorySOAP("Get", `<ViewName>WLX.DC.CoreProfile</ViewName><Id><Ns1>Cid</Ns1><V1>`+bobCID+`</V1></Id>`)
+	directoryResponse := postXML("/profile/profile.asmx", getBody)
+	directoryText := readResponseText(t, directoryResponse)
+	assertSOAPXMLWellFormed(t, []byte(directoryText))
+	for _, want := range []string{
+		`<GetResponse xmlns="http://profile.live.com/">`,
+		`<ViewName>WLX.DC.CoreProfile</ViewName>`,
+		`<N>PublicProfile.DisplayName</N><V xsi:type="xsd:string">Bob</V>`,
+		`<N>ExpressionProfile.PersonalStatus</N><V xsi:type="xsd:string">Roaming Bob</V>`,
+		`<N>PictureProfile.UserTileStatic.ResourceId</N>`,
+		`/storage/usertile/` + bobCID + `/static`,
+	} {
+		if !strings.Contains(directoryText, want) {
+			t.Fatalf("directory Get missing %q:\n%s", want, directoryText)
+		}
+	}
+
+	aliceCID := deterministicCID("alice@example.com")
+	getManyBody := directorySOAP("GetMany", `<ViewName>WLX.DC.CoreProfile</ViewName><Ids><ProfileId><Ns1>Cid</Ns1><V1>`+aliceCID+`</V1></ProfileId><ProfileId><Ns1>Cid</Ns1><V1>`+bobCID+`</V1></ProfileId></Ids>`)
+	manyResponse := postXML("/profile/profile.asmx", getManyBody)
+	manyText := readResponseText(t, manyResponse)
+	assertSOAPXMLWellFormed(t, []byte(manyText))
+	if !strings.Contains(manyText, `<GetManyResponse xmlns="http://profile.live.com/">`) || strings.Count(manyText, `<ViewName>WLX.DC.CoreProfile</ViewName>`) != 2 {
+		t.Fatalf("unexpected directory GetMany response:\n%s", manyText)
+	}
+
+	whatsUpBody := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><WNApplicationHeader xmlns="http://www.msn.com/webservices/AddressBook"><ApplicationId>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationId></WNApplicationHeader><WNAuthHeader xmlns="http://www.msn.com/webservices/AddressBook"><TicketToken>t=` + tokens[tokenDomainWhatsUp] + `&amp;p=</TicketToken></WNAuthHeader></soap:Header><soap:Body><GetContactsRecentActivity xmlns="http://www.msn.com/webservices/AddressBook"><entityHandle><Cid>` + aliceCID + `</Cid></entityHandle><locales><string>en-US</string></locales><count>50</count></GetContactsRecentActivity></soap:Body></soap:Envelope>`
+	whatsUpResponse := postXML("/whatsnew/whatsnewservice.asmx", whatsUpBody)
+	whatsUpText := readResponseText(t, whatsUpResponse)
+	assertSOAPXMLWellFormed(t, []byte(whatsUpText))
+	if !strings.Contains(whatsUpText, `<GetContactsRecentActivityResponse xmlns="http://www.msn.com/webservices/AddressBook"><GetContactsRecentActivityResult><Activities/><Templates/><FeedUrl>`) || !strings.Contains(whatsUpText, `/whatsnew/feed.xml`) {
+		t.Fatalf("unexpected WhatsUp response:\n%s", whatsUpText)
+	}
+	feedResponse, err := http.Get("http://" + cfg.HTTPAuthAddr + "/whatsnew/feed.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedText := readResponseText(t, feedResponse)
+	if !strings.Contains(feedText, `<rss version="2.0">`) {
+		t.Fatalf("unexpected WhatsUp feed %q", feedText)
+	}
+
+	wrongDomainBody := strings.ReplaceAll(whatsUpBody, tokens[tokenDomainWhatsUp], tokens[tokenDomainDirectory])
+	wrongDomainResponse := postXML("/whatsnew/whatsnewservice.asmx", wrongDomainBody)
+	wrongDomainResponse.Body.Close()
+	if wrongDomainResponse.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-domain WhatsUp token status %d", wrongDomainResponse.StatusCode)
+	}
+
+	addServiceBody := `<serviceInfo><Handle><Type>Messenger</Type><ForeignId></ForeignId></Handle><InverseRequired>true</InverseRequired></serviceInfo>`
+	addServiceResponse := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddService", tokens[tokenDomainContacts], addServiceBody)
+	addServiceText := readResponseText(t, addServiceResponse)
+	assertSOAPXMLWellFormed(t, []byte(addServiceText))
+	if !strings.Contains(addServiceText, `<AddServiceResponse xmlns="http://www.msn.com/webservices/AddressBook"><AddServiceResult>1</AddServiceResult></AddServiceResponse>`) {
+		t.Fatalf("unexpected AddService response:\n%s", addServiceText)
+	}
+
+	membershipByRole := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "FindMembershipByRole", tokens[tokenDomainContacts], `<includedRoles><RoleId>Allow</RoleId></includedRoles><view>Full</view><expandMembership>true</expandMembership>`)
+	membershipByRoleText := readResponseText(t, membershipByRole)
+	assertSOAPXMLWellFormed(t, []byte(membershipByRoleText))
+	if !strings.Contains(membershipByRoleText, `<FindMembershipByRoleResponse`) || !strings.Contains(membershipByRoleText, `<MemberRole>Allow</MemberRole>`) || !strings.Contains(membershipByRoleText, `<PassportName>bob@example.com</PassportName>`) {
+		t.Fatalf("unexpected FindMembershipByRole response:\n%s", membershipByRoleText)
+	}
+	if strings.Contains(membershipByRoleText, `<MemberRole>Block</MemberRole>`) || strings.Contains(membershipByRoleText, `<MemberRole>Reverse</MemberRole>`) || strings.Contains(membershipByRoleText, `<MemberRole>Pending</MemberRole>`) {
+		t.Fatalf("FindMembershipByRole returned unrequested roles:\n%s", membershipByRoleText)
+	}
+
+	findByContacts := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindByContacts", tokens[tokenDomainContacts], `<abId>`+zeroABID+`</abId><abView>Full</abView><contactIds><guid>`+userUUID("bob@example.com")+`</guid></contactIds>`)
+	findByContactsText := readResponseText(t, findByContacts)
+	assertSOAPXMLWellFormed(t, []byte(findByContactsText))
+	if !strings.Contains(findByContactsText, `<ABFindByContactsResponse`) || !strings.Contains(findByContactsText, `<passportName>bob@example.com</passportName>`) || !strings.Contains(findByContactsText, `<ab><abId>`+zeroABID+`</abId>`) {
+		t.Fatalf("unexpected ABFindByContacts response:\n%s", findByContactsText)
+	}
+
+	atomBody := `<?xml version="1.0" encoding="utf-8"?><entry xmlns="http://www.w3.org/2005/Atom"><title>Atom roaming status</title></entry>`
+	atomRequest, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/Users("+aliceCID+")/Status", strings.NewReader(atomBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	atomRequest.Header.Set("Content-Type", "application/atom+xml")
+	atomRequest.Header.Set("Authorization", "WLID1.0 t="+tokens[tokenDomainRPST]+"&p=")
+	atomResponse, err := http.DefaultClient.Do(atomRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	atomText := readResponseText(t, atomResponse)
+	assertSOAPXMLWellFormed(t, []byte(atomText))
+	if !strings.Contains(atomText, `<live:legacyPsm>Atom roaming status</live:legacyPsm>`) || !strings.Contains(atomText, `<title>Atom roaming status</title>`) {
+		t.Fatalf("unexpected Atom status response:\n%s", atomText)
+	}
+	profile, err := store.EnsureStorageProfile("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.PersonalStatus != "Atom roaming status" {
+		t.Fatalf("Atom personal status %q", profile.PersonalStatus)
 	}
 }

@@ -266,12 +266,16 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		switch info.action {
 		case "FindMembership":
 			response, err = s.renderFindMembership(user, info)
+		case "FindMembershipByRole":
+			response, err = s.renderFindMembershipByRole(user, info)
 		case "CreateCircle":
 			response, err = s.handleCreateCircle(user, info)
 		case "AddMember":
 			response, err = s.handleSharingMemberMutation(user, info, true)
 		case "DeleteMember":
 			response, err = s.handleSharingMemberMutation(user, info, false)
+		case "AddService":
+			response, err = s.handleAddService(info)
 		default:
 			writeSOAPFault(w, "Unsupported SOAP action")
 			return
@@ -306,6 +310,8 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleBreakConnection(user, info)
 		case "ABFind":
 			response, err = s.handleABFind(user, info)
+		case "ABFindByContacts":
+			response, err = s.handleABFindByContacts(user, info)
 		case "ABUpdate":
 			response, err = s.handleABUpdate(user, info)
 		case "ABAdd":
@@ -893,6 +899,25 @@ func renderABMeContact(out *strings.Builder, user *User, now string, fragments m
 }
 
 func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string, error) {
+	return s.renderMembershipResponse(user, info, "FindMembership", map[string]bool{"Allow": true, "Block": true, "Reverse": true, "Pending": true})
+}
+
+func (s *Server) renderFindMembershipByRole(user *User, info soapRequestInfo) (string, error) {
+	roles := make(map[string]bool)
+	for _, roleXML := range xmlChildren(xmlChild(info.actionXML, "includedRoles"), "RoleId") {
+		role := xmlText(roleXML)
+		if role != "Allow" && role != "Block" && role != "Reverse" && role != "Pending" {
+			return "", errors.New("invalid membership role")
+		}
+		roles[role] = true
+	}
+	if len(roles) == 0 {
+		return "", errors.New("missing membership roles")
+	}
+	return s.renderMembershipResponse(user, info, "FindMembershipByRole", roles)
+}
+
+func (s *Server) renderMembershipResponse(user *User, info soapRequestInfo, action string, roles map[string]bool) (string, error) {
 	scope, err := s.addressBookSyncScope(user.Email, info.deltasOnly, info.lastChange)
 	if err != nil {
 		return "", err
@@ -948,11 +973,20 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
-	out.WriteString(`<FindMembershipResponse xmlns="http://www.msn.com/webservices/AddressBook"><FindMembershipResult><Services><Service><Memberships>`)
-	renderMembershipRole(&out, "Allow", allowContacts, !scope.delta)
-	renderMembershipRole(&out, "Block", blockContacts, !scope.delta)
-	renderMembershipRole(&out, "Reverse", reverseContacts, !scope.delta)
-	renderMembershipRole(&out, "Pending", pendingContacts, !scope.delta)
+	out.WriteString(`<` + action + `Response xmlns="http://www.msn.com/webservices/AddressBook"><` + action + `Result><Services><Service><Memberships>`)
+	for _, role := range []struct {
+		name     string
+		contacts []Contact
+	}{
+		{"Allow", allowContacts},
+		{"Block", blockContacts},
+		{"Reverse", reverseContacts},
+		{"Pending", pendingContacts},
+	} {
+		if roles[role.name] {
+			renderMembershipRole(&out, role.name, role.contacts, !scope.delta)
+		}
+	}
 	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Messenger</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
 	out.WriteString(scope.watermark)
 	out.WriteString(`</LastChange><Deleted>false</Deleted></Service></Services><OwnerNamespace><Info><Handle><Id>00000000-0000-0000-0000-000000000000</Id><IsPassportNameHidden>false</IsPassportNameHidden><CID>0</CID></Handle><CreatorPuid>0</CreatorPuid><CreatorCID>`)
@@ -963,7 +997,7 @@ func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string,
 	out.WriteString(scope.watermark)
 	out.WriteString(`</CreateDate><LastChange>`)
 	out.WriteString(scope.watermark)
-	out.WriteString(`</LastChange></OwnerNamespace></FindMembershipResult></FindMembershipResponse>`)
+	out.WriteString(`</LastChange></OwnerNamespace></` + action + `Result></` + action + `Response>`)
 	finishSOAP(&out)
 	return out.String(), nil
 }

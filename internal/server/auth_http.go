@@ -51,12 +51,19 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/OimWS/oim.asmx", s.handleOIMWS)
 	mux.HandleFunc("/storageservice/SchematizedStore.asmx", s.handleSchematizedStore)
 	mux.HandleFunc("/storageservice/schematizedstore.asmx", s.handleSchematizedStore)
+	mux.HandleFunc("/profile/profile.asmx", s.handleDirectoryService)
+	mux.HandleFunc("/whatsnew/whatsnewservice.asmx", s.handleWhatsUpService)
+	mux.HandleFunc("/whatsnew/feed.xml", s.handleWhatsUpFeed)
 	mux.HandleFunc("/storage/usertile/", s.handleStorageUserTile)
 	mux.HandleFunc("/gateway/gateway.dll", s.handleGateway)
 	mux.HandleFunc("/Config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/etc/MsgrConfig", s.handleMsgrConfig)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/Users(") {
+			s.handleLiveAtomStatus(w, r)
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/" {
 			w.WriteHeader(http.StatusOK)
 			return
