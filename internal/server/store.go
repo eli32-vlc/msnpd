@@ -62,6 +62,20 @@ type OfflineMessage struct {
 	Read           bool
 }
 
+type StorageProfile struct {
+	PersonalStatus         string
+	DisplayNameModified    time.Time
+	PersonalStatusModified time.Time
+	Modified               time.Time
+}
+
+type UserTile struct {
+	MimeType   string
+	StaticData []byte
+	SmallData  []byte
+	UpdatedAt  time.Time
+}
+
 const (
 	circleRoleEmpty                = 0
 	circleRoleAdmin                = 1
@@ -108,6 +122,7 @@ const (
 	tokenDomainMessengerClear = "messengerclear.live.com"
 	tokenDomainContacts       = "contacts.msn.com"
 	tokenDomainWebProfile     = "webprofile.msnpd.local"
+	tokenDomainStorage        = "storage.msn.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
 )
 
@@ -174,6 +189,22 @@ func (s *Store) migrate() error {
 			key TEXT NOT NULL,
 			value TEXT NOT NULL,
 			PRIMARY KEY (user_id, key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS storage_profiles (
+			user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+			personal_status TEXT NOT NULL DEFAULT '',
+			display_name_modified INTEGER NOT NULL,
+			personal_status_modified INTEGER NOT NULL,
+			profile_modified INTEGER NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_tiles (
+			user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+			cid TEXT NOT NULL UNIQUE,
+			mime_type TEXT NOT NULL,
+			static_data BLOB NOT NULL,
+			small_data BLOB NOT NULL,
+			updated_at INTEGER NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_groups (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -548,6 +579,120 @@ func (s *Store) ListUsers() ([]User, error) {
 		users = append(users, *u)
 	}
 	return users, rows.Err()
+}
+
+func scanStorageProfile(row *sql.Row) (*StorageProfile, error) {
+	profile := &StorageProfile{}
+	var displayNameModified, personalStatusModified, profileModified int64
+	err := row.Scan(&profile.PersonalStatus, &displayNameModified, &personalStatusModified, &profileModified)
+	if err != nil {
+		return nil, err
+	}
+	profile.DisplayNameModified = time.UnixMilli(displayNameModified).UTC()
+	profile.PersonalStatusModified = time.UnixMilli(personalStatusModified).UTC()
+	profile.Modified = time.UnixMilli(profileModified).UTC()
+	return profile, nil
+}
+
+func (s *Store) EnsureStorageProfile(email string) (*StorageProfile, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixMilli()
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
+		return nil, err
+	}
+	return scanStorageProfile(s.db.QueryRow(`SELECT personal_status, display_name_modified, personal_status_modified, profile_modified FROM storage_profiles WHERE user_id = ?`, u.ID))
+}
+
+func (s *Store) UpdateStorageProfile(email string, displayName, personalStatus *string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
+		return err
+	}
+	if displayName != nil {
+		if _, err := tx.Exec(`UPDATE users SET display_name = ? WHERE id = ?`, *displayName, u.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE storage_profiles SET display_name_modified = ?, profile_modified = ? WHERE user_id = ?`, now, now, u.ID); err != nil {
+			return err
+		}
+		if _, err := s.bumpRevision(tx, u.ID); err != nil {
+			return err
+		}
+	}
+	if personalStatus != nil {
+		if _, err := tx.Exec(`UPDATE storage_profiles SET personal_status = ?, personal_status_modified = ?, profile_modified = ? WHERE user_id = ?`, *personalStatus, now, now, u.ID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byte) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO user_tiles (user_id, cid, mime_type, static_data, small_data, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET mime_type = excluded.mime_type, static_data = excluded.static_data, small_data = excluded.small_data, updated_at = excluded.updated_at`, u.ID, deterministicCID(email), mimeType, staticData, smallData, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE storage_profiles SET profile_modified = ? WHERE user_id = ?`, now, u.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UserTile(email string) (*UserTile, error) {
+	row := s.db.QueryRow(
+		`SELECT t.mime_type, t.static_data, t.small_data, t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
+		NormalizeEmail(email),
+	)
+	tile := &UserTile{}
+	var updatedAt int64
+	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tile.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return tile, nil
+}
+
+func (s *Store) UserTileByCID(cid string) (*UserTile, error) {
+	row := s.db.QueryRow(`SELECT mime_type, static_data, small_data, updated_at FROM user_tiles WHERE cid = ?`, cid)
+	tile := &UserTile{}
+	var updatedAt int64
+	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	tile.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return tile, nil
 }
 
 func (s *Store) bumpRevision(tx *sql.Tx, userID int64) (int, error) {
@@ -1898,6 +2043,13 @@ func (s *Store) RenameUser(email, displayName string) (int, error) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE users SET display_name = ? WHERE id = ?`, displayName, u.ID); err != nil {
+		return 0, err
+	}
+	now := time.Now().UnixMilli()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE storage_profiles SET display_name_modified = ?, profile_modified = ? WHERE user_id = ?`, now, now, u.ID); err != nil {
 		return 0, err
 	}
 	revision, err := s.bumpRevision(tx, u.ID)

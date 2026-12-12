@@ -244,7 +244,12 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	if !delivered && !bridged && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
-		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
+		sender, senderErr := n.server.store.GetUser(n.user.Email)
+		if senderErr != nil {
+			n.send("500", trid)
+			return
+		}
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, sender.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {
 			n.sendOIMSentNotification(message)
 		} else if errors.Is(err, ErrOfflineMailboxFull) {
@@ -469,6 +474,9 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.setPrivateEndpointData(update.name, update.nameSet, update.idle, update.idleSet, update.clientType, update.clientTypeSet, update.state, update.stateSet)
 	}
 
+	if first && psmSet && psm == "" {
+		psmSet = false
+	}
 	if newStatus != "" {
 		n.setPresence(newStatus, capabilities, msnobj)
 	} else if msnobjSet {
@@ -481,6 +489,12 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		}
 		if !currentMediaSet {
 			currentMedia = userDataPayloadField(oldUUX, "CurrentMedia")
+		}
+		if psmSet {
+			if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
+				n.send("500", trid)
+				return
+			}
 		}
 		n.server.hub.setUserUUX(n.user.Email, []byte(`<Data><PSM>`+xmlEscape(psm)+`</PSM><CurrentMedia>`+xmlEscape(currentMedia)+`</CurrentMedia></Data>`))
 	}

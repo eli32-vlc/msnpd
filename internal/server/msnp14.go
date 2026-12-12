@@ -76,7 +76,12 @@ func (n *notificationSession) handleUUM(trid, recipientEmail, networkIDValue, no
 			n.send("217", trid)
 			return true
 		}
-		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
+		sender, senderErr := n.server.store.GetUser(n.user.Email)
+		if senderErr != nil {
+			n.send("500", trid)
+			return true
+		}
+		message, err := n.server.store.SaveOfflineMessage(n.user.Email, sender.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err != nil {
 			if errors.Is(err, ErrOfflineMailboxFull) {
 				n.send("217", trid)
