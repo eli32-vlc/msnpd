@@ -13,32 +13,57 @@ func (n *notificationSession) handleFQY(trid string, payload []byte) bool {
 		return false
 	}
 	domains := xmlChildren(root, "d")
-	if len(domains) != 1 {
-		n.send("241", trid)
-		return false
-	}
-	domainNode := domains[0]
-	if len(domainNode.children) == 0 {
+	if len(domains) == 0 {
 		n.send("240", trid)
 		return false
 	}
-	if len(domainNode.children) != 1 || domainNode.children[0].name != "c" {
-		n.send("241", trid)
-		return false
+	type queryContact struct {
+		username string
+		email    string
 	}
-	domain := domainNode.attrs["n"]
-	username := domainNode.children[0].attrs["n"]
-	email := NormalizeEmail(username + "@" + domain)
-	if !ValidEmail(email) {
-		n.send("241", trid)
-		return false
+	type queryDomain struct {
+		name     string
+		contacts []queryContact
 	}
-	if _, err := n.server.store.GetUser(email); err != nil {
-		n.send("208", trid)
-		return true
+	queries := make([]queryDomain, 0, len(domains))
+	for _, domainNode := range domains {
+		domain := domainNode.attrs["n"]
+		contacts := xmlChildren(domainNode, "c")
+		if domain == "" || len(contacts) == 0 {
+			n.send("241", trid)
+			return false
+		}
+		query := queryDomain{name: domain}
+		for _, contactNode := range contacts {
+			username := contactNode.attrs["n"]
+			email := NormalizeEmail(username + "@" + domain)
+			if username == "" || !ValidEmail(email) {
+				n.send("241", trid)
+				return false
+			}
+			query.contacts = append(query.contacts, queryContact{username: username, email: email})
+		}
+		queries = append(queries, query)
 	}
-	response := `<ml><d n="` + xmlEscape(domain) + `"><c n="` + xmlEscape(username) + `" t="1" /></d></ml>`
-	n.sendPayload("FQY", []string{trid}, []byte(response))
+	for _, query := range queries {
+		for _, contact := range query.contacts {
+			if _, err := n.server.store.GetUser(contact.email); err != nil {
+				n.send("208", trid)
+				return true
+			}
+		}
+	}
+	var response strings.Builder
+	response.WriteString(`<ml>`)
+	for _, query := range queries {
+		response.WriteString(`<d n="` + xmlEscape(query.name) + `">`)
+		for _, contact := range query.contacts {
+			response.WriteString(`<c n="` + xmlEscape(contact.username) + `" t="1" />`)
+		}
+		response.WriteString(`</d>`)
+	}
+	response.WriteString(`</ml>`)
+	n.sendPayload("FQY", []string{trid}, []byte(response.String()))
 	return true
 }
 
@@ -48,7 +73,7 @@ func (n *notificationSession) handleUUM(trid, recipientEmail, networkIDValue, no
 		return false
 	}
 	typeNumber, err := strconv.Atoi(strings.TrimSpace(notificationType))
-	if err != nil || typeNumber < 1 || typeNumber > 4 {
+	if err != nil || typeNumber < 1 || typeNumber > 3 {
 		return false
 	}
 	switch networkID {

@@ -469,7 +469,7 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 			continue
 		}
 		if session.dialect >= 21 {
-			if typeNumber != 3 {
+			if typeNumber != 3 && typeNumber != 10 {
 				continue
 			}
 			converted := msnp21SignalP2PPayload(targetEmail, targetGUID, n.user.Email, "", payload)

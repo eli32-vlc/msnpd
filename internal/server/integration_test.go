@@ -1043,6 +1043,30 @@ func TestMSNP12SyncNetworkIDAndLKP(t *testing.T) {
 	if len(invalid.Args) == 0 || invalid.Args[0] != "6" {
 		t.Fatalf("unexpected invalid LKP response %#v", invalid.Args)
 	}
+
+	alice.send("SBP", "7", userUUID("tel:+15551111222"), "MNI", "5551111222@mobile.example.com", "1")
+	sbp := alice.expect("SBP")
+	if len(sbp.Args) != 5 || sbp.Args[2] != "MNI" {
+		t.Fatalf("unexpected MNI SBP response %#v", sbp.Args)
+	}
+	alice.conn.Close()
+	alice = loginMSNPTWN(t, cfg, "MSNP12", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("SYN", "4", "0", "0")
+	alice.expect("SYN")
+	alice.expect("GTC")
+	alice.expect("BLP")
+	alice.expect("PRP")
+	alice.expect("LSG")
+	alice.expect("LST")
+	telLST = alice.expect("LST")
+	if len(telLST.Args) != 6 || telLST.Args[4] != "8" {
+		t.Fatalf("MNI contact did not synchronize with network ID 8 %#v", telLST.Args)
+	}
+	bpr := alice.expect("BPR")
+	if len(bpr.Args) != 2 || bpr.Args[0] != "MNI" || bpr.Args[1] != "5551111222@mobile.example.com" {
+		t.Fatalf("MNI property did not synchronize in BPR %#v", bpr.Args)
+	}
 }
 
 func TestRSTAuthenticatesMSNP11User(t *testing.T) {
@@ -2762,6 +2786,7 @@ func TestMSNP14PresenceNetworkIDsFQYAndXFR(t *testing.T) {
 	for _, user := range []struct{ email, name string }{
 		{"alice@example.com", "Alice"},
 		{"bob@example.com", "Bob"},
+		{"carol@test.org", "Carol"},
 	} {
 		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
 			t.Fatal(err)
@@ -2801,6 +2826,12 @@ func TestMSNP14PresenceNetworkIDsFQYAndXFR(t *testing.T) {
 	fqy := alice.expect("FQY")
 	if len(fqy.Args) != 1 || fqy.Args[0] != "6" || !strings.Contains(string(fqy.Payload), `<c n="bob" t="1" />`) {
 		t.Fatalf("unexpected MSNP14 FQY args %#v payload %q", fqy.Args, fqy.Payload)
+	}
+
+	alice.sendPayload("FQY", []string{"61"}, []byte(`<ml><d n="example.com"><c n="alice"/><c n="bob"/></d><d n="test.org"><c n="carol"/></d></ml>`))
+	multiFQY := alice.expect("FQY")
+	if len(multiFQY.Args) != 1 || multiFQY.Args[0] != "61" || !strings.Contains(string(multiFQY.Payload), `<c n="alice" t="1" /><c n="bob" t="1" />`) || !strings.Contains(string(multiFQY.Payload), `<d n="test.org"><c n="carol" t="1" /></d>`) {
+		t.Fatalf("unexpected multi-contact FQY response %#v payload %q", multiFQY.Args, multiFQY.Payload)
 	}
 
 	alice.send("XFR", "7", "SB")
@@ -4147,6 +4178,93 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	}
 }
 
+func TestSOAPDynamicItemsAndFindFriendsInCommon(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, contact := range []struct{ owner, email, name string }{
+		{"alice@example.com", "bob@example.com", "Bob"},
+		{"alice@example.com", "carol@example.com", "Carol"},
+		{"bob@example.com", "carol@example.com", "Carol"},
+		{"bob@example.com", "alice@example.com", "Alice"},
+	} {
+		if _, err := store.AddContact(contact.owner, "FL", contact.email, contact.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
+	notifications := `<Notifications><NotificationData><StoreService><Info><Handle><Id>0</Id><Type>Profile</Type><ForeignId>MyProfile</ForeignId></Handle><InverseRequired>false</InverseRequired><IsBot>false</IsBot></Info><Changes /><LastChange>0001-01-01T00:00:00</LastChange><Deleted>false</Deleted></StoreService><Status>Exist Access</Status><LastChanged>2026-02-08T18:10:16Z</LastChanged><Gleam>false</Gleam><InstanceId>0</InstanceId></NotificationData></Notifications>`
+	updateBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName>` + notifications + `<Changes>Notifications</Changes></DynamicItem></dynamicItems>`
+	missing := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "UpdateDynamicItem", token, updateBody)
+	missingBody := readSOAPText(t, missing)
+	if missing.StatusCode != http.StatusInternalServerError || !strings.Contains(missingBody, "DynamicItemDoesNotExist") {
+		t.Fatalf("missing dynamic item update status %d response %s", missing.StatusCode, missingBody)
+	}
+	addBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName></DynamicItem></dynamicItems>`
+	add := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "AddDynamicItem", token, addBody)
+	if add.StatusCode != http.StatusOK {
+		t.Fatalf("AddDynamicItem status %d response %s", add.StatusCode, readSOAPText(t, add))
+	}
+	readSOAPText(t, add)
+	update := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "UpdateDynamicItem", token, updateBody)
+	if update.StatusCode != http.StatusOK {
+		t.Fatalf("UpdateDynamicItem status %d response %s", update.StatusCode, readSOAPText(t, update))
+	}
+	readSOAPText(t, update)
+
+	findAll := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID+`<deltasOnly>false</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`))
+	for _, want := range []string{
+		`<DynamicItems>`,
+		`<DynamicItem xsi:type="PassportDynamicItem">`,
+		`<Status>Exist Access</Status>`,
+		`<Changes>Notifications</Changes>`,
+	} {
+		if !strings.Contains(findAll, want) {
+			t.Fatalf("ABFindAll dynamic item missing %q:\n%s", want, findAll)
+		}
+	}
+	if strings.Contains(findAll, `<DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged>`) {
+		t.Fatalf("ABFindAll dynamic item timestamp was not updated:\n%s", findAll)
+	}
+
+	beforeDelta := soapTimeFromMilli(time.Now().UnixMilli())
+	delta := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID+`<deltasOnly>true</deltasOnly><lastChange>`+beforeDelta+`</lastChange><dynamicItemLastChange>`+beforeDelta+`</dynamicItemLastChange>`))
+	if strings.Contains(delta, `<DynamicItems>`) {
+		t.Fatalf("unchanged dynamic item appeared in later delta:\n%s", delta)
+	}
+	paged := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, abID+`<filterOptions><DeltasOnly>false</DeltasOnly><LastChanged>0001-01-01T00:00:00</LastChanged></filterOptions><extendedContent>AB AllGroups CircleResult</extendedContent>`))
+	if strings.Contains(paged, `<DynamicItems>`) {
+		t.Fatalf("paged sync incorrectly embedded dynamic items:\n%s", paged)
+	}
+	if strings.Contains(paged, `<DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged>`) {
+		t.Fatalf("paged sync missing dynamic item timestamp:\n%s", paged)
+	}
+
+	friendsBody := `<targetAB><Puid>0</Puid><Cid>` + deterministicCID("bob@example.com") + `</Cid></targetAB><domainID>1</domainID><view>Full</view><maxResults>10</maxResults><options>List Count Matched Unmatched </options>`
+	friends := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "FindFriendsInCommon", token, friendsBody))
+	for _, want := range []string{
+		`<MatchedCount>1</MatchedCount>`,
+		`<passportName>carol@example.com</passportName>`,
+		`<passportName>bob@example.com</passportName>`,
+	} {
+		if !strings.Contains(friends, want) {
+			t.Fatalf("FindFriendsInCommon missing %q:\n%s", want, friends)
+		}
+	}
+}
+
 func TestSOAPContactRichProfiles(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
@@ -4843,6 +4961,14 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 	reverseSignal := alice.expect("SDG")
 	if !strings.Contains(string(reverseSignal.Payload), "Message-Type: Signal/P2P") || !strings.Contains(string(reverseSignal.Payload), "From: 1:bob@example.com;epid="+msnp21ZeroEndpoint) || !bytes.HasSuffix(reverseSignal.Payload, slp) {
 		t.Fatalf("legacy P2P signal did not bridge %q", reverseSignal.Payload)
+	}
+
+	turnPayload := []byte("ACK MSNMSGR:alice@example.com MSNSLP/1.0\r\nContent-Type: application/x-msnmsgr-turnsetup\r\nContent-Length: 0\r\n\r\n")
+	bob.sendPayload("UUN", []string{"8", "alice@example.com", "10"}, turnPayload)
+	bob.expect("UUN")
+	turnSignal := alice.expect("SDG")
+	if !strings.Contains(string(turnSignal.Payload), "Message-Type: Signal/P2P") || !bytes.HasSuffix(turnSignal.Payload, turnPayload) {
+		t.Fatalf("legacy TURN setup did not bridge %q", turnSignal.Payload)
 	}
 
 	bobSB.send("OUT")

@@ -987,6 +987,9 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 			if ValidTelephoneAddress(contact.Email) {
 				networkID = "4"
 			}
+			if properties, err := n.server.store.ContactProperties(user.Email, contact.Email); err == nil && properties["MNI"] != "" {
+				networkID = "8"
+			}
 			lstArgs = append(lstArgs, networkID)
 		}
 		if contact.Forward {
@@ -1000,15 +1003,20 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 }
 
 func (n *notificationSession) sendMSNP8ContactProperties(email string) {
-	allowed, err := n.server.store.AllowsContact(email, n.user.Email)
-	if err != nil || !allowed {
-		return
+	properties := make(map[string]string)
+	if allowed, err := n.server.store.AllowsContact(email, n.user.Email); err == nil && allowed {
+		if accountProperties, err := n.server.store.UserProperties(email); err == nil {
+			for key, value := range accountProperties {
+				properties[key] = value
+			}
+		}
 	}
-	properties, err := n.server.store.UserProperties(email)
-	if err != nil {
-		return
+	if cachedProperties, err := n.server.store.ContactProperties(n.user.Email, email); err == nil {
+		for key, value := range cachedProperties {
+			properties[key] = value
+		}
 	}
-	for _, key := range []string{"PHH", "PHM", "PHW", "MOB"} {
+	for _, key := range []string{"PHH", "PHM", "PHW", "MOB", "WWE", "HSB", "MNI"} {
 		if value := properties[key]; value != "" {
 			n.send("BPR", key, value)
 		}

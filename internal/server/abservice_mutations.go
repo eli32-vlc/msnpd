@@ -2,8 +2,12 @@ package server
 
 import (
 	"errors"
+	"strconv"
 	"strings"
+	"time"
 )
+
+var errDynamicItemMissing = errors.New("DynamicItemDoesNotExist")
 
 func xmlPath(node *xmlNode, names ...string) *xmlNode {
 	current := node
@@ -93,14 +97,16 @@ func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, 
 	return nil
 }
 
-func renderABMetadata(out *strings.Builder, user *User, watermark string) {
+func renderABMetadata(out *strings.Builder, user *User, watermark, dynamicWatermark string) {
 	out.WriteString(`<ab><abId>` + zeroABID + `</abId><abInfo><name>My Address Book</name><ownerPuid>0</ownerPuid><OwnerCID>`)
 	out.WriteString(deterministicCID(user.Email))
 	out.WriteString(`</OwnerCID><ownerEmail>`)
 	out.WriteString(xmlEscape(user.Email))
 	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot></abInfo><lastChange>`)
 	out.WriteString(watermark)
-	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+	out.WriteString(`</lastChange><DynamicItemLastChanged>`)
+	out.WriteString(dynamicWatermark)
+	out.WriteString(`</DynamicItemLastChanged><RecentActivityItemLastChanged>0001-01-01T00:00:00</RecentActivityItemLastChanged><createDate>`)
 	out.WriteString(watermark)
 	out.WriteString(`</createDate><propertiesChanged /></ab>`)
 }
@@ -116,8 +122,13 @@ func (s *Server) handleABFind(user *User, info soapRequestInfo) (string, error) 
 	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
+	_, dynamicLastChanged, err := s.store.DynamicItems(user.Email, 0, false)
+	if err != nil {
+		return "", err
+	}
+	dynamicWatermark := soapTimeFromMilli(dynamicLastChanged)
 	out.WriteString(`<ABFindResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindResult>`)
-	renderABMetadata(&out, user, scope.watermark)
+	renderABMetadata(&out, user, scope.watermark, dynamicWatermark)
 	out.WriteString(`</ABFindResult></ABFindResponse>`)
 	finishSOAP(&out)
 	return out.String(), nil
@@ -876,6 +887,118 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 	return renderSOAPActionResponse(s.cfg.PublicHost, action, ""), nil
 }
 
+func (s *Server) handleDynamicItemMutation(user *User, info soapRequestInfo, add bool) (string, error) {
+	if info.abID != "" && !strings.EqualFold(info.abID, zeroABID) {
+		return "", errors.New("address book does not exist")
+	}
+	dynamicItems := xmlChildren(xmlChild(info.actionXML, "dynamicItems"), "DynamicItem")
+	if len(dynamicItems) == 0 || len(dynamicItems) > 32 {
+		return "", errors.New("invalid dynamic items")
+	}
+	type parsedDynamicItem struct {
+		changes       string
+		notifications string
+	}
+	items := make([]parsedDynamicItem, 0, len(dynamicItems))
+	for _, itemXML := range dynamicItems {
+		itemType := xmlText(xmlChild(itemXML, "Type"))
+		passportName := NormalizeEmail(xmlText(xmlChild(itemXML, "PassportName")))
+		if itemType != "Passport" || !strings.EqualFold(passportName, user.Email) {
+			return "", errors.New("invalid dynamic item")
+		}
+		notifications := serializeXMLNode(xmlChild(itemXML, "Notifications"))
+		changes := xmlText(xmlChild(itemXML, "Changes"))
+		if changes == "" && notifications != "" {
+			changes = "Notifications"
+		}
+		if len(changes) > 128 || len(notifications) > 32*1024 {
+			return "", errors.New("dynamic item is too large")
+		}
+		exists, err := s.store.DynamicItemExists(user.Email, itemType, passportName)
+		if err != nil {
+			return "", err
+		}
+		if !add && !exists {
+			return "", errDynamicItemMissing
+		}
+		items = append(items, parsedDynamicItem{changes: changes, notifications: notifications})
+	}
+	for _, item := range items {
+		if err := s.store.SaveDynamicItem(user.Email, "Passport", user.Email, item.changes, item.notifications); err != nil {
+			return "", err
+		}
+	}
+	action := "UpdateDynamicItem"
+	if add {
+		action = "AddDynamicItem"
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, action, ""), nil
+}
+
+func (s *Server) handleFindFriendsInCommon(user *User, info soapRequestInfo) (string, error) {
+	targetAB := xmlChild(info.actionXML, "targetAB")
+	if targetAB == nil {
+		return "", errors.New("missing target address book")
+	}
+	cid := xmlText(xmlChild(targetAB, "Cid"))
+	if cid == "" {
+		cid = xmlText(xmlChild(targetAB, "CID"))
+	}
+	if cid == "" || cid == deterministicCID(user.Email) {
+		return "", errors.New("invalid target contact")
+	}
+	maxResults, err := strconv.Atoi(xmlText(xmlChild(info.actionXML, "maxResults")))
+	if err != nil || maxResults < 1 || maxResults > 100 {
+		return "", errors.New("invalid result limit")
+	}
+	target, err := s.store.UserByCID(cid)
+	if err != nil {
+		return "", err
+	}
+	var matched []Contact
+	allowed, allowErr := s.store.AllowsContact(target.Email, user.Email)
+	if allowErr == nil && allowed {
+		ownContacts, err := s.store.Contacts(user.Email, "FL")
+		if err != nil {
+			return "", err
+		}
+		targetContacts, err := s.store.Contacts(target.Email, "FL")
+		if err != nil {
+			return "", err
+		}
+		targetSet := make(map[string]bool, len(targetContacts))
+		for _, contact := range targetContacts {
+			targetSet[NormalizeEmail(contact.Email)] = true
+		}
+		for _, contact := range ownContacts {
+			email := NormalizeEmail(contact.Email)
+			if email == NormalizeEmail(target.Email) || !targetSet[email] {
+				continue
+			}
+			if _, err := s.store.GetUser(email); err != nil {
+				continue
+			}
+			matched = append(matched, contact)
+			if len(matched) == maxResults {
+				break
+			}
+		}
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<FindFriendsInCommonResponse xmlns="http://www.msn.com/webservices/AddressBook"><FindFriendsInCommonResult><MatchedList>`)
+	for _, contact := range matched {
+		renderABContact(&out, user.Email, contact, nil, nil)
+	}
+	out.WriteString(`</MatchedList><UnmatchedList /><MatchedCount>`)
+	out.WriteString(strconv.Itoa(len(matched)))
+	out.WriteString(`</MatchedCount><UnmatchedCount>0</UnmatchedCount><TargetContact>`)
+	renderABContact(&out, user.Email, Contact{Email: target.Email, DisplayName: target.DisplayName, Forward: true, UpdatedAt: time.Now().UnixMilli()}, nil, nil)
+	out.WriteString(`</TargetContact></FindFriendsInCommonResult></FindFriendsInCommonResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
 func mutationFaultMessage(err error) string {
 	switch {
 	case errors.Is(err, ErrContactMissing):
@@ -890,6 +1013,8 @@ func mutationFaultMessage(err error) string {
 		return "Group name too long"
 	case errors.Is(err, ErrConflictingLists):
 		return "Contact is in a conflicting list"
+	case errors.Is(err, errDynamicItemMissing):
+		return "DynamicItemDoesNotExist"
 	default:
 		return "SOAP mutation failed"
 	}

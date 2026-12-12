@@ -1,6 +1,6 @@
 # msnpd
 
-`msnpd` is a Go server emulator for MSN Messenger. It implements the legacy MSNP wire protocol with SQLite-backed accounts and contact lists. The repository also includes `msnp-capture`, a TCP proxy that records MSNP traffic for protocol analysis.
+`msnpd` is a Go server emulator for MSN Messenger. It implements the legacy MSNP wire protocol with SQLite-backed accounts and contact lists. The repository also includes `msnp-capture`, a proxy that records MSNP and plain HTTP service traffic for protocol analysis.
 
 ## Current support
 
@@ -11,17 +11,17 @@
 | MSNP6 | Challenge-response authentication command support |
 | MSNP7 | Contact groups and group-aware list synchronization |
 | MSNP8/MSNP9 | Passport1.4/TWN login, client capabilities, and display objects |
-| MSNP10 | Migrated GUID address-book sync, `ADC`/`REM` contact and group operations, `SBP`, and friendly-name properties |
+| MSNP10 | Migrated GUID address-book sync, `ADC`/`REM` contact and group operations, persistent `SBP` contact properties, MNI mobile-network synchronization, and friendly-name properties |
 | MSNP11 | Advanced challenge responses, `UUX`/`UBX` presence XML, `GCF`, and telephone contacts |
 | MSNP12 | Network IDs in synchronized contacts, `LKP`, and switchboard capabilities |
-| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, SOAP address-book synchronization/mutations, rich contact profiles, Pending List state, and OimWS offline-message storage |
-| MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and local `FQY` responses |
+| MSNP13 | Notification-layer policy frames, reworked referrals, `ADL`/`RML`, `UUN`/`UBN` relay, SOAP address-book synchronization/mutations, dynamic-item synchronization/mutations, mutual-contact discovery, rich contact profiles, Pending List state, and OimWS offline-message storage |
+| MSNP14 | Network-ID presence frames, extended referrals, MSNP14 challenge keys, and multi-domain/multi-contact local `FQY` responses |
 | MSNP15 | SSO/RST proof-key authentication, MSNP15 challenge keys, OimWS `Store2`, SchematizedStore roaming profiles/user tiles, and Windows Live Messenger 8.1 version responses |
 | MSNP16 | MPOP endpoint login, endpoint-aware presence XML and switchboards, extended capabilities, endpoint-targeted `UUN`, `VAS`, HTTP Gateway transport with `WEB` authentication, and Windows Live Messenger 8.5 version responses |
 | MSNP17 | MSNP16-compatible fallback negotiation, MPOP behavior, and presence framing |
 | MSNP18 | Network-ID-prefixed presence identities, asynchronous initial presence, MSNP18 challenge key, WLM 2009 version responses, SOAP 1.2 `RST2` authentication, paged address-book bootstrap, circle creation/invitation/roster synchronization, signed CircleTickets with circle memberships, circle `NFY` roster/property bootstrap and presence, circle property mutation and messaging, and offline-message storage, notification, retrieval, read state, and deletion |
 | MSNP19/MSNP20 | MSNP18-compatible fallback negotiation and behavior |
-| MSNP21 | WLM 2011 version negotiation, transfer-count cookies, challenge login, `PUT` user presence/publications, endpoint signout, `NFY` user presence, direct endpoint-targeted and multiparty `SDG` messaging, pre-MSNP21 switchboard interoperability for text/typing/nudges/winks/custom emoticons, P2P signal/data bridge relay, endpoint message synchronization, temporary-group invitations/rosters, and text offline-message storage |
+| MSNP21 | WLM 2011 version negotiation, transfer-count cookies, challenge login, `PUT` user presence/publications, endpoint signout, `NFY` user presence, direct endpoint-targeted and multiparty `SDG` messaging, pre-MSNP21 switchboard interoperability for text/typing/nudges/winks/custom emoticons, P2P/TURN signal/data bridge relay, endpoint message synchronization, temporary-group invitations/rosters, and text offline-message storage |
 | Accounts | SQLite storage, legacy salted MD5 authentication, web registration, and password management |
 | Contacts | FL, AL, BL, RL, and PL synchronization |
 | Presence | Online states, initial presence, login and logout notifications |
@@ -71,13 +71,21 @@ The generated configuration binds these services to loopback. Edit `config.yaml`
 
 Point the client or a client redirector at `127.0.0.1:18630`. Each protocol frame is appended to `capture.jsonl` with its direction, command line, payload length, and printable payload text. Captures can contain credentials, display names, and messages, so the output file is created with owner-only permissions.
 
+HTTP service traffic can be captured separately in reverse-proxy mode:
+
+```sh
+./msnp-capture -mode http -listen 127.0.0.1:8080 -upstream 127.0.0.1:1866 -out http-capture.jsonl
+```
+
+HTTP mode records request and response headers and bodies up to 1 MiB per message. It captures plain HTTP transport only; TLS interception requires a separately trusted certificate and is not implemented.
+
 ## Test
 
 ```sh
 go test ./...
 ```
 
-The integration tests start all server components, log in users across MSNP2 through MSNP21, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST/RST2, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, federated-contact queries, SOAP address-book bootstrap, delta synchronization, tombstone, and mutation responses, membership synchronization, delta, and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, MSNP18 presence identity framing, signed CircleTicket authentication, circle creation/invitation/acceptance, circle SOAP and `NFY` rosters, circle presence/property updates, circle messaging and exit notifications, OimWS lock-key offline-message storage and RSI retrieval/read-state/deletion, MSNP21 user publications/presence, direct endpoint-targeted P2P, multiparty, legacy-switchboard interoperability, and offline `SDG` messaging, temporary-group invitation/roster/leave flows, open endpoint-aware switchboard sessions, HTTP Gateway notification/switchboard transport with legacy and `WEB` login, MsgrConfig SOAP/query responses, SchematizedStore profile/document/tile/relationship flows, modern SOAP contact connection management, account registration/password management, browser service authentication, legacy service commands, MSNP10-12 migrated GUID synchronization, rich legacy/MSNP21 message conversion, and relay messages.
+The integration tests start all server components, log in users across MSNP2 through MSNP21, synchronize contacts and groups, verify legacy and advanced challenge responses, user properties, Passport1.4, SOAP RST/RST2, and SSO proof-key authentication, capabilities, display objects, presence XML, telephone contacts, network IDs, membership-list payloads, multi-target federated-contact queries, SOAP address-book bootstrap, delta synchronization, independent dynamic-item synchronization, tombstone, and mutation responses, membership synchronization, delta, and mutation responses, notification relay, MPOP endpoint data, endpoint-targeted notifications, spam votes, MSNP18 presence identity framing, signed CircleTicket authentication, circle creation/invitation/acceptance, circle SOAP and `NFY` rosters, circle presence/property updates, circle messaging and exit notifications, OimWS lock-key offline-message storage and RSI retrieval/read-state/deletion, MSNP21 user publications/presence, direct endpoint-targeted P2P, multiparty, legacy-switchboard interoperability, and offline `SDG` messaging, temporary-group invitation/roster/leave flows, open endpoint-aware switchboard sessions, HTTP Gateway notification/switchboard transport with legacy and `WEB` login, MsgrConfig SOAP/query responses, SchematizedStore profile/document/tile/relationship flows, modern SOAP contact connection management, account registration/password management, browser service authentication, legacy service commands, MSNP10-12 migrated GUID synchronization, rich legacy/MSNP21 message conversion, persistent contact properties, dynamic items, mutual-contact discovery, and relay messages.
 
 ## Security
 

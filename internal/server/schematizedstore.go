@@ -231,7 +231,11 @@ func (s *Server) renderStorageGetProfile(r *http.Request, ns string, user *User,
 		out.WriteString(`<DocumentStream><DocumentStreamName>UserTileSmall</DocumentStreamName><MimeType>image/png</MimeType><DataSize>` + intString(len(tile.SmallData)) + `</DataSize><PreAuthURL>` + xmlEscape(base+"/storage/usertile/"+cid+"/small") + `</PreAuthURL><DocumentStreamType>Named</DocumentStreamType></DocumentStream></DocumentStreams></Photo>`)
 	}
 	out.WriteString(`<PersonalStatus>` + xmlEscape(profile.PersonalStatus) + `</PersonalStatus><PersonalStatusLastModified>` + storageTime(profile.PersonalStatusModified) + `</PersonalStatusLastModified><DisplayName>` + xmlEscape(user.DisplayName) + `</DisplayName><DisplayNameLastModified>` + storageTime(profile.DisplayNameModified) + `</DisplayNameLastModified>`)
-	out.WriteString(`<StaticUserTilePublicURL>` + xmlEscape(staticURL) + `</StaticUserTilePublicURL></ExpressionProfile></GetProfileResult></GetProfileResponse>`)
+	publicStaticURL := ""
+	if tile != nil && linkedTile {
+		publicStaticURL = staticURL
+	}
+	out.WriteString(`<StaticUserTilePublicURL>` + xmlEscape(publicStaticURL) + `</StaticUserTilePublicURL></ExpressionProfile></GetProfileResult></GetProfileResponse>`)
 	return out.String(), nil
 }
 
