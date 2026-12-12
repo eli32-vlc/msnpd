@@ -274,6 +274,10 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	selfMessage := NormalizeEmail(recipient.Email) == NormalizeEmail(n.user.Email)
+	if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") && !selfMessage {
+		n.send("201", trid)
+		return
+	}
 	if !selfMessage {
 		allowed, err := n.server.store.AllowsContact(recipient.Email, n.user.Email)
 		if err != nil || !allowed {

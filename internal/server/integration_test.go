@@ -5837,14 +5837,20 @@ func TestAddressBookSyncSignalBridgesAcrossEndpointDialects(t *testing.T) {
 	bobModernEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
 	bobLegacyEndpoint := "{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"
 	bobModern := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobModernEndpoint)
+	bobModernSecondEndpoint := "{EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE}"
+	bobModernSecond := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobModernSecondEndpoint)
 	bobLegacy := loginMSNPSSO(t, cfg, "MSNP16", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobLegacyEndpoint)
 	crossPayload := []byte("cross-account sync")
 	crossSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + modernEndpoint + "\r\nService-Channel: PD\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/ForceAbchSync\r\nContent-Length: " + fmt.Sprint(len(crossPayload)) + "\r\n\r\n" + string(crossPayload))
 	modern.sendPayload("SDG", []string{"32"}, crossSDG)
-	bobModern.expect("SDG")
+	modern.expect("201")
 	selfPayload := []byte("bob self sync")
 	selfSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:bob@example.com;epid=" + bobModernEndpoint + "\r\nService-Channel: PD\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/ForceAbchSync\r\nContent-Length: " + fmt.Sprint(len(selfPayload)) + "\r\n\r\n" + string(selfPayload))
 	bobModern.sendPayload("SDG", []string{"33"}, selfSDG)
+	bobModernFrame := bobModernSecond.expect("SDG")
+	if !bytes.HasSuffix(bobModernFrame.Payload, selfPayload) {
+		t.Fatalf("cross-account address-book sync signal reached a modern endpoint %q", bobModernFrame.Payload)
+	}
 	bobLegacyFrame := bobLegacy.expect("UBN")
 	if !bytes.Equal(bobLegacyFrame.Payload, selfPayload) {
 		t.Fatalf("cross-account address-book sync signal reached a legacy endpoint %q", bobLegacyFrame.Payload)
