@@ -565,7 +565,7 @@ func (n *notificationSession) authenticateGatewayWeb() (*User, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	profileToken, err := n.server.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainMessenger, "")
+	profileToken, err := n.server.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainWebProfile, "")
 	if err != nil {
 		return nil, "", err
 	}

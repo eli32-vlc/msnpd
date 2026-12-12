@@ -4214,9 +4214,33 @@ func TestHTTPGatewayWEBLogin(t *testing.T) {
 		t.Fatalf("unexpected WEB login response %#v", response.Args)
 	}
 	profile := alice.expect("MSG")
-	if strings.Contains(string(profile.Payload), "MSPAuth: "+token) {
+	profileText := string(profile.Payload)
+	if strings.Contains(profileText, "MSPAuth: "+token) {
 		t.Fatalf("WEB profile reused the short-lived sign-in token %q", profile.Payload)
 	}
+	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
+	if mspAuthStart < 0 {
+		t.Fatalf("WEB profile missing MSPAuth credential %q", profileText)
+	}
+	profileTokenStart := mspAuthStart + len("MSPAuth: ")
+	if len(profileText) < profileTokenStart+authTokenLength {
+		t.Fatalf("WEB profile MSPAuth credential is truncated %q", profileText)
+	}
+	profileToken := profileText[profileTokenStart : profileTokenStart+authTokenLength]
+	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, profileToken+mspAuthTicketSuffix)
+	cookieResponse.Body.Close()
+	if cookieResponse.StatusCode != http.StatusOK {
+		t.Fatalf("WEB profile MSPAuth cookie rejected by address book: %d", cookieResponse.StatusCode)
+	}
+
+	second := openGatewayTestClient(t, cfg, "NS")
+	second.send("VER", "1", "MSNP16", "CVR0")
+	second.expect("VER")
+	second.sendWithHeaders("USR", []string{"2", "WEB", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"}, map[string]string{
+		"X-MSN-Auth":         "Use-X-MSN-SslAuthToken",
+		"X-MSN-SslAuthToken": profileToken,
+	})
+	second.expect("911")
 }
 
 func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {
