@@ -3223,6 +3223,46 @@ func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, err
 	return membership, nil
 }
 
+func (s *Store) CircleMembersWithSyncTime(circleID string) ([]CircleMembership, int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
+		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
+		 WHERE m.circle_id = ? ORDER BY u.email`,
+		normalizeCircleID(circleID),
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	var memberships []CircleMembership
+	for rows.Next() {
+		var membership CircleMembership
+		var blocking int
+		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.BlockingChangedAt, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		membership.Blocking = blocking != 0
+		memberships = append(memberships, membership)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, err
+	}
+	var maxSync int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(updated_at), 0) FROM circle_memberships WHERE circle_id = ?`, normalizeCircleID(circleID)).Scan(&maxSync); err != nil {
+		return nil, 0, err
+	}
+	return memberships, maxSync, nil
+}
+
 func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 	rows, err := s.db.Query(
 		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.blocking_changed_at, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at

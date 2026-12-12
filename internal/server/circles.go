@@ -696,11 +696,7 @@ func (s *Server) renderCircleABFindContactsPaged(user *User, circleID string, in
 	if err != nil {
 		return "", err
 	}
-	members, err := s.store.CircleMembers(circleID)
-	if err != nil {
-		return "", err
-	}
-	watermarkMS, err := s.store.CircleMaxMembershipSyncTime(circleID)
+	members, watermarkMS, err := s.store.CircleMembersWithSyncTime(circleID)
 	if err != nil {
 		return "", err
 	}
