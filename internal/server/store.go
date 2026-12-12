@@ -1429,20 +1429,18 @@ func (s *Store) SetSharingNamespaceRole(namespaceID, actorEmail, targetEmail, ro
 	if err := s.requireSharingNamespaceAdmin(tx, namespaceID, actorEmail); err != nil {
 		return err
 	}
-	if role != "Admin" {
-		var currentRole, currentState string
-		err := tx.QueryRow(`SELECT role, state FROM sharing_namespace_roles WHERE namespace_id = ? AND user_id = ?`, namespaceID, target.ID).Scan(&currentRole, &currentState)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var currentRole, currentState string
+	currentErr := tx.QueryRow(`SELECT role, state FROM sharing_namespace_roles WHERE namespace_id = ? AND user_id = ?`, namespaceID, target.ID).Scan(&currentRole, &currentState)
+	if currentErr != nil && !errors.Is(currentErr, sql.ErrNoRows) {
+		return currentErr
+	}
+	if currentErr == nil && currentRole == "Admin" && currentState == "Accepted" && (role != "Admin" || state != "Accepted") {
+		var admins int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles WHERE namespace_id = ? AND role = 'Admin' AND state = 'Accepted' AND user_id != ?`, namespaceID, target.ID).Scan(&admins); err != nil {
 			return err
 		}
-		if err == nil && currentRole == "Admin" && currentState == "Accepted" {
-			var admins int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM sharing_namespace_roles WHERE namespace_id = ? AND role = 'Admin' AND state = 'Accepted' AND user_id != ?`, namespaceID, target.ID).Scan(&admins); err != nil {
-				return err
-			}
-			if admins == 0 {
-				return ErrNamespaceLastAdmin
-			}
+		if admins == 0 {
+			return ErrNamespaceLastAdmin
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO sharing_namespace_roles (namespace_id, user_id, role, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(namespace_id, user_id) DO UPDATE SET role = excluded.role, state = excluded.state, updated_at = excluded.updated_at`, namespaceID, target.ID, role, state, time.Now().UnixMilli(), time.Now().UnixMilli()); err != nil {
