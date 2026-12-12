@@ -299,9 +299,6 @@ func (s *Server) syncStorageProfilePresence(email string, displayName, personalS
 		s.hub.broadcastUUX(email)
 	}
 	if displayName != nil {
-		if current, err := s.store.GetUser(email); err == nil {
-			s.hub.updateUserIdentity(email, current.DisplayName, current.Revision)
-		}
 		s.hub.broadcastPresence(email)
 	}
 }
