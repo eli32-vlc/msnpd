@@ -22,15 +22,16 @@ const zeroABID = "00000000-0000-0000-0000-000000000000"
 const authTokenLength = authTokenBytes * 2
 
 type soapRequestInfo struct {
-	action            string
-	actionXML         *xmlNode
-	ticketToken       string
-	abID              string
-	extendedContent   string
-	deltasOnly        bool
-	lastChange        string
-	filterDeltasOnly  bool
-	filterLastChanged string
+	action                string
+	actionXML             *xmlNode
+	ticketToken           string
+	abID                  string
+	extendedContent       string
+	deltasOnly            bool
+	lastChange            string
+	filterDeltasOnly      bool
+	filterLastChanged     string
+	dynamicItemLastChange string
 }
 
 type xmlNode struct {
@@ -38,6 +39,53 @@ type xmlNode struct {
 	text     strings.Builder
 	attrs    map[string]string
 	children []*xmlNode
+}
+
+func serializeXMLNode(node *xmlNode) string {
+	if node == nil {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString("<" + node.name)
+	if len(node.attrs) != 0 {
+		keys := make([]string, 0, len(node.attrs))
+		for key := range node.attrs {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			out.WriteString(" " + key + `="` + xmlEscape(node.attrs[key]) + `"`)
+		}
+	}
+	out.WriteString(">")
+	text := xmlText(node)
+	if text != "" {
+		out.WriteString(xmlEscape(text))
+	}
+	for _, child := range node.children {
+		out.WriteString(serializeXMLNode(child))
+	}
+	out.WriteString("</" + node.name + ">")
+	return out.String()
+}
+
+func renderDynamicItems(out *strings.Builder, items []DynamicItem) {
+	if len(items) == 0 {
+		return
+	}
+	out.WriteString(`<DynamicItems>`)
+	for _, item := range items {
+		out.WriteString(`<DynamicItem xsi:type="PassportDynamicItem"><Type>`)
+		out.WriteString(xmlEscape(item.Type))
+		out.WriteString(`</Type><PassportName>`)
+		out.WriteString(xmlEscape(item.PassportName))
+		out.WriteString(`</PassportName>`)
+		out.WriteString(item.NotificationsXML)
+		out.WriteString(`<Changes>`)
+		out.WriteString(xmlEscape(item.Changes))
+		out.WriteString(`</Changes></DynamicItem>`)
+	}
+	out.WriteString(`</DynamicItems>`)
 }
 
 func parseXMLTree(data []byte) (*xmlNode, error) {
@@ -161,6 +209,7 @@ func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
 	filterDeltas := strings.ToLower(xmlText(xmlChild(filterOptions, "DeltasOnly")))
 	info.filterDeltasOnly = filterDeltas == "true" || filterDeltas == "1"
 	info.filterLastChanged = xmlText(xmlChild(filterOptions, "LastChanged"))
+	info.dynamicItemLastChange = xmlText(xmlFind(actionXML, "dynamicItemLastChange"))
 	return info, nil
 }
 
@@ -263,6 +312,12 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleABAdd(user, info)
 		case "DeleteContact":
 			response, err = s.handleDeleteContact(user, info)
+		case "AddDynamicItem":
+			response, err = s.handleDynamicItemMutation(user, info, true)
+		case "UpdateDynamicItem":
+			response, err = s.handleDynamicItemMutation(user, info, false)
+		case "FindFriendsInCommon":
+			response, err = s.handleFindFriendsInCommon(user, info)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":
@@ -512,13 +567,38 @@ func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, erro
 		mpop = "1"
 	}
 	renderABMeContact(&out, user, scope.watermark, meFragments, mpop)
-	out.WriteString(`</contacts><ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
+	out.WriteString(`</contacts>`)
+	dynamicSinceMS := int64(0)
+	dynamicDelta := false
+	if parsed, ok := parseSOAPDateTime(info.dynamicItemLastChange); ok && !parsed.IsZero() && parsed.Year() != 1 {
+		dynamicSinceMS = parsed.UnixMilli()
+		dynamicDelta = true
+	}
+	dynamicItems, dynamicLastChanged, err := s.store.DynamicItems(user.Email, dynamicSinceMS, dynamicDelta)
+	if err != nil {
+		return "", err
+	}
+	renderDynamicItems(&out, dynamicItems)
+	dynamicChangeText := "0001-01-01T00:00:00"
+	if dynamicLastChanged != 0 {
+		dynamicChangeText = soapTimeFromMilli(dynamicLastChanged)
+	}
+	ticket, err := s.signedCircleTicket(user.Email)
+	if err != nil {
+		return "", err
+	}
+	out.WriteString(`<CircleResult><CircleTicket>`)
+	out.WriteString(xmlEscape(ticket))
+	out.WriteString(`</CircleTicket></CircleResult>`)
+	out.WriteString(`<ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
 	out.WriteString(deterministicCID(user.Email))
 	out.WriteString(`</OwnerCID><ownerEmail>`)
 	out.WriteString(xmlEscape(user.Email))
 	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
 	out.WriteString(scope.watermark)
-	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+	out.WriteString(`</lastChange><DynamicItemLastChanged>`)
+	out.WriteString(dynamicChangeText)
+	out.WriteString(`</DynamicItemLastChanged><RecentActivityItemLastChanged>0001-01-01T00:00:00</RecentActivityItemLastChanged><createDate>`)
 	out.WriteString(scope.watermark)
 	out.WriteString(`</createDate><propertiesChanged /></ab></ABFindAllResult></ABFindAllResponse>`)
 	finishSOAP(&out)
@@ -606,6 +686,14 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 	}
 	renderABMeContact(&out, user, scope.watermark, meFragments, mpop)
 	out.WriteString(`</Contacts>`)
+	_, dynamicLastChanged, err := s.store.DynamicItems(user.Email, 0, false)
+	if err != nil {
+		return "", err
+	}
+	dynamicChangeText := "0001-01-01T00:00:00"
+	if dynamicLastChanged != 0 {
+		dynamicChangeText = soapTimeFromMilli(dynamicLastChanged)
+	}
 	if includeCircleResult {
 		ticket, err := s.signedCircleTicket(user.Email)
 		if err != nil {
@@ -632,7 +720,9 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 		out.WriteString(xmlEscape(user.Email))
 		out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><AccountTierLastChanged>0001-01-01T00:00:00</AccountTierLastChanged><ProfileVersion>0</ProfileVersion><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
 		out.WriteString(scope.watermark)
-		out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+		out.WriteString(`</lastChange><DynamicItemLastChanged>`)
+		out.WriteString(dynamicChangeText)
+		out.WriteString(`</DynamicItemLastChanged><RecentActivityItemLastChanged>0001-01-01T00:00:00</RecentActivityItemLastChanged><createDate>`)
 		out.WriteString(scope.watermark)
 		out.WriteString(`</createDate><propertiesChanged /></Ab>`)
 	}

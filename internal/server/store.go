@@ -66,6 +66,12 @@ type ContactProfileFragment struct {
 	UpdatedAt int64
 }
 
+type ContactProperty struct {
+	Key       string
+	Value     string
+	UpdatedAt int64
+}
+
 type ContactProfileFragmentUpdate struct {
 	Tag      string
 	Fragment string
@@ -82,6 +88,14 @@ type OfflineMessage struct {
 	Sequence       int
 	SentAt         time.Time
 	Read           bool
+}
+
+type DynamicItem struct {
+	Type             string
+	PassportName     string
+	Changes          string
+	NotificationsXML string
+	UpdatedAt        int64
 }
 
 type StorageProfile struct {
@@ -312,6 +326,23 @@ func (s *Store) migrate() error {
 			relationship_name TEXT NOT NULL,
 			created_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, source_id, target_id, relationship_name)
+		)`,
+		`CREATE TABLE IF NOT EXISTS contact_properties (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			contact_email TEXT NOT NULL COLLATE NOCASE,
+			key TEXT NOT NULL,
+			value TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, contact_email, key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS dynamic_items (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			item_type TEXT NOT NULL,
+			passport_name TEXT NOT NULL COLLATE NOCASE,
+			changes TEXT NOT NULL DEFAULT '',
+			notifications_xml TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, item_type, passport_name)
 		)`,
 		`CREATE TABLE IF NOT EXISTS pending_memberships (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1008,6 +1039,103 @@ func (s *Store) UpdateStorageProfile(email string, displayName, personalStatus *
 		}
 	}
 	return tx.Commit()
+}
+
+func (s *Store) SetContactProperty(ownerEmail, contactEmail, key, value string) error {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return err
+	}
+	contactEmail = NormalizeEmail(contactEmail)
+	key = strings.ToUpper(key)
+	if value == "" {
+		_, err = s.db.Exec(`DELETE FROM contact_properties WHERE user_id = ? AND contact_email = ? AND key = ?`, owner.ID, contactEmail, key)
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO contact_properties (user_id, contact_email, key, value, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, contact_email, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`, owner.ID, contactEmail, key, value, time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) ContactProperties(ownerEmail, contactEmail string) (map[string]string, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT key, value FROM contact_properties WHERE user_id = ? AND contact_email = ? ORDER BY key`, owner.ID, NormalizeEmail(contactEmail))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	properties := make(map[string]string)
+	for rows.Next() {
+		var key, value string
+		if err := rows.Scan(&key, &value); err != nil {
+			return nil, err
+		}
+		properties[key] = value
+	}
+	return properties, rows.Err()
+}
+
+func (s *Store) SaveDynamicItem(email, itemType, passportName, changes, notificationsXML string) error {
+	email = NormalizeEmail(email)
+	passportName = NormalizeEmail(passportName)
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO dynamic_items (user_id, item_type, passport_name, changes, notifications_xml, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id, item_type, passport_name) DO UPDATE SET changes = excluded.changes, notifications_xml = excluded.notifications_xml, updated_at = excluded.updated_at`, u.ID, itemType, passportName, changes, notificationsXML, s.nextSyncTime())
+	return err
+}
+
+func (s *Store) DynamicItemExists(email, itemType, passportName string) (bool, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return false, err
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM dynamic_items WHERE user_id = ? AND item_type = ? AND passport_name = ?`, u.ID, itemType, NormalizeEmail(passportName)).Scan(&count); err != nil {
+		return false, err
+	}
+	return count != 0, nil
+}
+
+func (s *Store) DynamicItems(email string, since int64, delta bool) ([]DynamicItem, int64, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return nil, 0, err
+	}
+	query := `SELECT item_type, passport_name, changes, notifications_xml, updated_at FROM dynamic_items WHERE user_id = ?`
+	args := []any{u.ID}
+	if delta {
+		query += ` AND updated_at > ?`
+		args = append(args, since)
+	}
+	query += ` ORDER BY item_type, passport_name`
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var items []DynamicItem
+	var latest int64
+	for rows.Next() {
+		var item DynamicItem
+		if err := rows.Scan(&item.Type, &item.PassportName, &item.Changes, &item.NotificationsXML, &item.UpdatedAt); err != nil {
+			return nil, 0, err
+		}
+		if item.UpdatedAt > latest {
+			latest = item.UpdatedAt
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(updated_at), 0) FROM dynamic_items WHERE user_id = ?`, u.ID).Scan(&latest); err != nil {
+		return nil, 0, err
+	}
+	return items, latest, nil
 }
 
 func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byte, dynamicMimeType string, dynamicData []byte) error {
@@ -2671,6 +2799,33 @@ func (s *Store) ResetCircleMembership(circleID, email string) error {
 		return ErrCircleMemberMissing
 	}
 	return nil
+}
+
+func (s *Store) UserByCID(cid string) (*User, error) {
+	rows, err := s.db.Query(`SELECT email FROM users`)
+	if err != nil {
+		return nil, err
+	}
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		emails = append(emails, email)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	for _, email := range emails {
+		if deterministicCID(email) == cid {
+			return s.GetUser(email)
+		}
+	}
+	return nil, ErrUserNotFound
 }
 
 func (s *Store) UserByUUID(uuid string) (*User, error) {

@@ -1,15 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -18,12 +24,13 @@ import (
 )
 
 type event struct {
-	Time          string `json:"time"`
-	Direction     string `json:"direction"`
-	Line          string `json:"line"`
-	PayloadLength int    `json:"payload_length,omitempty"`
-	PayloadText   string `json:"payload_text,omitempty"`
-	PayloadBase64 string `json:"payload_base64,omitempty"`
+	Time          string            `json:"time"`
+	Direction     string            `json:"direction"`
+	Line          string            `json:"line"`
+	Headers       map[string]string `json:"headers,omitempty"`
+	PayloadLength int               `json:"payload_length,omitempty"`
+	PayloadText   string            `json:"payload_text,omitempty"`
+	PayloadBase64 string            `json:"payload_base64,omitempty"`
 }
 
 type logger struct {
@@ -59,6 +66,33 @@ func (l *logger) write(direction string, frame capture.Frame) error {
 	return nil
 }
 
+func (l *logger) writeRaw(direction, line string, headers map[string]string, payload []byte) error {
+	e := event{
+		Time:          time.Now().UTC().Format(time.RFC3339Nano),
+		Direction:     direction,
+		Line:          line,
+		Headers:       headers,
+		PayloadLength: len(payload),
+	}
+	if len(payload) != 0 {
+		if text, ok := capture.PrintablePayload(payload); ok {
+			e.PayloadText = text
+		} else {
+			e.PayloadBase64 = base64.StdEncoding.EncodeToString(payload)
+		}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.enc.Encode(e); err != nil {
+		if !l.failed {
+			fmt.Fprintf(l.errOut, "capture write failed: %v\n", err)
+			l.failed = true
+		}
+		return err
+	}
+	return nil
+}
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "msnp-capture:", err)
@@ -70,6 +104,7 @@ func run() error {
 	listenAddr := flag.String("listen", "127.0.0.1:18630", "listen address")
 	upstreamAddr := flag.String("upstream", "127.0.0.1:1863", "upstream server address")
 	outPath := flag.String("out", "capture.jsonl", "capture output path")
+	mode := flag.String("mode", "msnp", "capture mode: msnp or http")
 	flag.Parse()
 
 	out, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -85,6 +120,16 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	lc := net.ListenConfig{}
+	if *mode == "http" {
+		ln, err := lc.Listen(ctx, "tcp", *listenAddr)
+		if err != nil {
+			return err
+		}
+		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath)
+	}
+	if *mode != "msnp" {
+		return fmt.Errorf("unsupported mode %q", *mode)
+	}
 	ln, err := lc.Listen(ctx, "tcp", *listenAddr)
 	if err != nil {
 		return err
@@ -146,4 +191,93 @@ func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{
 			return
 		}
 	}
+}
+
+func captureHeader(values http.Header) map[string]string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(values))
+	for key, headerValues := range values {
+		out[key] = strings.Join(headerValues, ", ")
+	}
+	return out
+}
+
+func readCapturedBody(body io.ReadCloser, limit int64) ([]byte, error) {
+	if body == nil {
+		return nil, nil
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("captured HTTP body exceeds %d bytes", limit)
+	}
+	return data, nil
+}
+
+type captureRoundTripper struct {
+	base http.RoundTripper
+	log  *logger
+}
+
+func (t *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	requestBody, err := readCapturedBody(req.Body, 1024*1024)
+	if err != nil {
+		return nil, err
+	}
+	if requestBody != nil {
+		req.Body = io.NopCloser(bytes.NewReader(requestBody))
+	}
+	if err := t.log.writeRaw("client-to-server", req.Method+" "+req.URL.RequestURI()+" "+req.Proto, captureHeader(req.Header), requestBody); err != nil {
+		return nil, err
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	responseBody, err := readCapturedBody(resp.Body, 1024*1024)
+	if err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(responseBody))
+	if err := t.log.writeRaw("server-to-client", resp.Proto+" "+resp.Status, captureHeader(resp.Header), responseBody); err != nil {
+		resp.Body.Close()
+		return nil, err
+	}
+	return resp, nil
+}
+
+func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string, log *logger, outPath string) error {
+	if !strings.Contains(upstreamAddr, "://") {
+		upstreamAddr = "http://" + upstreamAddr
+	}
+	target, err := url.Parse(upstreamAddr)
+	if err != nil || target.Host == "" {
+		return fmt.Errorf("invalid HTTP upstream %q", upstreamAddr)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	originalDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		originalDirector(req)
+		req.Host = target.Host
+	}
+	proxy.Transport = &captureRoundTripper{base: http.DefaultTransport, log: log}
+	server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+	fmt.Printf("capturing HTTP %s -> %s into %s\n", ln.Addr().String(), target.String(), outPath)
+	err = server.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
 }

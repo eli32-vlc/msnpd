@@ -678,6 +678,9 @@ func (h *hub) broadcastProperty(changedEmail, key, value string, revision int) {
 			continue
 		}
 		args := []string{fmt.Sprint(revision), NormalizeEmail(changedEmail), key}
+		if viewer.dialect >= 10 {
+			args = args[1:]
+		}
 		if value != "" {
 			args = append(args, value)
 		}

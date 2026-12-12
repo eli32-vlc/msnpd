@@ -119,6 +119,28 @@ func (n *notificationSession) handleSBP(trid string, args []string) {
 			n.send("216", trid)
 			return
 		}
+	} else {
+		switch key {
+		case "PHM":
+			if len(value) > 95 {
+				n.send("715", trid)
+				return
+			}
+		case "MOB", "WWE", "HSB":
+			if value != "" && value != "Y" && value != "N" {
+				n.send("715", trid)
+				return
+			}
+		case "MNI":
+			if value != "" && !ValidEmail(NormalizeEmail(value)) {
+				n.send("715", trid)
+				return
+			}
+		}
+		if err := n.server.store.SetContactProperty(n.user.Email, contactEmail, key, value); err != nil {
+			n.send("216", trid)
+			return
+		}
 	}
 	response := append([]string{trid}, args...)
 	n.send("SBP", response...)
