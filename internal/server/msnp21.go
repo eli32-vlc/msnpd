@@ -156,26 +156,39 @@ func (h *hub) sendMSNP21UserPresence(viewer *notificationSession, changedUser *U
 	viewer.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body))
 }
 
-func parseMSNP21UserAddress(value string) (string, bool) {
+func parseMSNP21UserEndpointAddress(value string) (email, endpoint string, ok bool) {
 	value = strings.TrimSpace(value)
 	if !strings.HasPrefix(strings.ToLower(value), "1:") {
-		return "", false
+		return "", "", false
 	}
 	address := value[2:]
-	email, parameters, _ := strings.Cut(address, ";")
-	email = NormalizeEmail(email)
+	emailPart, parameters, _ := strings.Cut(address, ";")
+	email = NormalizeEmail(emailPart)
 	if !ValidEmail(email) {
-		return "", false
+		return "", "", false
 	}
 	if parameters != "" {
 		for _, parameter := range strings.Split(parameters, ";") {
-			key, _, _ := strings.Cut(parameter, "=")
-			if strings.EqualFold(strings.TrimSpace(key), "via") {
-				return "", false
+			key, val, found := strings.Cut(parameter, "=")
+			key = strings.TrimSpace(key)
+			if strings.EqualFold(key, "via") {
+				return "", "", false
+			}
+			if strings.EqualFold(key, "epid") {
+				normalized, valid := normalizeMachineGUID(val)
+				if !found || !valid || endpoint != "" {
+					return "", "", false
+				}
+				endpoint = normalized
 			}
 		}
 	}
-	return email, true
+	return email, endpoint, true
+}
+
+func parseMSNP21UserAddress(value string) (string, bool) {
+	email, _, ok := parseMSNP21UserEndpointAddress(value)
+	return email, ok
 }
 
 func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
@@ -184,7 +197,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		n.send("201", trid)
 		return
 	}
-	recipientEmail, ok := parseMSNP21UserAddress(routing["to"])
+	recipientEmail, targetEndpoint, ok := parseMSNP21UserEndpointAddress(routing["to"])
 	if !ok {
 		n.send("201", trid)
 		return
@@ -210,13 +223,13 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 	delivered := false
 	recipientSessions := n.server.hub.notificationSessions(recipient.Email)
 	for _, viewer := range recipientSessions {
-		if viewer.dialect < 21 || (selfMessage && viewer == n) {
+		if viewer.dialect < 21 || (selfMessage && viewer == n) || (targetEndpoint != "" && viewer.machineGUID != targetEndpoint) {
 			continue
 		}
 		viewer.sendPayload("SDG", []string{"0"}, payload)
 		delivered = true
 	}
-	if !delivered && !selfMessage && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
+	if !delivered && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
 		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {
 			n.sendOIMSentNotification(message)

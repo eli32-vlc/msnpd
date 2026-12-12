@@ -1803,6 +1803,72 @@ func TestMSNP21MultipartyConversations(t *testing.T) {
 	expectNFYFromContaining(t, alice, groupAddress, "/circle/roster(IM)/user(1:carol@example.com)")
 }
 
+func msnp21P2PDataPayload(to, toEndpoint, from, fromEndpoint string, body []byte) []byte {
+	prefix := []byte("Routing: 1.0\r\nTo: 1:" + to + ";epid=" + toEndpoint + "\r\nFrom: 1:" + from + ";epid=" + fromEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nContent-Type: application/x-msnmsgrp2p\r\nContent-Transfer-Encoding: binary\r\nMessage-Type: Data\r\nBridging-Offsets: 0\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n")
+	return append(prefix, body...)
+}
+
+func msnp21P2PSignalPayload(to, toEndpoint, from, fromEndpoint string, body []byte) []byte {
+	prefix := []byte("Routing: 1.0\r\nTo: 1:" + to + ";epid=" + toEndpoint + "\r\nFrom: 1:" + from + ";epid=" + fromEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/P2P\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n")
+	return append(prefix, body...)
+}
+
+func TestMSNP21P2PBridgeEndpointRouting(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	bobSecondEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	bobSecond := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobSecondEndpoint)
+	defer bobSecond.conn.Close()
+
+	p2pBody := []byte{0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x20, 0x00, 0xff, 0x00}
+	dataPayload := msnp21P2PDataPayload("bob@example.com", bobSecondEndpoint, "alice@example.com", aliceEndpoint, p2pBody)
+	alice.sendPayload("SDG", []string{"20"}, dataPayload)
+	signalBody := []byte("INVITE MSNMSGR:bob@example.com MSNSLP/1.0\r\n\r\n\x00")
+	signalPayload := msnp21P2PSignalPayload("bob@example.com", bobSecondEndpoint, "alice@example.com", aliceEndpoint, signalBody)
+	alice.sendPayload("SDG", []string{"21"}, signalPayload)
+	textPayload := msnp21GroupSDGPayload("1:bob@example.com", "alice@example.com", aliceEndpoint, "endpoint routing sentinel")
+	alice.sendPayload("SDG", []string{"22"}, textPayload)
+
+	relayedData := bobSecond.expect("SDG")
+	if !bytes.Equal(relayedData.Payload, dataPayload) {
+		t.Fatalf("target endpoint received altered P2P data %q", relayedData.Payload)
+	}
+	relayedSignal := bobSecond.expect("SDG")
+	if !bytes.Equal(relayedSignal.Payload, signalPayload) {
+		t.Fatalf("target endpoint received altered P2P signal %q", relayedSignal.Payload)
+	}
+	if sentinel := bobSecond.expect("SDG"); !bytes.Equal(sentinel.Payload, textPayload) {
+		t.Fatalf("target endpoint missed untargeted text sentinel %q", sentinel.Payload)
+	}
+	if firstEndpointFrame := bob.expect("SDG"); !bytes.Equal(firstEndpointFrame.Payload, textPayload) {
+		t.Fatalf("untargeted endpoint received endpoint-specific P2P data %q", firstEndpointFrame.Payload)
+	}
+
+	badPayload := bytes.Replace(dataPayload, []byte(bobSecondEndpoint), []byte("not-a-guid"), 1)
+	alice.sendPayload("SDG", []string{"23"}, badPayload)
+	if denied := alice.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "23" {
+		t.Fatalf("unexpected malformed endpoint response %#v", denied.Args)
+	}
+}
+
 func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
