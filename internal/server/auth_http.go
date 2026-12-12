@@ -40,6 +40,9 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/rsi/rsi.asmx", s.handleRSI)
 	mux.HandleFunc("/OimWS/oim.asmx", s.handleOIMWS)
 	mux.HandleFunc("/gateway/gateway.dll", s.handleGateway)
+	mux.HandleFunc("/Config/MsgrConfig.asmx", s.handleMsgrConfig)
+	mux.HandleFunc("/config/MsgrConfig.asmx", s.handleMsgrConfig)
+	mux.HandleFunc("/etc/MsgrConfig", s.handleMsgrConfig)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/" {
 			w.WriteHeader(http.StatusOK)

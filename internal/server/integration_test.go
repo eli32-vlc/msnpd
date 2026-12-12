@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -4380,5 +4382,199 @@ func TestHTTPGatewayWEBCookieLogin(t *testing.T) {
 	response := alice.expect("USR")
 	if len(response.Args) < 3 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
 		t.Fatalf("unexpected WEB cookie login response %#v", response.Args)
+	}
+}
+
+func assertWellFormedXML(t *testing.T, body []byte) {
+	t.Helper()
+	decoder := xml.NewDecoder(bytes.NewReader(body))
+	for {
+		_, err := decoder.Token()
+		if err == io.EOF {
+			return
+		}
+		if err != nil {
+			t.Fatalf("malformed XML: %v\n%s", err, body)
+		}
+	}
+}
+
+func TestMsgrConfigGetLegacy(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/Config/MsgrConfig.asmx?op=GetClientConfig&Country=US&CLCID=0809&PLCID=0409&GeoID=242&ver=8.5.1302")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("MsgrConfig status %d: %s", response.StatusCode, body)
+	}
+	assertWellFormedXML(t, body)
+	text := string(body)
+	if !strings.Contains(text, "<MsgrConfig>") || strings.Contains(text, "GetClientConfigResponse") {
+		t.Fatalf("unexpected legacy MsgrConfig response %q", text)
+	}
+	if !strings.Contains(text, "<url>http://"+cfg.HTTPAuthAddr+"/abservice/abservice.asmx</url>") {
+		t.Fatalf("legacy MsgrConfig missing dynamic address-book URL %q", text)
+	}
+	for _, required := range []string{"<AdMainCfg>", "<AdPhoneConfig>"} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("legacy MsgrConfig missing %s in %q", required, text)
+		}
+	}
+	if strings.Contains(text, "<P2PConfig>") {
+		t.Fatalf("legacy MsgrConfig unexpectedly includes modern P2P config %q", text)
+	}
+}
+
+func TestMsgrConfigGetModern(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/config/MsgrConfig.asmx?op=GetClientConfig&Country=US&CLCID=0809&PLCID=0409&GeoID=242&ver=15.4.3538.0513")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("modern MsgrConfig status %d: %s", response.StatusCode, body)
+	}
+	assertWellFormedXML(t, body)
+	text := string(body)
+	for _, required := range []string{"<P2PConfig>", "<TrustedDomains>", "<AbchCfg>"} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("modern MsgrConfig missing %s in %q", required, text)
+		}
+	}
+}
+
+func TestMsgrConfigSOAP(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	requestBody := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetClientConfig xmlns="http://www.msn.com/webservices/Messenger/Client"><clientinfo><Country>US</Country><CLCID>0809</CLCID><PLCID>0409</PLCID><GeoID>242</GeoID></clientinfo></GetClientConfig></soap:Body></soap:Envelope>`
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/Config/MsgrConfig.asmx", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "text/xml; charset=utf-8")
+	request.Header.Set("SOAPAction", "http://www.msn.com/webservices/Messenger/Client/GetClientConfig")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("SOAP MsgrConfig status %d: %s", response.StatusCode, body)
+	}
+	assertWellFormedXML(t, body)
+	text := string(body)
+	for _, required := range []string{"<GetClientConfigResponse", "<![CDATA[", "<MsgrConfig>", "</GetClientConfigResult>"} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("SOAP MsgrConfig missing %s in %q", required, text)
+		}
+	}
+	if strings.Contains(text, "<![CDATA[<?xml") {
+		t.Fatalf("SOAP MsgrConfig embeds an XML declaration in CDATA %q", text)
+	}
+}
+
+func TestMsgrConfigSOAPUsesWLMCookieVersion(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	requestBody := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body><GetClientConfig xmlns="http://www.msn.com/webservices/Messenger/Client"><clientinfo><Country>US</Country><CLCID>0809</CLCID><PLCID>0409</PLCID><GeoID>242</GeoID></clientinfo></GetClientConfig></soap:Body></soap:Envelope>`
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/Config/MsgrConfig.asmx", strings.NewReader(requestBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.AddCookie(&http.Cookie{Name: "WLM", Value: "market=en-us&ver=15.4.3538"})
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("SOAP MsgrConfig cookie status %d: %s", response.StatusCode, body)
+	}
+	assertWellFormedXML(t, body)
+	if !strings.Contains(string(body), "<P2PConfig>") {
+		t.Fatalf("modern SOAP MsgrConfig cookie response missing P2P config %q", body)
+	}
+}
+
+func TestMsgrConfigConfiguredPublicURLOverridesUpstreamHost(t *testing.T) {
+	s := &Server{cfg: Config{HTTPAuthPublicURL: "https://messenger.example.com"}}
+	request := httptest.NewRequest(http.MethodGet, "http://upstream.internal:1866/Config/MsgrConfig.asmx", nil)
+	request.Host = "upstream.internal:1866"
+	config := s.renderMsgrConfig(request, true)
+	if !strings.Contains(config, "<url>https://messenger.example.com/abservice/abservice.asmx</url>") {
+		t.Fatalf("MsgrConfig did not use configured public URL %q", config)
+	}
+	if !strings.Contains(config, `<domain name="messenger.example.com"/>`) {
+		t.Fatalf("MsgrConfig did not use configured public host as trusted domain %q", config)
+	}
+	if strings.Contains(config, "upstream.internal:1866/abservice") {
+		t.Fatalf("MsgrConfig leaked upstream host %q", config)
+	}
+}
+
+func TestHTTPAuthPublicURLConfigValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://messenger.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPAuthPublicURL != "https://messenger.example.com" {
+		t.Fatalf("unexpected public URL %q", cfg.HTTPAuthPublicURL)
+	}
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://messenger.example.com/private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("accepted a public URL with a path")
+	}
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://:443\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("accepted a public URL without a hostname")
+	}
+}
+
+func TestMsgrConfigRejectsInvalidRequests(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/Config/MsgrConfig.asmx?op=Bad&ver=8.5.1302")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid MsgrConfig op status %d", response.StatusCode)
+	}
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/Config/MsgrConfig.asmx", strings.NewReader("not xml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid SOAP MsgrConfig status %d", response.StatusCode)
 	}
 }
