@@ -5670,6 +5670,10 @@ func TestPassportAccountSignupAndPasswordChange(t *testing.T) {
 		t.Fatalf("Passport nexus missing account URLs %q", passportURLs)
 	}
 
+	if strings.Contains(passportNexusURLs(base, base, false), "DAReg=") {
+		t.Fatal("Passport nexus advertises disabled signup")
+	}
+
 	form := url.Values{
 		"email":        {"newuser@example.com"},
 		"display_name": {"New User"},

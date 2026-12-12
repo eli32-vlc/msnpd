@@ -305,6 +305,10 @@ func accountProfileURL(base string) string {
 	return base + "/account/profile"
 }
 
-func passportNexusURLs(base, loginHost string) string {
-	return "DALogin=" + loginHost + "/login,DAReg=" + signupURL(base) + ",Properties=" + accountProfileURL(base) + ",ConfigVersion=1"
+func passportNexusURLs(base, loginHost string, signupEnabled bool) string {
+	values := "DALogin=" + loginHost + "/login,"
+	if signupEnabled {
+		values += "DAReg=" + signupURL(base) + ","
+	}
+	return values + "Properties=" + accountProfileURL(base) + ",ConfigVersion=1"
 }

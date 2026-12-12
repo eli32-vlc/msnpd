@@ -104,7 +104,7 @@ func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
 	if u := s.configuredMsgrConfigPublicURL(); u != nil {
 		loginHost = u.Host
 	}
-	w.Header()["PassportURLs"] = []string{passportNexusURLs(base, loginHost)}
+	w.Header()["PassportURLs"] = []string{passportNexusURLs(base, loginHost, s.cfg.SignupEnabled)}
 	w.WriteHeader(http.StatusOK)
 }
 
