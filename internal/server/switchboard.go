@@ -308,11 +308,18 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		if selfInvite && ns.machineGUID == s.machineGUID {
 			continue
 		}
+		if !ns.chatEnabled.Load() {
+			continue
+		}
 		if ns.dialect >= 21 {
 			hasMSNP21Endpoint = true
 			continue
 		}
 		recipients = append(recipients, ns)
+	}
+	if len(recipients) == 0 && !hasMSNP21Endpoint {
+		s.send("217", trid)
+		return
 	}
 	if hasMSNP21Endpoint {
 		s.chat.joinBridge(s.server, invitee)

@@ -444,6 +444,12 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 	if err != nil || typeNumber < 1 || typeNumber > 12 {
 		return
 	}
+	if typeNumber >= 4 && typeNumber <= 8 {
+		if n.dialect < 16 || !strings.EqualFold(targetEmail, n.user.Email) {
+			n.send("201", trid)
+			return
+		}
+	}
 	sessions := n.server.hub.notificationSessions(targetEmail)
 	online := false
 	for _, session := range sessions {
@@ -462,8 +468,18 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 		if session.dialect < 13 || (targetGUID != "" && session.machineGUID != targetGUID) {
 			continue
 		}
+		if session.dialect >= 21 {
+			if typeNumber != 3 {
+				continue
+			}
+			converted := msnp21SignalP2PPayload(targetEmail, targetGUID, n.user.Email, n.machineGUID, payload)
+			if err := session.sendPayload("SDG", []string{"0"}, converted); err == nil {
+				delivered = true
+			}
+			continue
+		}
 		source := n.user.Email
-		if targetGUID != "" && n.machineGUID != "" && session.dialect >= 16 {
+		if n.machineGUID != "" && session.dialect >= 16 {
 			source = endpointAddress(n.user.Email, n.machineGUID)
 		}
 		if err := session.sendPayload("UBN", []string{source, notificationType}, payload); err == nil {

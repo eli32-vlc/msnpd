@@ -32,6 +32,16 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/nexus-mock", s.handlePassportNexus)
 	mux.HandleFunc("/rdr/pprdr.asp", s.handlePassportNexus)
 	mux.HandleFunc("/login", s.handlePassportLogin)
+	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
+	mux.HandleFunc("/ppsecure/sha1auth.srf", s.handleSHA1Auth)
+	mux.HandleFunc("/signup", s.handleSignup)
+	mux.HandleFunc("/account/profile", s.handleAccountProfile)
+	mux.HandleFunc("/mail/", s.handleServicePlaceholder)
+	mux.HandleFunc("/mobile/", s.handleServicePlaceholder)
+	mux.HandleFunc("/directory/", s.handleServicePlaceholder)
+	mux.HandleFunc("/net2phone/", s.handleServicePlaceholder)
+	mux.HandleFunc("/addressbook", s.handleServicePlaceholder)
+	mux.HandleFunc("/chat", s.handleServicePlaceholder)
 	mux.HandleFunc("/NotRST.srf", s.handleNotRST)
 	mux.HandleFunc("/RST.srf", s.handleRST)
 	mux.HandleFunc("/RST2.srf", s.handleRST2)
@@ -89,7 +99,12 @@ func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	w.Header()["PassportURLs"] = []string{"DALogin=" + s.publicServiceAddr("httpauth", s.cfg.HTTPAuthAddr) + "/login"}
+	loginHost := s.publicServiceAddr("httpauth", s.cfg.HTTPAuthAddr)
+	base := s.notificationHTTPBaseURL()
+	if u := s.configuredMsgrConfigPublicURL(); u != nil {
+		loginHost = u.Host
+	}
+	w.Header()["PassportURLs"] = []string{passportNexusURLs(base, loginHost)}
 	w.WriteHeader(http.StatusOK)
 }
 

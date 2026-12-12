@@ -65,9 +65,9 @@ func (s *Server) handleSchematizedStore(w http.ResponseWriter, r *http.Request) 
 	case "ShareItem":
 		response = `<ShareItemResponse xmlns="` + ns + `"><ShareItemResult>shared</ShareItemResult></ShareItemResponse>`
 	case "CreateRelationships":
-		response = `<CreateRelationshipsResponse xmlns="` + ns + `" />`
+		response, err = s.handleStorageCreateRelationships(ns, user, info.actionXML)
 	case "DeleteRelationships":
-		response = `<DeleteRelationshipsResponse xmlns="` + ns + `" />`
+		response, err = s.handleStorageDeleteRelationships(ns, user, cid, info.actionXML)
 	default:
 		writeSOAPFault(w, "Unsupported SOAP action")
 		return
@@ -330,6 +330,74 @@ func replaceDataPayloadPSM(payload []byte, psm string) []byte {
 	return []byte(`<Data><PSM>` + xmlEscape(psm) + `</PSM><CurrentMedia></CurrentMedia></Data>`)
 }
 
+func (s *Server) handleStorageCreateRelationships(ns string, user *User, actionXML *xmlNode) (string, error) {
+	relationships := xmlChildren(xmlChild(actionXML, "relationships"), "Relationship")
+	if len(relationships) == 0 {
+		return "", errors.New("Missing relationships")
+	}
+	sourceID := storageObjectID(user.Email, "118")
+	targetID := storageObjectID(user.Email, "205")
+	tile, err := s.store.UserTile(user.Email)
+	if err != nil {
+		return "", err
+	}
+	for _, relationship := range relationships {
+		if xmlText(xmlChild(relationship, "RelationshipName")) != "ProfilePhoto" ||
+			xmlText(xmlChild(relationship, "SourceType")) != "SubProfile" ||
+			xmlText(xmlChild(relationship, "TargetType")) != "Photo" {
+			return "", errors.New("Unsupported storage relationship")
+		}
+		if !strings.EqualFold(xmlText(xmlChild(relationship, "SourceID")), sourceID) ||
+			!strings.EqualFold(xmlText(xmlChild(relationship, "TargetID")), targetID) {
+			return "", errors.New("Storage resource does not exist")
+		}
+		if tile == nil {
+			return "", errors.New("Storage resource does not exist")
+		}
+		if err := s.store.SaveStorageRelationship(user.Email, sourceID, targetID, "ProfilePhoto"); err != nil {
+			return "", err
+		}
+	}
+	return `<CreateRelationshipsResponse xmlns="` + ns + `" />`, nil
+}
+
+func (s *Server) handleStorageDeleteRelationships(ns string, user *User, cid string, actionXML *xmlNode) (string, error) {
+	sourceHandle := xmlChild(actionXML, "sourceHandle")
+	if sourceHandle == nil {
+		return "", errors.New("Missing source handle")
+	}
+	targets := xmlChildren(xmlChild(actionXML, "targetHandles"), "ObjectHandle")
+	if len(targets) == 0 {
+		return "", errors.New("Missing target handles")
+	}
+	profileID := storageObjectID(user.Email, "118")
+	tileID := storageObjectID(user.Email, "205")
+	sourceID := xmlText(xmlChild(sourceHandle, "ResourceID"))
+	if sourceID != "" {
+		if !strings.EqualFold(sourceID, profileID) {
+			return "", errors.New("Storage resource does not exist")
+		}
+	} else {
+		if xmlText(xmlChild(sourceHandle, "RelationshipName")) != "/UserTiles" {
+			return "", errors.New("Unsupported storage relationship")
+		}
+		if err := validateStorageAlias(actionXML, "sourceHandle", user, cid); err != nil {
+			return "", err
+		}
+		sourceID = profileID
+	}
+	for _, target := range targets {
+		targetID := xmlText(xmlChild(target, "ResourceID"))
+		if !strings.EqualFold(targetID, tileID) {
+			return "", errors.New("Storage resource does not exist")
+		}
+		if err := s.store.DeleteStorageRelationship(user.Email, sourceID, tileID); err != nil {
+			return "", err
+		}
+	}
+	return `<DeleteRelationshipsResponse xmlns="` + ns + `" />`, nil
+}
+
 func (s *Server) renderStorageFindDocuments(ns string, user *User, cid string, actionXML *xmlNode) (string, error) {
 	if xmlChild(actionXML, "objectHandle") == nil {
 		return "", errors.New("Missing object handle")
@@ -365,7 +433,18 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 		if err := validateStorageAlias(actionXML, "parentHandle", user, cid); err != nil {
 			return "", err
 		}
-		if relationship := xmlText(xmlChild(actionXML, "relationshipName")); relationship != "Messenger User Tile" {
+		relationship := xmlText(xmlChild(actionXML, "relationshipName"))
+		parentRelationship := xmlText(xmlChild(xmlChild(actionXML, "parentHandle"), "RelationshipName"))
+		switch relationship {
+		case "Messenger User Tile":
+			if parentRelationship != "/UserTiles" {
+				return "", errors.New("Invalid document parent")
+			}
+		case "ProfilePhoto":
+			if parentRelationship != "/MyProfile/ExpressionProfile" {
+				return "", errors.New("Invalid document parent")
+			}
+		default:
 			return "", errors.New("Unsupported document relationship")
 		}
 	}

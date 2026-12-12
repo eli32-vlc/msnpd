@@ -31,10 +31,10 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			c.send("INF", trid, "MD5")
-		case "CVR":
+		case "CVR", "CVQ":
 			xfrCount = xfrCountFromCVRArgs(msg.Args[1:])
 			latest, minimum, downloadURL, infoURL := clientVersionInfo(dialect)
-			c.send("CVR", trid, latest, latest, minimum, downloadURL, infoURL)
+			c.send(msg.Command, trid, latest, latest, minimum, downloadURL, infoURL)
 		case "USR":
 			if len(msg.Args) < 4 {
 				c.send("911", trid)

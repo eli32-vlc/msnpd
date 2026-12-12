@@ -304,6 +304,14 @@ func (s *Store) migrate() error {
 			dynamic_data BLOB,
 			updated_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS storage_relationships (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			source_id TEXT NOT NULL,
+			target_id TEXT NOT NULL,
+			relationship_name TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, source_id, target_id, relationship_name)
+		)`,
 		`CREATE TABLE IF NOT EXISTS pending_memberships (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			contact_email TEXT NOT NULL COLLATE NOCASE,
@@ -691,6 +699,30 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	return &User{ID: id, Email: email, DisplayName: displayName, Salt: salt, MD5Hash: hash, Revision: 1, GTC: "A", BLP: "AL"}, nil
 }
 
+func (s *Store) UpdatePassword(email, password string) error {
+	email = NormalizeEmail(email)
+	user, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	salt, err := randomSalt()
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, salt, LegacyMD5(salt, password), user.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, user.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP); err != nil {
@@ -915,6 +947,36 @@ func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byt
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *Store) SaveStorageRelationship(email, sourceID, targetID, relationshipName string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO storage_relationships (user_id, source_id, target_id, relationship_name, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, sourceID, targetID, relationshipName, time.Now().UnixMilli())
+	return err
+}
+
+func (s *Store) DeleteStorageRelationship(email, sourceID, targetID string) error {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`DELETE FROM storage_relationships WHERE user_id = ? AND source_id = ? AND target_id = ?`, u.ID, sourceID, targetID)
+	return err
+}
+
+func (s *Store) HasStorageRelationship(email, sourceID, targetID string) (bool, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return false, err
+	}
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM storage_relationships WHERE user_id = ? AND source_id = ? AND target_id = ?`, u.ID, sourceID, targetID).Scan(&count); err != nil {
+		return false, err
+	}
+	return count != 0, nil
 }
 
 func (s *Store) UserTile(email string) (*UserTile, error) {

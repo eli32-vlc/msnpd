@@ -246,11 +246,23 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 				response, err = s.renderABFindContactsPaged(user, info)
 			}
 		case "CreateContact":
-			response, err = s.handleCircleCreateContact(user, info)
+			if _, ok := circleIDFromGUID(info.abID); ok {
+				response, err = s.handleCircleCreateContact(user, info)
+			} else {
+				response, err = s.handleCreateContact(user, info)
+			}
 		case "ManageWLConnection":
 			response, err = s.handleManageWLConnection(user, info)
 		case "BreakConnection":
 			response, err = s.handleBreakConnection(user, info)
+		case "ABFind":
+			response, err = s.handleABFind(user, info)
+		case "ABUpdate":
+			response, err = s.handleABUpdate(user, info)
+		case "ABAdd":
+			response, err = s.handleABAdd(user, info)
+		case "DeleteContact":
+			response, err = s.handleDeleteContact(user, info)
 		case "ABContactAdd":
 			response, err = s.handleABContactAdd(user, info)
 		case "ABContactDelete":

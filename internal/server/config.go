@@ -19,6 +19,7 @@ type Config struct {
 	HTTPAuthTLSCert   string `yaml:"http_auth_tls_cert"`
 	HTTPAuthTLSKey    string `yaml:"http_auth_tls_key"`
 	DatabasePath      string `yaml:"database_path"`
+	SignupEnabled     bool   `yaml:"signup_enabled"`
 }
 
 func DefaultConfig() Config {
@@ -29,6 +30,7 @@ func DefaultConfig() Config {
 		SwitchboardAddr:  "127.0.0.1:1865",
 		HTTPAuthAddr:     "127.0.0.1:1866",
 		DatabasePath:     "msnpd.db",
+		SignupEnabled:    true,
 	}
 }
 

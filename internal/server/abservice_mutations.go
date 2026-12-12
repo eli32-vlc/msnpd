@@ -93,6 +93,165 @@ func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, 
 	return nil
 }
 
+func renderABMetadata(out *strings.Builder, user *User, watermark string) {
+	out.WriteString(`<ab><abId>` + zeroABID + `</abId><abInfo><name>My Address Book</name><ownerPuid>0</ownerPuid><OwnerCID>`)
+	out.WriteString(deterministicCID(user.Email))
+	out.WriteString(`</OwnerCID><ownerEmail>`)
+	out.WriteString(xmlEscape(user.Email))
+	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot></abInfo><lastChange>`)
+	out.WriteString(watermark)
+	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
+	out.WriteString(watermark)
+	out.WriteString(`</createDate><propertiesChanged /></ab>`)
+}
+
+func (s *Server) handleABFind(user *User, info soapRequestInfo) (string, error) {
+	ownerPUID := xmlText(xmlFind(info.actionXML, "ownerPuid"))
+	if ownerPUID == "" {
+		return "", errors.New("missing owner puid")
+	}
+	scope, err := s.addressBookSyncScope(user.Email, false, "")
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<ABFindResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindResult>`)
+	renderABMetadata(&out, user, scope.watermark)
+	out.WriteString(`</ABFindResult></ABFindResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
+func (s *Server) handleABUpdate(user *User, info soapRequestInfo) (string, error) {
+	ab := xmlChild(info.actionXML, "ab")
+	if ab == nil || !strings.EqualFold(xmlText(xmlChild(ab, "abId")), zeroABID) {
+		return "", errors.New("address book does not exist")
+	}
+	abInfo := xmlChild(ab, "abInfo")
+	if abInfo == nil || !strings.EqualFold(xmlText(xmlChild(abInfo, "ownerEmail")), user.Email) {
+		return "", errors.New("invalid address book owner")
+	}
+	if xmlText(xmlChild(abInfo, "fDefault")) != "true" || strings.EqualFold(xmlText(xmlChild(abInfo, "IsBot")), "true") {
+		return "", errors.New("unsupported address book properties")
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABUpdate", ""), nil
+}
+
+func (s *Server) handleABAdd(user *User, info soapRequestInfo) (string, error) {
+	abInfo := xmlChild(info.actionXML, "abInfo")
+	if abInfo == nil || !strings.EqualFold(xmlText(xmlChild(abInfo, "ownerEmail")), user.Email) {
+		return "", errors.New("invalid address book owner")
+	}
+	if def := xmlText(xmlChild(abInfo, "fDefault")); def != "" && def != "true" && def != "1" {
+		return "", errors.New("non-default address books are unsupported")
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABAdd", zeroABID), nil
+}
+
+func (s *Server) removeContactResource(user *User, targetEmail string, breakConnection bool) error {
+	forwardMutation, err := s.store.RemoveContact(user.Email, "FL", targetEmail)
+	if err != nil && !errors.Is(err, ErrContactMissing) {
+		return err
+	}
+	if err == nil {
+		s.notifyReverseMembership(targetEmail, user, forwardMutation.ReverseRevision, false, forwardMutation.PendingReverse)
+		for _, session := range s.hub.notificationSessions(user.Email) {
+			sendFLN(session, targetEmail)
+		}
+	}
+	if !breakConnection {
+		return nil
+	}
+	wasAllowed, beforeErr := s.store.AllowsContact(user.Email, targetEmail)
+	if _, err := s.store.RemoveContact(user.Email, "AL", targetEmail); err != nil && !errors.Is(err, ErrContactMissing) {
+		return err
+	}
+	allowed, afterErr := s.store.AllowsContact(user.Email, targetEmail)
+	if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+		s.hub.notifyPrivacyPresence(user.Email, targetEmail, allowed)
+	}
+	return nil
+}
+
+func (s *Server) handleDeleteContact(user *User, info soapRequestInfo) (string, error) {
+	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+	if err != nil {
+		return "", err
+	}
+	if err := s.removeContactResource(user, email, false); err != nil {
+		return "", err
+	}
+	return renderSOAPActionResponse(s.cfg.PublicHost, "DeleteContact", ""), nil
+}
+
+func (s *Server) handleCreateContact(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	email := ""
+	displayName := ""
+	if contactHandle := xmlFind(info.actionXML, "contactHandle"); contactHandle != nil {
+		email = NormalizeEmail(xmlText(xmlChild(contactHandle, "Email")))
+		displayName = email
+	} else if contactInfo := xmlFind(info.actionXML, "contactInfo"); contactInfo != nil {
+		number := xmlText(xmlFind(contactInfo, "number"))
+		if number != "" {
+			email = NormalizeEmail("tel:" + number)
+			displayName = email
+		}
+		if quickName := xmlText(xmlChild(contactInfo, "quickName")); quickName != "" {
+			displayName = quickName
+		}
+	}
+	if !ValidEmail(email) && !ValidTelephoneAddress(email) {
+		return "", errors.New("invalid contact email")
+	}
+	var target *User
+	if !ValidTelephoneAddress(email) {
+		var err error
+		target, err = s.store.GetUser(email)
+		if err != nil {
+			return "", err
+		}
+		if displayName == "" {
+			displayName = target.DisplayName
+		}
+	}
+	mutation, err := s.store.AddContact(user.Email, "FL", email, displayName)
+	if err != nil {
+		return "", err
+	}
+	if mutation.ForwardAdded {
+		s.notifyReverseMembership(email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
+		s.hub.broadcastPresence(email)
+	}
+	now := soapNow()
+	var out strings.Builder
+	writeSOAPHeader(&out, s.cfg.PublicHost)
+	out.WriteString(`<CreateContactResponse xmlns="http://www.msn.com/webservices/AddressBook"><CreateContactResult><contactId>`)
+	out.WriteString(userUUID(email))
+	out.WriteString(`</contactId><contactInfo><contactType>LivePending</contactType><quickName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</quickName>`)
+	if !ValidTelephoneAddress(email) {
+		out.WriteString(`<passportName>`)
+		out.WriteString(xmlEscape(email))
+		out.WriteString(`</passportName><IsPassportNameHidden>false</IsPassportNameHidden>`)
+	}
+	out.WriteString(`<displayName>`)
+	out.WriteString(xmlEscape(displayName))
+	out.WriteString(`</displayName><puid>0</puid><CID>`)
+	out.WriteString(deterministicCID(email))
+	out.WriteString(`</CID><IsNotMobileVisible>false</IsNotMobileVisible><isMobileIMEnabled>false</isMobileIMEnabled><isMessengerUser>true</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><IsHidden>false</IsHidden><Gender>Unspecified</Gender><TimeZone>None</TimeZone><IsAutoUpdateDisabled>false</IsAutoUpdateDisabled><IsShellContact>false</IsShellContact><TrustLevel>0</TrustLevel><PropertiesChanged /></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><CreateDate>`)
+	out.WriteString(now)
+	out.WriteString(`</CreateDate><lastChange>`)
+	out.WriteString(now)
+	out.WriteString(`</lastChange><CreatedBy>96</CreatedBy></CreateContactResult></CreateContactResponse>`)
+	finishSOAP(&out)
+	return out.String(), nil
+}
+
 func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, error) {
 	if !validSOAPABID(info) {
 		return "", errors.New("invalid address book")

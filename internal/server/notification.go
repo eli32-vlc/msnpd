@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,6 +38,7 @@ type notificationSession struct {
 	machineGUID         string
 	circleAuthenticated bool
 	notificationOrder   uint64
+	chatEnabled         atomic.Bool
 
 	statusMu               sync.RWMutex
 	status                 string
@@ -81,6 +83,7 @@ func (n *notificationSession) presenceDetails() (status, capabilities, msnobj st
 
 func (s *Server) serveNotification(c *wireConn) {
 	ns := &notificationSession{server: s, conn: c}
+	ns.chatEnabled.Store(true)
 	defer func() {
 		if ns.registered {
 			s.hub.removeNotification(ns)
@@ -142,12 +145,18 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 		n.send("INF", trid, "MD5")
 
-	case "CVR":
+	case "CVR", "CVQ":
 		latest, minimum, downloadURL, infoURL := clientVersionInfo(n.dialect)
-		n.send("CVR", trid, latest, latest, minimum, downloadURL, infoURL)
+		n.send(command, trid, latest, latest, minimum, downloadURL, infoURL)
 
 	case "USR":
 		return n.handleUSR(trid, args[1:])
+
+	case "FND":
+		if n.user == nil || len(args) < 2 {
+			return false
+		}
+		n.send("502", trid)
 
 	case "SND":
 		if n.user == nil || len(args) < 2 {
@@ -162,9 +171,51 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("SDC", trid, "OK")
 
 	case "PAG":
-		if n.user == nil || n.dialect < 5 || n.dialect >= 9 || len(args) < 2 {
+		if n.user == nil || n.dialect < 5 || len(args) < 2 {
 			return false
 		}
+		if n.dialect >= 9 {
+			n.send("715", trid)
+			return true
+		}
+		n.handleMobilePage(trid, args[1], "1", payload, false)
+
+	case "PGD":
+		if n.user == nil || n.dialect < 9 || len(args) < 3 {
+			return false
+		}
+		deviceType, err := strconv.Atoi(args[2])
+		if err != nil {
+			return false
+		}
+		if deviceType != 1 && deviceType != 2 {
+			n.send("201", trid)
+			return true
+		}
+		n.handleMobilePage(trid, args[1], args[2], payload, n.dialect >= 11)
+
+	case "IMS":
+		if n.user == nil || n.dialect < 3 || len(args) < 2 {
+			return false
+		}
+		mode := strings.ToUpper(args[1])
+		if mode != "ON" && mode != "OFF" {
+			return false
+		}
+		n.chatEnabled.Store(mode == "ON")
+		n.send("IMS", trid, "0", mode)
+
+	case "GSB":
+		if n.user == nil || n.dialect < 11 {
+			return false
+		}
+		n.send("SBS", trid, "null")
+
+	case "URL":
+		if n.user == nil || len(args) < 2 {
+			return false
+		}
+		n.handleServiceURL(trid, args[1:])
 
 	case "CHL":
 		if n.user == nil || n.dialect < 6 {
@@ -954,7 +1005,7 @@ func (n *notificationSession) handlePRP(trid, key, value string) bool {
 	if len(key) > 3 {
 		return false
 	}
-	valid := map[string]bool{"PHH": true, "PHW": true, "PHM": true, "MOB": true, "MBE": true}
+	valid := map[string]bool{"PHH": true, "PHW": true, "PHM": true, "MOB": true}
 	if key == "MFN" && n.dialect >= 10 {
 		valid[key] = true
 	}

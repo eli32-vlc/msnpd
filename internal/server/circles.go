@@ -385,20 +385,43 @@ func renderManageWLConnectionResponse(host, contactID, email, circleName string,
 }
 
 func (s *Server) handleBreakConnection(user *User, info soapRequestInfo) (string, error) {
-	circleID, ok := circleIDFromGUID(info.abID)
-	if !ok {
-		return "", errors.New("invalid circle address book")
+	deleteContact := strings.EqualFold(xmlText(xmlFind(info.actionXML, "deleteContact")), "true")
+	blockContact := strings.EqualFold(xmlText(xmlFind(info.actionXML, "blockContact")), "true")
+	if circleID, ok := circleIDFromGUID(info.abID); ok {
+		if !strings.EqualFold(xmlText(xmlFind(info.actionXML, "contactId")), userUUID(user.Email)) || !deleteContact || blockContact {
+			return "", errors.New("invalid circle break connection")
+		}
+		if err := s.store.LeaveCircle(circleID, user.Email); err != nil {
+			return "", err
+		}
+		s.hub.leaveCircleForUser(circleID, user.Email)
+		s.notifyCircleAddressBook(user.Email, circleID)
+	} else {
+		if !validSOAPABID(info) || !deleteContact {
+			return "", errors.New("invalid break connection")
+		}
+		email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+		if err != nil {
+			return "", err
+		}
+		if err := s.removeContactResource(user, email, true); err != nil {
+			return "", err
+		}
+		if blockContact {
+			target, err := s.store.GetUser(email)
+			if err != nil {
+				return "", err
+			}
+			wasAllowed, beforeErr := s.store.AllowsContact(user.Email, email)
+			if _, err := s.store.AddContact(user.Email, "BL", email, target.DisplayName); err != nil && !errors.Is(err, ErrContactExists) {
+				return "", err
+			}
+			allowed, afterErr := s.store.AllowsContact(user.Email, email)
+			if beforeErr == nil && afterErr == nil && allowed != wasAllowed {
+				s.hub.notifyPrivacyPresence(user.Email, email, allowed)
+			}
+		}
 	}
-	if !strings.EqualFold(xmlText(xmlFind(info.actionXML, "contactId")), userUUID(user.Email)) ||
-		!strings.EqualFold(xmlText(xmlFind(info.actionXML, "deleteContact")), "true") ||
-		strings.EqualFold(xmlText(xmlFind(info.actionXML, "blockContact")), "true") {
-		return "", errors.New("invalid circle break connection")
-	}
-	if err := s.store.LeaveCircle(circleID, user.Email); err != nil {
-		return "", err
-	}
-	s.hub.leaveCircleForUser(circleID, user.Email)
-	s.notifyCircleAddressBook(user.Email, circleID)
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<BreakConnectionResponse xmlns="http://www.msn.com/webservices/AddressBook"/>`)
@@ -415,22 +438,63 @@ func circleGUIDFromContactID(contactID string) string {
 }
 
 func (s *Server) handleManageWLConnection(user *User, info soapRequestInfo) (string, error) {
-	if !strings.EqualFold(xmlText(xmlFind(info.actionXML, "connection")), "true") ||
-		xmlText(xmlFind(info.actionXML, "relationshipType")) != "5" {
-		return "", errors.New("invalid circle relationship")
+	if !strings.EqualFold(xmlText(xmlFind(info.actionXML, "connection")), "true") {
+		return "", errors.New("invalid connection state")
 	}
+	relationshipType := xmlText(xmlFind(info.actionXML, "relationshipType"))
 	relationshipRole, err := strconv.Atoi(xmlText(xmlFind(info.actionXML, "relationshipRole")))
 	if err != nil {
-		return "", errors.New("invalid circle relationship role")
+		return "", errors.New("invalid relationship role")
 	}
 	wlAction, err := strconv.Atoi(xmlText(xmlFind(info.actionXML, "action")))
 	if err != nil {
-		return "", errors.New("invalid circle relationship action")
+		return "", errors.New("invalid relationship action")
 	}
 	contactID := xmlText(xmlFind(info.actionXML, "contactId"))
+	circleSelfMode := strings.EqualFold(info.abID, zeroABID) || info.abID == ""
+	if relationshipType != "5" {
+		if circleSelfMode && relationshipType == "1" {
+			email, err := s.contactEmailForUUID(user, contactID, true)
+			if err != nil {
+				return "", err
+			}
+			switch wlAction {
+			case 1:
+				flags, err := s.store.ContactFlags(user.Email, email)
+				if err != nil {
+					return "", err
+				}
+				if !flags.Forward {
+					mutation, err := s.store.AddContact(user.Email, "FL", email, flags.DisplayName)
+					if err != nil && !errors.Is(err, ErrContactExists) {
+						return "", err
+					}
+					if err == nil && mutation.ForwardAdded {
+						s.notifyReverseMembership(email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
+						s.hub.broadcastPresence(email)
+					}
+				}
+			case 2:
+				mutation, err := s.store.RemoveContact(user.Email, "FL", email)
+				if err != nil && !errors.Is(err, ErrContactMissing) {
+					return "", err
+				}
+				if err == nil {
+					s.notifyReverseMembership(email, user, mutation.ReverseRevision, false, mutation.PendingReverse)
+					for _, session := range s.hub.notificationSessions(user.Email) {
+						sendFLN(session, email)
+					}
+				}
+			default:
+				return "", errors.New("unsupported individual relationship action")
+			}
+			return renderManageWLConnectionResponse(s.cfg.PublicHost, contactID, email, "", false, soapNow()), nil
+		}
+		return "", errors.New("unsupported relationship type")
+	}
+
 	var circleID string
 	var target *User
-	circleSelfMode := strings.EqualFold(info.abID, zeroABID) || info.abID == ""
 	if circleSelfMode {
 		var ok bool
 		circleID, ok = circleIDFromGUID(contactID)

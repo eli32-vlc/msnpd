@@ -30,6 +30,7 @@ var payloadCommands = map[string]bool{
 	"VAS": true,
 	"SDC": true,
 	"PAG": true,
+	"PGD": true,
 	"IPG": true,
 }
 
