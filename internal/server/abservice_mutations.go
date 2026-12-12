@@ -60,6 +60,22 @@ func (s *Server) contactEmailForUUID(user *User, uuidValue string, forwardOnly b
 	return "", ErrContactMissing
 }
 
+func (s *Server) contactEmailForMembershipUUID(user *User, uuidValue string) (string, error) {
+	contacts, err := s.store.CombinedContacts(user.Email)
+	if err != nil {
+		return "", err
+	}
+	for _, contact := range contacts {
+		if !contact.Owned {
+			continue
+		}
+		if strings.EqualFold(userUUID(contact.Email), uuidValue) {
+			return contact.Email, nil
+		}
+	}
+	return "", ErrContactMissing
+}
+
 func (s *Server) groupIDForUUID(user *User, uuidValue string) (int, error) {
 	groups, err := s.store.Groups(user.Email)
 	if err != nil {
@@ -881,7 +897,7 @@ func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, err
 	if len(parts) != 2 || parts[1] == "" {
 		return "", errors.New("missing member address")
 	}
-	return s.contactEmailForUUID(user, parts[1], false)
+	return s.contactEmailForMembershipUUID(user, parts[1])
 }
 
 func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, add bool) (string, error) {

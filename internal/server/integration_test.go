@@ -4907,6 +4907,27 @@ func TestSOAPMembershipMutations(t *testing.T) {
 		t.Fatalf("block member after DeleteMember: %#v %v", flags, err)
 	}
 
+	if _, err := store.CreateContactResource("alice@example.com", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DeleteContactResource("alice@example.com", "carol@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	membershipIDBody := `<memberships><Membership><MemberRole>Block</MemberRole><Members><Member xsi:type="PassportMember"><MembershipId>Block/` + userUUID("carol@example.com") + `</MembershipId><Type>Passport</Type><State>Accepted</State><Deleted>false</Deleted></Member></Members></Membership></memberships>`
+	deleteDeletedBlock := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "DeleteMember", token, membershipIDBody)
+	defer deleteDeletedBlock.Body.Close()
+	if deleteDeletedBlock.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(deleteDeletedBlock.Body)
+		t.Fatalf("DeleteMember by membership ID status %d response %s", deleteDeletedBlock.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "carol@example.com")
+	if err != nil || flags.Block {
+		t.Fatalf("membership ID delete did not clear tombstoned block membership %#v: %v", flags, err)
+	}
+
 	addReverse := soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "AddMember", token, membershipBody("Reverse", "dave@example.com"))
 	defer addReverse.Body.Close()
 	if addReverse.StatusCode != http.StatusOK {
