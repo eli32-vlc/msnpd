@@ -4804,7 +4804,7 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 	bob.sendPayload("UUN", []string{"7", "alice@example.com", "3"}, slp)
 	bob.expect("UUN")
 	reverseSignal := alice.expect("SDG")
-	if !strings.Contains(string(reverseSignal.Payload), "Message-Type: Signal/P2P") || !bytes.HasSuffix(reverseSignal.Payload, slp) {
+	if !strings.Contains(string(reverseSignal.Payload), "Message-Type: Signal/P2P") || !strings.Contains(string(reverseSignal.Payload), "From: 1:bob@example.com;epid="+msnp21ZeroEndpoint) || !bytes.HasSuffix(reverseSignal.Payload, slp) {
 		t.Fatalf("legacy P2P signal did not bridge %q", reverseSignal.Payload)
 	}
 
