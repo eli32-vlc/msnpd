@@ -40,7 +40,7 @@ func TestHubExpiresEmptyChatAfterParticipantsLeave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	participant := &switchboardSession{}
+	participant := &switchboardSession{user: &User{Email: "alice@example.com"}}
 	c.join(participant)
 	c.leave(participant)
 	emptySince := c.emptySince
