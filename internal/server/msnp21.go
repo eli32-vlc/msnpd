@@ -226,14 +226,24 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		if viewer.dialect < 21 || (selfMessage && viewer == n) || (targetEndpoint != "" && viewer.machineGUID != targetEndpoint) {
 			continue
 		}
-		viewer.sendPayload("SDG", []string{"0"}, payload)
-		delivered = true
+		if err := viewer.sendPayload("SDG", []string{"0"}, payload); err == nil {
+			delivered = true
+		}
 	}
-	if !delivered && targetEndpoint != "" {
+	bridgeStatus := bridgeSendUnavailable
+	if !selfMessage && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
+		bridgeStatus = n.bridgeMSNP21SDG(recipient, inner, body)
+	}
+	if !delivered && bridgeStatus == bridgeSendQueueFull {
+		n.send("801", trid)
+		return
+	}
+	bridged := bridgeStatus == bridgeSendAccepted
+	if !delivered && !bridged && targetEndpoint != "" {
 		n.send("217", trid)
 		return
 	}
-	if !delivered && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
+	if !delivered && !bridged && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
 		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {
 			n.sendOIMSentNotification(message)

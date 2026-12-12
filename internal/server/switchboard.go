@@ -13,6 +13,8 @@ type switchboardSession struct {
 	chat        *chat
 	machineGUID string
 	joinOrder   uint64
+	bridge      bool
+	joining     bool
 }
 
 func (s *Server) serveSwitchboard(c *wireConn) {
@@ -36,12 +38,21 @@ func (s *Server) serveSwitchboard(c *wireConn) {
 }
 
 func (s *switchboardSession) send(command string, args ...string) {
+	if s.bridge {
+		return
+	}
 	if err := s.conn.send(command, args...); err != nil {
 		s.conn.close()
 	}
 }
 
 func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) error {
+	if s.bridge {
+		if command == "MSG" && len(args) > 0 {
+			return s.server.deliverLegacyMessageToMSNP21(s.user.Email, args[0], payload)
+		}
+		return nil
+	}
 	if err := s.conn.sendPayload(command, args, payload); err != nil {
 		s.conn.close()
 		return err
@@ -90,6 +101,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		s.chat = chat
 		chat.join(s)
 		s.send("USR", trid, "OK", user.Email, user.DisplayName)
+		chat.completeJoin(s)
 		return true
 
 	case "ANS":
@@ -141,6 +153,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			s.send("IRO", args...)
 		}
 		s.send("ANS", trid, "OK")
+		chat.completeJoin(s)
 		firstPop := true
 		for _, participant := range roster {
 			if strings.EqualFold(participant.user.Email, user.Email) {
@@ -282,11 +295,19 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	}
 
 	recipients := make([]*notificationSession, 0, 1)
+	hasMSNP21Endpoint := false
 	for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
 		if selfInvite && ns.machineGUID == s.machineGUID {
 			continue
 		}
+		if ns.dialect >= 21 {
+			hasMSNP21Endpoint = true
+			continue
+		}
 		recipients = append(recipients, ns)
+	}
+	if hasMSNP21Endpoint {
+		s.chat.joinBridge(s.server, invitee)
 	}
 	tokens := make([]string, 0, len(recipients))
 	for range recipients {

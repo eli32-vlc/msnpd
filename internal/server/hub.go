@@ -41,11 +41,16 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
-	mu            sync.Mutex
-	nextJoinOrder uint64
-	participants  map[*switchboardSession]struct{}
-	pendingJoins  int
-	emptySince    time.Time
+	bridgeMu         sync.Mutex
+	mu               sync.Mutex
+	nextJoinOrder    uint64
+	participants     map[*switchboardSession]struct{}
+	pendingJoins     int
+	joining          int
+	emptySince       time.Time
+	bridgeMessages   []bridgeQueuedMessage
+	joinedRealUsers  map[string]time.Time
+	invitedRealUsers map[string]time.Time
 }
 
 func newHub(store *Store) *hub {
@@ -112,6 +117,13 @@ func (h *hub) removeNotification(ns *notificationSession) {
 		}
 	}
 	h.mu.Unlock()
+	if !hasMSNP21Endpoint {
+		for _, c := range h.chatsCopy() {
+			if participant := c.bridgeParticipant(email); participant != nil {
+				c.leave(participant)
+			}
+		}
+	}
 	for _, departure := range leftMultiparties {
 		h.broadcastMultipartyUserLeft(departure.groupID, departure.email, nil)
 		h.broadcastMultipartyGroupClosed(departure.groupID, departure.closedInvitees)
@@ -960,6 +972,46 @@ func (h *hub) createChat(email string) (*chat, string, error) {
 	return c, token, nil
 }
 
+func (h *hub) createBridgeChat() *chat {
+	id := h.nextChatID.Add(1)
+	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	h.mu.Lock()
+	h.chats[id] = c
+	h.mu.Unlock()
+	return c
+}
+
+func (h *hub) chatsCopy() []*chat {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	out := make([]*chat, 0, len(h.chats))
+	for _, c := range h.chats {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	h.mu.RLock()
+	chats := make([]*chat, 0, len(h.chats))
+	for _, c := range h.chats {
+		chats = append(chats, c)
+	}
+	h.mu.RUnlock()
+	var selected *chat
+	selectedScore := 0
+	for _, c := range chats {
+		score := c.bridgeChatMatch(senderEmail, recipientEmail)
+		if score > selectedScore || (score == selectedScore && score > 0 && selected != nil && c.id < selected.id) {
+			selected = c
+			selectedScore = score
+		}
+	}
+	return selected
+}
+
 func (h *hub) createInvite(c *chat, email string) (string, error) {
 	secret, err := randomToken()
 	if err != nil {
@@ -969,6 +1021,15 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 	h.mu.Lock()
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
+	c.mu.Lock()
+	if c.invitedRealUsers == nil {
+		c.invitedRealUsers = make(map[string]time.Time)
+	}
+	c.invitedRealUsers[NormalizeEmail(email)] = time.Now()
+	if c.realParticipantsLocked() == 0 {
+		c.emptySince = time.Now()
+	}
+	c.mu.Unlock()
 	return token, nil
 }
 
@@ -994,6 +1055,202 @@ func (h *hub) peekToken(token, email string) (*chat, error) {
 		return nil, errors.New("invalid switchboard token")
 	}
 	return entry.chat, nil
+}
+
+func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
+	email := NormalizeEmail(user.Email)
+	c.mu.Lock()
+	for participant := range c.participants {
+		if participant.bridge && NormalizeEmail(participant.user.Email) == email {
+			c.mu.Unlock()
+			return participant
+		}
+	}
+	participant := &switchboardSession{server: server, user: user, chat: c, bridge: true}
+	participant.joinOrder = c.nextJoinOrder
+	c.nextJoinOrder++
+	c.participants[participant] = struct{}{}
+	recipients := make([]*switchboardSession, 0, len(c.participants))
+	for existing := range c.participants {
+		if !existing.bridge {
+			recipients = append(recipients, existing)
+		}
+	}
+	c.mu.Unlock()
+	for _, recipient := range recipients {
+		viewerDialect := server.hub.notificationDialectForEndpoint(recipient.user.Email, recipient.machineGUID)
+		args := []string{user.Email, user.DisplayName}
+		if viewerDialect >= 12 {
+			args = append(args, server.hub.switchboardCapabilitiesForEndpoint(user.Email, "", viewerDialect))
+		}
+		recipient.send("JOI", args...)
+	}
+	return participant
+}
+
+func (c *chat) bridgeParticipant(email string) *switchboardSession {
+	email = NormalizeEmail(email)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for participant := range c.participants {
+		if participant.bridge && NormalizeEmail(participant.user.Email) == email {
+			return participant
+		}
+	}
+	return nil
+}
+
+func (c *chat) bridgeChatMatch(senderEmail, recipientEmail string) int {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	hasBridge := false
+	hasRecipient := false
+	for participant := range c.participants {
+		email := NormalizeEmail(participant.user.Email)
+		if participant.bridge && email == senderEmail {
+			hasBridge = true
+		}
+		if !participant.bridge && email == recipientEmail {
+			hasRecipient = true
+		}
+	}
+	if !hasBridge {
+		return 0
+	}
+	if hasRecipient {
+		return 2
+	}
+	_, recipientJoined := c.joinedRealUsers[recipientEmail]
+	_, recipientInvited := c.invitedRealUsers[recipientEmail]
+	if recipientJoined || recipientInvited {
+		return 1
+	}
+	return 0
+}
+
+func (c *chat) needsBridgeInvite(recipientEmail string) bool {
+	recipientEmail = NormalizeEmail(recipientEmail)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for participant := range c.participants {
+		if !participant.bridge && NormalizeEmail(participant.user.Email) == recipientEmail {
+			return false
+		}
+	}
+	invitedAt, invited := c.invitedRealUsers[recipientEmail]
+	if !invited {
+		return true
+	}
+	joinedAt, joined := c.joinedRealUsers[recipientEmail]
+	if joined && !invitedAt.After(joinedAt) {
+		return true
+	}
+	return time.Since(invitedAt) >= switchboardTokenTTL
+}
+
+func (c *chat) realParticipantsLocked() int {
+	count := 0
+	for participant := range c.participants {
+		if !participant.bridge {
+			count++
+		}
+	}
+	return count
+}
+
+func (c *chat) takeQueuedBridgeMessagesLocked(recipientEmail string) []bridgeQueuedMessage {
+	var messages []bridgeQueuedMessage
+	remaining := c.bridgeMessages[:0]
+	for _, message := range c.bridgeMessages {
+		if message.recipientEmail == recipientEmail {
+			messages = append(messages, message)
+		} else {
+			remaining = append(remaining, message)
+		}
+	}
+	c.bridgeMessages = remaining
+	return messages
+}
+
+func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bridgeSendStatus {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	c.bridgeMu.Lock()
+	defer c.bridgeMu.Unlock()
+	c.mu.Lock()
+	recipientOnline := false
+	for participant := range c.participants {
+		if !participant.bridge && !participant.joining && NormalizeEmail(participant.user.Email) == recipientEmail {
+			recipientOnline = true
+			break
+		}
+	}
+	if !recipientOnline {
+		queuedForRecipient := 0
+		queuedBytes := 0
+		for _, message := range c.bridgeMessages {
+			if message.recipientEmail == recipientEmail {
+				queuedForRecipient++
+				queuedBytes += len(message.payload)
+			}
+		}
+		if queuedForRecipient >= bridgeQueuedMessageLimit || queuedBytes+len(payload) > bridgeQueuedByteLimit {
+			c.mu.Unlock()
+			return bridgeSendQueueFull
+		}
+		c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, recipientEmail: recipientEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
+		c.mu.Unlock()
+		return bridgeSendAccepted
+	}
+	queued := c.takeQueuedBridgeMessagesLocked(recipientEmail)
+	c.mu.Unlock()
+	for _, message := range queued {
+		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
+	}
+	if c.broadcastBridgeMessage(senderEmail, recipientEmail, displayName, payload) {
+		return bridgeSendAccepted
+	}
+	return bridgeSendUnavailable
+}
+
+func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	c.mu.Lock()
+	recipients := make([]*switchboardSession, 0, len(c.participants))
+	for participant := range c.participants {
+		if !participant.bridge && !participant.joining && NormalizeEmail(participant.user.Email) == recipientEmail {
+			recipients = append(recipients, participant)
+		}
+	}
+	sort.Slice(recipients, func(i, j int) bool { return recipients[i].joinOrder < recipients[j].joinOrder })
+	c.mu.Unlock()
+	delivered := false
+	for _, participant := range recipients {
+		if err := participant.sendPayload("MSG", []string{senderEmail, displayName}, payload); err == nil {
+			delivered = true
+		}
+	}
+	return delivered
+}
+
+func (c *chat) completeJoin(ss *switchboardSession) {
+	c.bridgeMu.Lock()
+	defer c.bridgeMu.Unlock()
+	c.mu.Lock()
+	if ss.joining {
+		ss.joining = false
+		if c.joining > 0 {
+			c.joining--
+		}
+	}
+	messages := c.takeQueuedBridgeMessagesLocked(NormalizeEmail(ss.user.Email))
+	c.mu.Unlock()
+	for _, message := range messages {
+		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
+	}
 }
 
 func (c *chat) cancelJoin() {
@@ -1023,7 +1280,13 @@ func (c *chat) join(ss *switchboardSession) {
 	}
 	ss.joinOrder = c.nextJoinOrder
 	c.nextJoinOrder++
+	ss.joining = true
+	c.joining++
 	c.participants[ss] = struct{}{}
+	if c.joinedRealUsers == nil {
+		c.joinedRealUsers = make(map[string]time.Time)
+	}
+	c.joinedRealUsers[NormalizeEmail(ss.user.Email)] = time.Now()
 	c.emptySince = time.Time{}
 	c.mu.Unlock()
 }
@@ -1032,6 +1295,12 @@ func (c *chat) leave(ss *switchboardSession) {
 	c.mu.Lock()
 	_, existed := c.participants[ss]
 	delete(c.participants, ss)
+	if ss.joining {
+		ss.joining = false
+		if c.joining > 0 {
+			c.joining--
+		}
+	}
 	lastPop := true
 	for participant := range c.participants {
 		if strings.EqualFold(participant.user.Email, ss.user.Email) {
@@ -1053,14 +1322,14 @@ func (c *chat) leave(ss *switchboardSession) {
 		if participantDialect >= 16 && ss.machineGUID != "" {
 			participant.send("BYE", endpointAddress(ss.user.Email, ss.machineGUID))
 		}
-		if ss.machineGUID == "" || lastPop {
+		if lastPop {
 			participant.send("BYE", ss.user.Email)
 		}
 	}
 }
 
 func (c *chat) noteEmptyLocked() {
-	if len(c.participants) == 0 && c.pendingJoins == 0 && c.emptySince.IsZero() {
+	if c.realParticipantsLocked() == 0 && c.pendingJoins == 0 && c.emptySince.IsZero() {
 		c.emptySince = time.Now()
 	}
 }
@@ -1089,7 +1358,7 @@ func (h *hub) expireSwitchboardState(now time.Time) {
 	for id, c := range h.chats {
 		c.mu.Lock()
 		emptySince := c.emptySince
-		expired := len(c.participants) == 0 && c.pendingJoins == 0 && !emptySince.IsZero() && now.Sub(emptySince) >= switchboardTokenTTL
+		expired := c.realParticipantsLocked() == 0 && c.pendingJoins == 0 && !emptySince.IsZero() && now.Sub(emptySince) >= switchboardTokenTTL
 		c.mu.Unlock()
 		if !expired {
 			continue

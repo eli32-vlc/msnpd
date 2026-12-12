@@ -3926,3 +3926,121 @@ func TestCircleRosterRejectsDeclinedInvitee(t *testing.T) {
 		t.Fatalf("declined invitee circle roster status %d", response.StatusCode)
 	}
 }
+
+func TestMSNP21SwitchboardInterop(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, membership := range []struct{ owner, email, name string }{
+		{"alice@example.com", "bob@example.com", "Bob"},
+		{"bob@example.com", "alice@example.com", "Alice"},
+	} {
+		if _, err := store.AddContact(membership.owner, "FL", membership.email, membership.name); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddContact(membership.owner, "AL", membership.email, membership.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceTokens[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	sendMSNP21UserPUT(t, alice, "alice@example.com", aliceEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+
+	firstBody := "hello legacy switchboard"
+	firstSDG := msnp21GroupSDGPayload("1:bob@example.com", "alice@example.com", aliceEndpoint, firstBody)
+	alice.sendPayload("SDG", []string{"6"}, firstSDG)
+	rng := bob.expect("RNG")
+	if len(rng.Args) < 6 || rng.Args[4] != "alice@example.com" {
+		t.Fatalf("unexpected bridge RNG args %#v", rng.Args)
+	}
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer bobSB.conn.Close()
+	bobSB.send("ANS", "1", "bob@example.com;"+bobEndpoint, rng.Args[3], rng.Args[0])
+	iro := bobSB.expect("IRO")
+	if len(iro.Args) < 5 || iro.Args[3] != "alice@example.com" {
+		t.Fatalf("unexpected bridge roster entry %#v", iro.Args)
+	}
+	bobSB.expect("ANS")
+	bridgedText := bobSB.expect("MSG")
+	if len(bridgedText.Args) < 2 || bridgedText.Args[0] != "alice@example.com" || !strings.Contains(string(bridgedText.Payload), firstBody) {
+		t.Fatalf("unexpected MSNP21-to-switchboard message %#v %q", bridgedText.Args, bridgedText.Payload)
+	}
+
+	legacyBody := "hello msnp21"
+	legacyPayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + legacyBody)
+	bobSB.sendPayload("MSG", []string{"2", "A"}, legacyPayload)
+	bobSB.expect("ACK")
+	sdg := alice.expect("SDG")
+	sdgText := string(sdg.Payload)
+	if !strings.Contains(sdgText, "From: 1:bob@example.com;epid="+msnp21ZeroEndpoint) || !strings.Contains(sdgText, "Message-Type: Text") || !strings.HasSuffix(sdgText, legacyBody) {
+		t.Fatalf("unexpected switchboard-to-MSNP21 message %q", sdgText)
+	}
+	zeroReplyBody := "reply to zero endpoint"
+	zeroReply := msnp21GroupSDGPayload("1:bob@example.com;epid="+msnp21ZeroEndpoint, "alice@example.com", aliceEndpoint, zeroReplyBody)
+	alice.sendPayload("SDG", []string{"60"}, zeroReply)
+	zeroLegacy := bobSB.expect("MSG")
+	if !strings.Contains(string(zeroLegacy.Payload), zeroReplyBody) {
+		t.Fatalf("zero-endpoint MSNP21 reply did not bridge %q", zeroLegacy.Payload)
+	}
+
+	typingPayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/x-msmsgscontrol\r\nTypingUser: bob@example.com\r\n\r\n\r\n")
+	bobSB.sendPayload("MSG", []string{"20", "A"}, typingPayload)
+	bobSB.expect("ACK")
+	typingSDG := alice.expect("SDG")
+	if !strings.Contains(string(typingSDG.Payload), "Message-Type: Control/Typing") {
+		t.Fatalf("legacy typing notification did not bridge %q", typingSDG.Payload)
+	}
+	nudgeBody := "\r\n"
+	nudgeSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + aliceEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Nudge\r\nContent-Type: Text/plain; charset=UTF-8\r\nContent-Length: " + fmt.Sprint(len(nudgeBody)) + "\r\n\r\n" + nudgeBody)
+	alice.sendPayload("SDG", []string{"61"}, nudgeSDG)
+	nudgeMSG := bobSB.expect("MSG")
+	if !strings.Contains(string(nudgeMSG.Payload), "Content-Type: text/x-msnmsgr-datacast") || !strings.Contains(string(nudgeMSG.Payload), "ID: 1") {
+		t.Fatalf("MSNP21 nudge did not bridge %q", nudgeMSG.Payload)
+	}
+
+	bobSB.send("OUT")
+	bobSB.expectClosed()
+
+	bob.send("XFR", "6", "SB")
+	xfr := bob.expect("XFR")
+	if len(xfr.Args) < 5 {
+		t.Fatalf("unexpected legacy switchboard XFR %#v", xfr.Args)
+	}
+	creatorSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer creatorSB.conn.Close()
+	creatorSB.send("USR", "1", "bob@example.com;"+bobEndpoint, xfr.Args[4])
+	creatorSB.expect("USR")
+	creatorSB.send("CAL", "2", "alice@example.com")
+	creatorSB.expect("CAL")
+	creatorSB.sendPayload("MSG", []string{"3", "A"}, legacyPayload)
+	creatorSB.expect("ACK")
+	invitedSDG := alice.expect("SDG")
+	if !strings.Contains(string(invitedSDG.Payload), legacyBody) {
+		t.Fatalf("legacy invitation message did not reach MSNP21 %q", invitedSDG.Payload)
+	}
+	replyBody := "reply through bridge"
+	alice.sendPayload("SDG", []string{"7"}, msnp21GroupSDGPayload("1:bob@example.com", "alice@example.com", aliceEndpoint, replyBody))
+	reply := creatorSB.expect("MSG")
+	if !strings.Contains(string(reply.Payload), replyBody) {
+		t.Fatalf("MSNP21 reply did not reach inviting switchboard %q", reply.Payload)
+	}
+	alice.conn.Close()
+	bye := creatorSB.expect("BYE")
+	if len(bye.Args) == 0 || bye.Args[0] != "alice@example.com" {
+		t.Fatalf("unexpected bridge signout BYE %#v", bye.Args)
+	}
+}
