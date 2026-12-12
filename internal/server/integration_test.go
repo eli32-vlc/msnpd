@@ -2183,6 +2183,21 @@ func TestMultipartyBridgeMembershipAndDirectRoutingBoundaries(t *testing.T) {
 	if direct := server.hub.findBridgeChat("alice@example.com", "bob@example.com"); direct != directChat {
 		t.Fatalf("direct bridge routing did not select the direct chat: %#v", direct)
 	}
+
+	revokedChat := server.hub.ensureMultipartyBridgeChat(groupID)
+	revokedToken, err := server.hub.createInvite(revokedChat, "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := server.hub.acceptMultipartyLegacyJoin(groupID, "bob@example.com"); !ok {
+		t.Fatal("legacy switchboard join did not activate multiparty membership")
+	}
+	if removed, _ := server.hub.removeMultipartyMember(groupID, "bob@example.com"); !removed {
+		t.Fatal("multiparty member was not removed for token revocation")
+	}
+	if _, err := server.hub.consumeToken(revokedToken, "bob@example.com", revokedChat.id); err == nil {
+		t.Fatal("multiparty removal did not revoke outstanding legacy invitation")
+	}
 }
 
 func TestLegacyOnlyGroupMigratesWhenInvitingFirstModernMember(t *testing.T) {
@@ -2314,6 +2329,9 @@ func TestOutstandingLegacyInviteJoinsMigratedMultiparty(t *testing.T) {
 	invite := expectMultipartyNFY(t, bob)
 	groupAddress := msnp21GroupAddress(t, invite.Payload)
 	joinMSNP21Multiparty(t, bob, "bob@example.com", bobEndpoint, groupAddress, "5")
+
+	aliceSB.send("CAL", "5", "dave@example.com")
+	aliceSB.expect("CAL")
 
 	daveSB := dialTestClient(t, cfg.SwitchboardAddr)
 	defer daveSB.conn.Close()

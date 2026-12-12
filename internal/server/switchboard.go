@@ -334,16 +334,18 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 			s.send("215", trid)
 			return
 		}
-		if !s.server.hub.inviteMultipartyMembers(multipartyGroupID, s.user.Email, []string{invitee.Email}) {
-			s.send("217", trid)
-			return
-		}
-		multipartyInvite = true
-		for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
-			if ns.dialect >= 21 {
-				sendMultipartyInviteNotification(ns, invitee.Email, multipartyGroupID)
+		if hasMSNP21Endpoint {
+			if !s.server.hub.inviteMultipartyMembers(multipartyGroupID, s.user.Email, []string{invitee.Email}) {
+				s.send("217", trid)
+				return
+			}
+			for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
+				if ns.dialect >= 21 {
+					sendMultipartyInviteNotification(ns, invitee.Email, multipartyGroupID)
+				}
 			}
 		}
+		multipartyInvite = true
 	} else if hasMSNP21Endpoint {
 		s.chat.joinBridge(s.server, invitee)
 	}

@@ -183,6 +183,30 @@ func (h *hub) joinMultipartyLegacyMember(groupID, email string) (newlyAccepted b
 	}
 }
 
+func (h *hub) acceptMultipartyLegacyJoin(groupID, email string) (newlyAccepted bool, ok bool) {
+	email = NormalizeEmail(email)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	group := h.multiparties[groupID]
+	if group == nil {
+		return false, false
+	}
+	switch group.members[email] {
+	case multipartyStateAccepted:
+		return false, true
+	case multipartyStatePending:
+		group.members[email] = multipartyStateAccepted
+		group.activated = true
+		return true, true
+	case "":
+		group.members[email] = multipartyStateAccepted
+		group.activated = true
+		return true, true
+	default:
+		return false, false
+	}
+}
+
 func (h *hub) inviteMultipartyMembers(groupID, actorEmail string, emails []string) bool {
 	actorEmail = NormalizeEmail(actorEmail)
 	h.mu.Lock()
@@ -232,6 +256,11 @@ func (h *hub) removeMultipartyMember(groupID, email string) (removed bool, close
 		return false, nil
 	}
 	delete(group.members, email)
+	for token, entry := range h.tokens {
+		if strings.EqualFold(entry.email, email) && entry.chat.multipartyGroupID() == groupID {
+			delete(h.tokens, token)
+		}
+	}
 	if len(group.members) == 0 || (group.activated && !multipartyHasAcceptedMember(group)) {
 		closedInvitees = multipartyPendingMembers(group)
 		delete(h.multiparties, groupID)
@@ -331,6 +360,7 @@ func (n *notificationSession) sendMultipartyRoster(groupID string, snapshot mult
 }
 
 func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail string) string {
+	actorEmail = NormalizeEmail(actorEmail)
 	if groupID := c.multipartyGroupID(); groupID != "" {
 		return groupID
 	}
@@ -381,29 +411,17 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 	if _, ok := s.hub.joinMultipartyLegacyMember(groupID, actorEmail); !ok {
 		return ""
 	}
-	actorEmail = NormalizeEmail(actorEmail)
-	inviteeEmail = NormalizeEmail(inviteeEmail)
-	participants := make(map[string]bool, len(existing))
-	invitees := make([]string, 0, len(existing)+len(outstandingInvites))
+	invitees := make([]string, 0, len(existing))
 	for _, email := range existing {
-		participants[email] = true
 		if email != actorEmail {
 			invitees = append(invitees, email)
 		}
-	}
-	for _, email := range outstandingInvites {
-		if participants[email] || email == actorEmail || email == inviteeEmail {
-			continue
-		}
-		invitees = append(invitees, email)
 	}
 	if len(invitees) != 0 && !s.hub.inviteMultipartyMembers(groupID, actorEmail, invitees) {
 		return ""
 	}
 	for _, email := range invitees {
-		if participants[email] {
-			s.hub.joinMultipartyLegacyMember(groupID, email)
-		}
+		s.hub.joinMultipartyLegacyMember(groupID, email)
 	}
 	for _, email := range existing {
 		s.ensureMultipartyBridgeRepresentation(groupID, email)
@@ -452,7 +470,7 @@ func (s *Server) removeMultipartyBridgeRepresentation(groupID, email string) {
 }
 
 func (s *Server) completeMultipartyLegacyJoin(groupID, email string) {
-	newlyAccepted, ok := s.hub.joinMultipartyLegacyMember(groupID, email)
+	newlyAccepted, ok := s.hub.acceptMultipartyLegacyJoin(groupID, email)
 	if !ok {
 		return
 	}
