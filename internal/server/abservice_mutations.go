@@ -259,8 +259,15 @@ func (s *Server) removeContactResource(user *User, targetEmail string, breakConn
 			sendFLN(session, targetEmail)
 		}
 	}
-	if _, err := s.store.DeleteContactResource(user.Email, targetEmail); err != nil && !errors.Is(err, ErrContactMissing) {
-		return err
+	deleteMutation, deleteErr := s.store.DeleteContactResource(user.Email, targetEmail)
+	if deleteErr != nil && !errors.Is(deleteErr, ErrContactMissing) {
+		return deleteErr
+	}
+	if deleteErr == nil && deleteMutation.ForwardRemoved {
+		s.notifyReverseMembership(targetEmail, user, deleteMutation.ReverseRevision, false, false)
+		for _, session := range s.hub.notificationSessions(user.Email) {
+			sendFLN(session, targetEmail)
+		}
 	}
 	if !breakConnection {
 		return nil

@@ -1250,6 +1250,7 @@ type ContactMutation struct {
 	Revision        int
 	ReverseRevision int
 	ForwardAdded    bool
+	ForwardRemoved  bool
 	PendingReverse  bool
 }
 
@@ -1505,43 +1506,77 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 	return mutation, nil
 }
 
-func (s *Store) DeleteContactResource(ownerEmail, targetEmail string) (int, error) {
+func (s *Store) DeleteContactResource(ownerEmail, targetEmail string) (*ContactMutation, error) {
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	targetEmail = NormalizeEmail(targetEmail)
+	var target *User
+	if !ValidTelephoneAddress(targetEmail) {
+		if user, err := s.GetUser(targetEmail); err == nil {
+			target = user
+		}
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer tx.Rollback()
-	now := s.nextSyncTime()
-	res, err := tx.Exec(`UPDATE contacts SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`, now, owner.ID, targetEmail)
+	var forwardInt, deletedInt int
+	err = tx.QueryRow(`SELECT forward, deleted FROM contacts WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail).Scan(&forwardInt, &deletedInt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrContactMissing
+	}
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	if deletedInt != 0 {
+		return nil, ErrContactMissing
+	}
+	now := s.nextSyncTime()
+	forwardRemoved := forwardInt != 0
+	updateSQL := `UPDATE contacts SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`
+	args := []any{now, owner.ID, targetEmail}
+	if forwardRemoved {
+		updateSQL = `UPDATE contacts SET deleted = 1, forward = 0, updated_at = ?, forward_changed_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`
+		args = []any{now, now, owner.ID, targetEmail}
+	}
+	res, err := tx.Exec(updateSQL, args...)
+	if err != nil {
+		return nil, err
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	if affected == 0 {
-		return 0, ErrContactMissing
+		return nil, ErrContactMissing
 	}
 	if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
-		return 0, err
+		return nil, err
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	mutation := &ContactMutation{Revision: revision, ForwardRemoved: forwardRemoved}
+	if forwardRemoved {
+		mutation.ReverseRevision = revision
+		if target != nil && target.ID != owner.ID {
+			mutation.ReverseRevision, err = s.bumpRevision(tx, target.ID)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return nil, err
 	}
-	return revision, nil
+	return mutation, nil
 }
 
 func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string, reverseChanged bool) (*ContactMutation, error) {

@@ -515,6 +515,30 @@ func TestCombinedContactsDistinguishesConnectionRemovalFromResourceDeletion(t *t
 	}
 }
 
+func TestDeleteContactResourceClearsForwardConnection(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	mutation, err := store.DeleteContactResource("alice@example.com", "bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mutation.ForwardRemoved {
+		t.Fatal("resource deletion did not report forward connection removal")
+	}
+	contact, err := store.ContactFlags("alice@example.com", "bob@example.com")
+	if err != nil || contact.Forward || !contact.Deleted {
+		t.Fatalf("resource deletion left contradictory contact state %#v: %v", contact, err)
+	}
+}
+
 func TestGroupIDsReuseLegacySlotsWithoutReusingGUIDs(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
