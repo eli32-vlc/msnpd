@@ -7,7 +7,10 @@ import (
 	"strings"
 )
 
-const bridgeQueuedMessageLimit = 32
+const (
+	bridgeQueuedMessageLimit = 32
+	bridgeQueuedByteLimit    = 1024 * 1024
+)
 
 type bridgeSendStatus int
 

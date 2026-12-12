@@ -1189,12 +1189,14 @@ func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName
 	}
 	if !recipientOnline {
 		queuedForRecipient := 0
+		queuedBytes := 0
 		for _, message := range c.bridgeMessages {
 			if message.recipientEmail == recipientEmail {
 				queuedForRecipient++
+				queuedBytes += len(message.payload)
 			}
 		}
-		if queuedForRecipient >= bridgeQueuedMessageLimit {
+		if queuedForRecipient >= bridgeQueuedMessageLimit || queuedBytes+len(payload) > bridgeQueuedByteLimit {
 			c.mu.Unlock()
 			return bridgeSendQueueFull
 		}
