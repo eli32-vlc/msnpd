@@ -695,7 +695,7 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 	for _, userCircle := range userCircles {
 		active := userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse
 		if scope.delta {
-			if userCircle.Membership.BlockingChangedAt > scope.sinceMS {
+			if userCircle.Membership.UpdatedAt > scope.sinceMS {
 				renderCirclePseudoContact(&out, userCircle, soapTimeFromMilli(userCircle.Membership.UpdatedAt))
 			}
 		} else if active {
