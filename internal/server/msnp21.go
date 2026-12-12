@@ -107,6 +107,18 @@ func userDataPayloadField(payload []byte, name string) string {
 	return userDataPayloadFields(payload)[name]
 }
 
+func mergeUserDataPayloadFields(existing []byte, updates map[string]string) ([]byte, bool) {
+	fields := userDataPayloadFields(existing)
+	for field, value := range updates {
+		fields[field] = value
+	}
+	merged := renderUserDataPayload(fields)
+	if len(merged) > maxUUXPayloadBytes {
+		return nil, false
+	}
+	return merged, true
+}
+
 func msnp21Capabilities(value string) string {
 	if value == "" {
 		return "0:0"
@@ -564,16 +576,20 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.setPresence(status, capabilities, msnobj)
 	}
 	if psmSet || currentMediaSet || len(personalFields) != 0 {
-		oldUUX := n.server.hub.userUUXPayload(n.user.Email)
-		fields := userDataPayloadFields(oldUUX)
+		updates := make(map[string]string, len(personalFields)+2)
 		if psmSet {
-			fields["PSM"] = psm
+			updates["PSM"] = psm
 		}
 		if currentMediaSet {
-			fields["CurrentMedia"] = currentMedia
+			updates["CurrentMedia"] = currentMedia
 		}
 		for field, value := range personalFields {
-			fields[field] = value
+			updates[field] = value
+		}
+		merged, ok := mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), updates)
+		if !ok {
+			n.send("201", trid)
+			return
 		}
 		if psmSet {
 			if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
@@ -581,7 +597,7 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 				return
 			}
 		}
-		n.server.hub.setUserUUX(n.user.Email, renderUserDataPayload(fields))
+		n.server.hub.setUserUUX(n.user.Email, merged)
 	}
 
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})

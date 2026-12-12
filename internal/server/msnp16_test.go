@@ -1,6 +1,9 @@
 package server
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNormalizeMachineGUID(t *testing.T) {
 	guid, ok := normalizeMachineGUID("{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
@@ -35,5 +38,23 @@ func TestBaseOnlyPresenceReplacesEndpointCapabilities(t *testing.T) {
 	n.setPresence("NLN", "42", "")
 	if got := n.endpointSnapshot().capabilities; got != "42" {
 		t.Fatalf("stale endpoint capabilities %q", got)
+	}
+}
+
+func TestMergeUserDataPayloadFieldsBounded(t *testing.T) {
+	existing := renderUserDataPayload(map[string]string{
+		"PSM":   "base",
+		"Scene": strings.Repeat("x", maxUUXPayloadBytes/2),
+	})
+	merged, ok := mergeUserDataPayloadFields(existing, map[string]string{"RUM": "small update"})
+	if !ok {
+		t.Fatal("small presence merge rejected")
+	}
+	fields := userDataPayloadFields(merged)
+	if fields["PSM"] != "base" || fields["RUM"] != "small update" || len(fields["Scene"]) != maxUUXPayloadBytes/2 {
+		t.Fatalf("unexpected merged fields %#v", fields)
+	}
+	if _, ok := mergeUserDataPayloadFields(existing, map[string]string{"SignatureSound": strings.Repeat("y", maxUUXPayloadBytes)}); ok {
+		t.Fatal("oversized cumulative presence payload accepted")
 	}
 }
