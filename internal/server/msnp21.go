@@ -469,6 +469,9 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.setPrivateEndpointData(update.name, update.nameSet, update.idle, update.idleSet, update.clientType, update.clientTypeSet, update.state, update.stateSet)
 	}
 
+	if first && psmSet && psm == "" {
+		psmSet = false
+	}
 	if newStatus != "" {
 		n.setPresence(newStatus, capabilities, msnobj)
 	} else if msnobjSet {

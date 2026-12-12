@@ -1399,6 +1399,10 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	}
 	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
 	bobToken, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	roamingStatus := "roaming sign-in status"
+	if err := store.UpdateStorageProfile("alice@example.com", nil, &roamingStatus); err != nil {
+		t.Fatal(err)
+	}
 
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
 	dispatch.send("VER", "1", "MSNP21", "MSNP20", "MSNP19", "MSNP18", "MSNP17", "CVR0")
@@ -1442,7 +1446,7 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 
 	initial := expectNFYFrom(t, bob, "1:alice@example.com")
 	initialText := string(initial.Payload)
-	if len(initial.Args) != 1 || initial.Args[0] != "PUT" || !strings.Contains(initialText, "Content-Type: application/user+xml") || !strings.Contains(initialText, "NotifType: Full") || !strings.Contains(initialText, "From: 1:alice@example.com") || !strings.Contains(initialText, "<Status>NLN</Status>") || !strings.Contains(initialText, "<FriendlyName>Alice</FriendlyName>") || !strings.Contains(initialText, `epid="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"`) || !strings.Contains(initialText, `<sep n="PE"`) {
+	if len(initial.Args) != 1 || initial.Args[0] != "PUT" || !strings.Contains(initialText, "Content-Type: application/user+xml") || !strings.Contains(initialText, "NotifType: Full") || !strings.Contains(initialText, "From: 1:alice@example.com") || !strings.Contains(initialText, "<Status>NLN</Status>") || !strings.Contains(initialText, "<FriendlyName>Alice</FriendlyName>") || !strings.Contains(initialText, "<PSM>roaming sign-in status</PSM>") || !strings.Contains(initialText, `epid="{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"`) || !strings.Contains(initialText, `<sep n="PE"`) {
 		t.Fatalf("unexpected MSNP21 initial presence %#v %q", initial.Args, initialText)
 	}
 
@@ -1465,6 +1469,10 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	currentAlice, err := store.GetUser("alice@example.com")
 	if err != nil || currentAlice.DisplayName != "Alice" {
 		t.Fatalf("second endpoint did not restore display name: %#v %v", currentAlice, err)
+	}
+	aliceProfile, err := store.EnsureStorageProfile("alice@example.com")
+	if err != nil || aliceProfile.PersonalStatus != "msnp21 status" {
+		t.Fatalf("initial blank PSM erased roaming status: %#v %v", aliceProfile, err)
 	}
 
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "62", `<user><sep n="IM"><Capabilities>42:8</Capabilities></sep></user>`)
