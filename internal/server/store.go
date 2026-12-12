@@ -2477,9 +2477,6 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 		if (!contact.Owned || contact.Deleted) && !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
 			continue
 		}
-		if contact.Owned && contact.Deleted && !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
-			continue
-		}
 		contacts = append(contacts, contact)
 	}
 	return contacts, nil
