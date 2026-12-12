@@ -31,6 +31,10 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 		if !legacyData {
 			return false
 		}
+		merged, ok := mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), userDataPayloadFields(payload))
+		if !ok {
+			return false
+		}
 		if root, err := parseXMLTree(payload); err == nil {
 			if psmNode := xmlChild(root, "PSM"); psmNode != nil {
 				psm := xmlText(psmNode)
@@ -41,10 +45,6 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 					return false
 				}
 			}
-		}
-		merged, ok := mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), userDataPayloadFields(payload))
-		if !ok {
-			return false
 		}
 		n.server.hub.setUserUUX(n.user.Email, merged)
 	case "EndpointData":
