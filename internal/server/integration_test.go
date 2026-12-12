@@ -6055,6 +6055,13 @@ func TestModernCompanionServices(t *testing.T) {
 		t.Fatalf("unexpected directory GetMany response:\n%s", manyText)
 	}
 
+	tooManyDirectoryIDs := strings.Repeat(`<ProfileId><Ns1>Cid</Ns1><V1>`+bobCID+`</V1><Ns2>Unspecified</Ns2></ProfileId>`, 257)
+	tooManyDirectory := postXML("/profile/profile.asmx", directorySOAP("GetMany", `<ViewName>WLX.DC.CoreProfile</ViewName><Ids>`+tooManyDirectoryIDs+`</Ids>`))
+	tooManyDirectoryText := readResponseText(t, tooManyDirectory)
+	if !strings.Contains(tooManyDirectoryText, `<faultstring>too many profile identifiers</faultstring>`) {
+		t.Fatalf("oversized Directory batch was accepted: %s", tooManyDirectoryText)
+	}
+
 	whatsUpBody := `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Header><WNApplicationHeader xmlns="http://www.msn.com/webservices/AddressBook"><ApplicationId>996CDE1E-AA53-4477-B943-2BE802EA6166</ApplicationId></WNApplicationHeader><WNAuthHeader xmlns="http://www.msn.com/webservices/AddressBook"><TicketToken>t=` + tokens[tokenDomainWhatsUp] + `&amp;p=</TicketToken></WNAuthHeader></soap:Header><soap:Body><GetContactsRecentActivity xmlns="http://www.msn.com/webservices/AddressBook"><entityHandle><Cid>` + aliceCID + `</Cid></entityHandle><locales><string>en-US</string></locales><count>50</count></GetContactsRecentActivity></soap:Body></soap:Envelope>`
 	whatsUpResponse := postXML("/whatsnew/whatsnewservice.asmx", whatsUpBody)
 	whatsUpText := readResponseText(t, whatsUpResponse)
