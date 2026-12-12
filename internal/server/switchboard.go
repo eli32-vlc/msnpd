@@ -363,7 +363,7 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	}
 	for i, ns := range recipients {
 		rngArgs := []string{
-			fmt.Sprint(s.chat.id), s.server.publicServiceAddr("switchboard", s.server.cfg.SwitchboardAddr),
+			fmt.Sprint(s.chat.id), s.server.publicServiceAddrWithOverride("switchboard", s.server.cfg.SwitchboardAddr, s.server.cfg.SwitchboardPublicAddr),
 			"CKI", tokens[i], s.user.Email, s.user.DisplayName,
 		}
 		if ns.dialect >= 13 {
@@ -384,7 +384,24 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	}
 }
 
+func validDataMessagePayload(payload []byte) bool {
+	headers, _, ok := parseLegacyMIME(payload)
+	if !ok || strings.TrimSpace(headers["mime-version"]) != "1.0" {
+		return false
+	}
+	switch legacyContentType(headers) {
+	case "application/x-msnmsgrp2p", "application/octet-stream":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *switchboardSession) handleMsg(trid, ackType string, payload []byte) {
+	if ackType == "D" && !validDataMessagePayload(payload) {
+		s.send("282", trid)
+		return
+	}
 	recipients := s.chat.roster(s)
 	delivered := 0
 	for _, recipient := range recipients {

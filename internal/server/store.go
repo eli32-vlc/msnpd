@@ -144,6 +144,11 @@ type UserTile struct {
 	UpdatedAt       time.Time
 }
 
+type UserTileSummary struct {
+	StaticSize int
+	UpdatedAt  time.Time
+}
+
 const (
 	circleRoleEmpty                = 0
 	circleRoleAdmin                = 1
@@ -1520,6 +1525,24 @@ func (s *Store) CircleMaxMembershipSyncTime(circleID string) (int64, error) {
 	return maxSync, err
 }
 
+func (s *Store) UserTileSummary(email string) (*UserTileSummary, error) {
+	row := s.db.QueryRow(
+		`SELECT length(t.static_data), t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
+		NormalizeEmail(email),
+	)
+	var summary UserTileSummary
+	var updatedAt int64
+	err := row.Scan(&summary.StaticSize, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	summary.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return &summary, nil
+}
+
 func (s *Store) UserTile(email string) (*UserTile, error) {
 	row := s.db.QueryRow(
 		`SELECT t.mime_type, t.static_data, t.small_data, t.dynamic_mime_type, t.dynamic_data, t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
@@ -1898,6 +1921,151 @@ func (s *Store) DeleteContactResource(ownerEmail, targetEmail string) (*ContactM
 		return nil, err
 	}
 	return mutation, nil
+}
+
+type DeletedAddressBookContact struct {
+	Email           string
+	ForwardRemoved  bool
+	AllowRemoved    bool
+	BlockRemoved    bool
+	ReverseRevision int
+}
+
+type AddressBookDeletion struct {
+	Revision int
+	Contacts []DeletedAddressBookContact
+}
+
+func (s *Store) DeleteAddressBook(ownerEmail string) (*AddressBookDeletion, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT contact_email, forward, allow, block FROM contacts WHERE user_id = ? AND (deleted = 0 OR forward != 0 OR allow != 0 OR block != 0) ORDER BY contact_email`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	deletion := &AddressBookDeletion{}
+	for rows.Next() {
+		var email string
+		var forward, allow, block int
+		if err := rows.Scan(&email, &forward, &allow, &block); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		deletion.Contacts = append(deletion.Contacts, DeletedAddressBookContact{
+			Email:          NormalizeEmail(email),
+			ForwardRemoved: forward != 0,
+			AllowRemoved:   allow != 0,
+			BlockRemoved:   block != 0,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	groupRows, err := tx.Query(`SELECT guid, name, sort_order FROM user_groups WHERE user_id = ? AND group_id != 0 AND deleted = 0`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	type deletedGroup struct {
+		guid  string
+		name  string
+		order int
+	}
+	var groups []deletedGroup
+	for groupRows.Next() {
+		var group deletedGroup
+		if err := groupRows.Scan(&group.guid, &group.name, &group.order); err != nil {
+			groupRows.Close()
+			return nil, err
+		}
+		groups = append(groups, group)
+	}
+	if err := groupRows.Err(); err != nil {
+		groupRows.Close()
+		return nil, err
+	}
+	groupRows.Close()
+
+	now := s.nextSyncTime()
+	if _, err := tx.Exec(
+		`UPDATE contacts SET deleted = 1, forward = 0, allow = 0, block = 0, updated_at = ?,
+		 forward_changed_at = CASE WHEN forward != 0 THEN ? ELSE forward_changed_at END,
+		 allow_changed_at = CASE WHEN allow != 0 THEN ? ELSE allow_changed_at END,
+		 block_changed_at = CASE WHEN block != 0 THEN ? ELSE block_changed_at END
+		 WHERE user_id = ? AND (deleted = 0 OR forward != 0 OR allow != 0 OR block != 0)`,
+		now, now, now, now, owner.ID,
+	); err != nil {
+		return nil, err
+	}
+	for _, table := range []string{"contact_group_memberships", "contact_profile_fragments", "contact_properties", "dynamic_items"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, owner.ID); err != nil {
+			return nil, err
+		}
+	}
+	for _, contact := range deletion.Contacts {
+		if !contact.ForwardRemoved {
+			continue
+		}
+		var targetID int64
+		err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, contact.Email).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE pending_memberships SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`, now, targetID, owner.Email); err != nil {
+			return nil, err
+		}
+	}
+	for _, group := range groups {
+		if _, err := tx.Exec(`INSERT INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)`, owner.ID, group.guid, group.name, group.order, now); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id != 0`, owner.ID); err != nil {
+		return nil, err
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	deletion.Revision = revision
+	for i, contact := range deletion.Contacts {
+		if !contact.ForwardRemoved {
+			continue
+		}
+		var targetID int64
+		err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, contact.Email).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			deletion.Contacts[i].ReverseRevision = revision
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if targetID == owner.ID {
+			deletion.Contacts[i].ReverseRevision = revision
+			continue
+		}
+		deletion.Contacts[i].ReverseRevision, err = s.bumpRevision(tx, targetID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return deletion, nil
 }
 
 func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string, reverseChanged bool) (*ContactMutation, error) {

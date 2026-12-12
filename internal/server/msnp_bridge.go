@@ -286,7 +286,7 @@ func (s *Server) deliverLegacyMessageToMSNP21Multiparty(groupID, recipientEmail,
 
 func (s *Server) sendBridgeRNG(recipient *notificationSession, c *chat, token string, sender *User) {
 	rngArgs := []string{
-		fmt.Sprint(c.id), s.publicServiceAddr("switchboard", s.cfg.SwitchboardAddr),
+		fmt.Sprint(c.id), s.publicServiceAddrWithOverride("switchboard", s.cfg.SwitchboardAddr, s.cfg.SwitchboardPublicAddr),
 		"CKI", token, sender.Email, sender.DisplayName,
 	}
 	if recipient.dialect >= 13 {

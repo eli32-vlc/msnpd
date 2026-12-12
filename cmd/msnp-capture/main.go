@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,8 @@ import (
 
 type event struct {
 	Time          string            `json:"time"`
+	ConnID        uint64            `json:"conn_id,omitempty"`
+	ClientAddr    string            `json:"client_addr,omitempty"`
 	Direction     string            `json:"direction"`
 	Line          string            `json:"line"`
 	Headers       map[string]string `json:"headers,omitempty"`
@@ -38,11 +41,14 @@ type logger struct {
 	enc    *json.Encoder
 	errOut io.Writer
 	failed bool
+	nextID atomic.Uint64
 }
 
-func (l *logger) write(direction string, frame capture.Frame) error {
+func (l *logger) write(direction string, frame capture.Frame, connID uint64, clientAddr string) error {
 	e := event{
 		Time:          time.Now().UTC().Format(time.RFC3339Nano),
+		ConnID:        connID,
+		ClientAddr:    clientAddr,
 		Direction:     direction,
 		Line:          frame.Line,
 		PayloadLength: len(frame.Payload),
@@ -105,6 +111,8 @@ func run() error {
 	upstreamAddr := flag.String("upstream", "127.0.0.1:1863", "upstream server address")
 	outPath := flag.String("out", "capture.jsonl", "capture output path")
 	mode := flag.String("mode", "msnp", "capture mode: msnp or http")
+	tlsCert := flag.String("tls-cert", "", "TLS certificate file for HTTP capture")
+	tlsKey := flag.String("tls-key", "", "TLS private key file for HTTP capture")
 	flag.Parse()
 
 	out, err := os.OpenFile(*outPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -125,7 +133,10 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath)
+		if (*tlsCert == "") != (*tlsKey == "") {
+			return errors.New("-tls-cert and -tls-key must be provided together")
+		}
+		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath, *tlsCert, *tlsKey)
 	}
 	if *mode != "msnp" {
 		return fmt.Errorf("unsupported mode %q", *mode)
@@ -149,11 +160,11 @@ func run() error {
 			}
 			return err
 		}
-		go proxy(client, *upstreamAddr, log)
+		go proxy(client, *upstreamAddr, log, log.nextID.Add(1))
 	}
 }
 
-func proxy(client net.Conn, upstreamAddr string, log *logger) {
+func proxy(client net.Conn, upstreamAddr string, log *logger, connID uint64) {
 	defer client.Close()
 	upstream, err := net.DialTimeout("tcp", upstreamAddr, 10*time.Second)
 	if err != nil {
@@ -162,12 +173,13 @@ func proxy(client net.Conn, upstreamAddr string, log *logger) {
 	defer upstream.Close()
 
 	done := make(chan struct{}, 2)
-	go relay(client, upstream, "server-to-client", log, done)
-	go relay(upstream, client, "client-to-server", log, done)
+	clientAddr := client.RemoteAddr().String()
+	go relay(client, upstream, "server-to-client", log, done, connID, clientAddr)
+	go relay(upstream, client, "client-to-server", log, done, connID, clientAddr)
 	<-done
 }
 
-func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{}) {
+func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{}, connID uint64, clientAddr string) {
 	defer func() { done <- struct{}{} }()
 	parser := &capture.Parser{}
 	buf := make([]byte, 32*1024)
@@ -176,7 +188,7 @@ func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{
 		if n > 0 {
 			chunk := append([]byte(nil), buf[:n]...)
 			for _, frame := range parser.Feed(chunk) {
-				if err := log.write(direction, frame); err != nil {
+				if err := log.write(direction, frame, connID, clientAddr); err != nil {
 					return
 				}
 			}
@@ -252,7 +264,7 @@ func (t *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
-func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string, log *logger, outPath string) error {
+func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string, log *logger, outPath, tlsCert, tlsKey string) error {
 	if !strings.Contains(upstreamAddr, "://") {
 		upstreamAddr = "http://" + upstreamAddr
 	}
@@ -275,7 +287,11 @@ func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string,
 		_ = server.Shutdown(shutdownCtx)
 	}()
 	fmt.Printf("capturing HTTP %s -> %s into %s\n", ln.Addr().String(), target.String(), outPath)
-	err = server.Serve(ln)
+	if tlsCert != "" {
+		err = server.ServeTLS(ln, tlsCert, tlsKey)
+	} else {
+		err = server.Serve(ln)
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

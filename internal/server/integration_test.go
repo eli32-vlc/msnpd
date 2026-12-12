@@ -233,6 +233,31 @@ func loginMSNP(t *testing.T, cfg Config, store *Store, version, email, password 
 	return notification
 }
 
+func TestMSNP2CTPLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	notification := dialTestClient(t, cfg.NotificationAddr)
+	notification.send("VER", "1", "MSNP2", "CVR0")
+	notification.expect("VER")
+	notification.send("INF", "2")
+	notification.expect("INF")
+	notification.send("USR", "3", "CTP", "I", "alice@example.com", "secret")
+	response := notification.expect("USR")
+	if len(response.Args) < 4 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected CTP login response %#v", response.Args)
+	}
+
+	legacy := dialTestClient(t, cfg.NotificationAddr)
+	legacy.send("VER", "1", "MSNP3", "CVR0")
+	legacy.expect("VER")
+	legacy.send("INF", "2")
+	legacy.expect("INF")
+	legacy.send("USR", "3", "CTP", "I", "alice@example.com", "secret")
+	legacy.expect("911")
+}
+
 func passportLoginToken(t *testing.T, cfg Config, email, password string) string {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/login", nil)
@@ -685,6 +710,103 @@ func TestMSNP9PresenceIncludesMSNObject(t *testing.T) {
 	if len(iln.Args) < 6 || iln.Args[4] != "42" || iln.Args[5] != object {
 		t.Fatalf("unexpected MSNP9 ILN args %#v", iln.Args)
 	}
+}
+
+func TestMSNP9PresenceFallsBackToRoamingUserTileObject(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tile, err := base64.StdEncoding.DecodeString(testUserTilePNGBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveUserTile("bob@example.com", "image/png", tile, tile, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	defer bob.conn.Close()
+	bob.send("CHG", "4", "NLN", "42")
+	bob.expect("CHG")
+
+	alice := loginMSNPTWN(t, cfg, "MSNP9", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("ADD", "4", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	iln := alice.expect("ILN")
+	if len(iln.Args) < 6 {
+		t.Fatalf("unexpected roaming tile ILN args %#v", iln.Args)
+	}
+	object := iln.Args[5]
+	if object == "<msnobj/>" || !strings.Contains(object, "%3Cmsnobj") || !strings.Contains(object, "Creator%3D%22bob%40example.com%22") || !strings.Contains(object, "SHA1D%3D%22") || !strings.Contains(object, "SHA1C%3D%22") {
+		t.Fatalf("roaming tile object missing from ILN args %#v", iln.Args)
+	}
+}
+
+func TestMSNP9SwitchboardDataMessageValidation(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP9", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	bob := loginMSNPTWN(t, cfg, "MSNP9", "bob@example.com", "secret")
+	defer bob.conn.Close()
+	alice.send("CHG", "4", "NLN", "0")
+	alice.expect("CHG")
+	bob.send("CHG", "4", "NLN", "0")
+	bob.expect("CHG")
+
+	alice.send("XFR", "5", "SB")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) < 5 {
+		t.Fatalf("unexpected switchboard XFR args %#v", xfr.Args)
+	}
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer aliceSB.conn.Close()
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "bob@example.com")
+	aliceSB.expect("CAL")
+	rng := bob.expect("RNG")
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer bobSB.conn.Close()
+	bobSB.send("ANS", "1", "bob@example.com", rng.Args[3], rng.Args[0])
+	bobSB.expect("ANS")
+	aliceSB.expect("JOI")
+
+	valid := []byte("MIME-Version: 1.0\r\nContent-Type: application/octet-stream\r\n\r\ndata")
+	aliceSB.sendPayload("MSG", []string{"3", "D"}, valid)
+	aliceSB.expect("ACK")
+	if msg := bobSB.expect("MSG"); !strings.Contains(string(msg.Payload), "data") {
+		t.Fatalf("valid data message was not delivered %q", msg.Payload)
+	}
+
+	invalid := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nnot data")
+	aliceSB.sendPayload("MSG", []string{"4", "D"}, invalid)
+	rejected := aliceSB.expect("282")
+	if len(rejected.Args) != 1 || rejected.Args[0] != "4" {
+		t.Fatalf("unexpected malformed data response %#v", rejected.Args)
+	}
+	bobSB.expectNoFrame(100 * time.Millisecond)
 }
 
 func TestMSNP8SyncUsesPassportEraFrames(t *testing.T) {
@@ -1408,6 +1530,39 @@ func TestMPOPEndpointLimitRejectsAdditionalEndpoint(t *testing.T) {
 	}
 }
 
+func TestNotificationXFRNSUsesDialectSyntax(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	client := loginMSNPTWN(t, cfg, "MSNP13", "alice@example.com", "secret")
+	client.send("XFR", "9", "NS")
+	xfr := client.expect("XFR")
+	if len(xfr.Args) != 5 || xfr.Args[0] != "9" || xfr.Args[1] != "NS" || xfr.Args[3] != "U" || xfr.Args[4] != "D" {
+		t.Fatalf("unexpected MSNP13 XFR NS args %#v", xfr.Args)
+	}
+	client.expectEventuallyClosed()
+}
+
+func TestMSNP21NotificationXFRNSIncrementsTransferCount(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	client := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", token[tokenDomainMessengerClear], secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	client.send("XFR", "9", "NS")
+	xfr := client.expect("XFR")
+	if len(xfr.Args) != 6 || xfr.Args[1] != "NS" || xfr.Args[3] != "U" || xfr.Args[4] != "D" {
+		t.Fatalf("unexpected MSNP21 XFR NS args %#v", xfr.Args)
+	}
+	count, ok := xfrCountFromCookie(xfr.Args[5])
+	if !ok || count != 2 {
+		t.Fatalf("unexpected MSNP21 XFR NS transfer count %q", xfr.Args[5])
+	}
+	client.expectEventuallyClosed()
+}
+
 func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret, machineGUID string) *testClient {
 	t.Helper()
 	dispatch := dialTestClient(t, cfg.DispatchAddr)
@@ -1539,6 +1694,14 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	}
 	profile := notification.expect("MSG")
 	profileText := string(profile.Payload)
+	for _, required := range []string{"MemberIdHigh: ", "MemberIdLow: ", "Flags: 536872513", "ClientIP: 127.0.0.1", "ClientPort: "} {
+		if !strings.Contains(profileText, required) {
+			t.Fatalf("MSNP15 profile missing %q in %q", required, profileText)
+		}
+	}
+	if strings.Contains(profileText, "MemberIdHigh: 0") || strings.Contains(profileText, "MemberIdLow: 0") || strings.Contains(profileText, "ClientPort: 0") {
+		t.Fatalf("MSNP15 profile contains unusable zero values %q", profileText)
+	}
 	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
 	if mspAuthStart < 0 {
 		t.Fatalf("MSNP15 profile missing MSPAuth credential %q", profileText)
@@ -4006,6 +4169,25 @@ func TestMSNP18OfflineMessageRetrieval(t *testing.T) {
 	}
 }
 
+func TestInitialMailDataNotificationIncludesEmptyMailbox(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.expect("MSG")
+	alice.send("CHG", "4", "NLN", "0")
+	alice.expect("CHG")
+	initial := alice.expect("MSG")
+	text := string(initial.Payload)
+	for _, expected := range []string{"text/x-msmsgsinitialmdatanotification", "<MD><E><I>0</I><IU>0</IU><O>0</O><OU>0</OU></E>", "Inbox-URL: /cgi-bin/HoTMaiL", "Folders-URL: /cgi-bin/folders", "Post-URL: http://www.hotmail.com"} {
+		if !strings.Contains(text, expected) {
+			t.Fatalf("empty initial mail notification missing %q: %q", expected, text)
+		}
+	}
+}
+
 func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
@@ -5058,6 +5240,81 @@ func TestSOAPContactRichProfiles(t *testing.T) {
 	}
 	if len(fragments) != 0 {
 		t.Fatalf("profile fragments survived contact delete: %#v", fragments)
+	}
+}
+
+func TestSOAPABDeleteRemovesAddressBookState(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "BL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContactToGroup("alice@example.com", "bob@example.com", "Bob", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
+	syncCursor := soapTimeFromMilli(time.Now().UnixMilli())
+	deleteAB := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABDelete", token, abID)
+	defer deleteAB.Body.Close()
+	deleteBody, err := io.ReadAll(deleteAB.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleteAB.StatusCode != http.StatusOK || !strings.Contains(string(deleteBody), "<ABDeleteResponse") {
+		t.Fatalf("ABDelete status %d response %s", deleteAB.StatusCode, deleteBody)
+	}
+
+	for _, email := range []string{"bob@example.com", "carol@example.com"} {
+		flags, err := store.ContactFlags("alice@example.com", email)
+		if err != nil {
+			t.Fatalf("contact %s missing deletion tombstone: %v", email, err)
+		}
+		if !flags.Deleted || flags.Forward || flags.Allow || flags.Block {
+			t.Fatalf("contact %s after ABDelete: %#v", email, flags)
+		}
+	}
+	groups, err := store.Groups("alice@example.com")
+	if err != nil || len(groups) != 1 || groups[0].ID != 0 {
+		t.Fatalf("groups after ABDelete: %#v %v", groups, err)
+	}
+	contactGroups, err := store.ContactGroups("alice@example.com", "bob@example.com")
+	if err != nil || len(contactGroups) != 0 {
+		t.Fatalf("group memberships after ABDelete: %#v %v", contactGroups, err)
+	}
+	pending, err := store.IsPendingMembership("dave@example.com", "alice@example.com")
+	if err != nil || pending {
+		t.Fatalf("outgoing pending membership after ABDelete: %v %v", pending, err)
+	}
+
+	find := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID+`<deltasOnly>true</deltasOnly><lastChange>`+syncCursor+`</lastChange>`))
+	if !strings.Contains(find, userUUID("bob@example.com")) || !strings.Contains(find, group.GUID) || strings.Count(find, "<fDeleted>true</fDeleted>") < 2 {
+		t.Fatalf("ABFindAll omitted ABDelete tombstones:\n%s", find)
 	}
 }
 
@@ -6214,6 +6471,9 @@ func TestHTTPGatewayWEBLogin(t *testing.T) {
 	if strings.Contains(profileText, "MSPAuth: "+token) {
 		t.Fatalf("WEB profile reused the short-lived sign-in token %q", profile.Payload)
 	}
+	if !strings.Contains(profileText, "ClientIP: 127.0.0.1") || strings.Contains(profileText, "ClientPort: \r") {
+		t.Fatalf("WEB profile missing gateway client endpoint %q", profileText)
+	}
 	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
 	if mspAuthStart < 0 {
 		t.Fatalf("WEB profile missing MSPAuth credential %q", profileText)
@@ -6237,6 +6497,12 @@ func TestHTTPGatewayWEBLogin(t *testing.T) {
 		"X-MSN-SslAuthToken": profileToken,
 	})
 	second.expect("911")
+
+	alice.send("XFR", "9", "NS")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) != 5 || xfr.Args[1] != "NS" || xfr.Args[2] != cfg.HTTPAuthAddr || xfr.Args[3] != "G" || xfr.Args[4] != "D" {
+		t.Fatalf("unexpected gateway XFR NS args %#v", xfr.Args)
+	}
 }
 
 func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {

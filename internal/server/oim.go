@@ -107,6 +107,10 @@ func offlineMailNotification(contentType, mailData string) []byte {
 	return []byte("MIME-Version: 1.0\r\nContent-Type: " + contentType + "; charset=UTF-8\r\n\r\nMail-Data: " + mailData + "\r\n")
 }
 
+func initialOfflineMailNotification(contentType, mailData string) []byte {
+	return []byte("MIME-Version: 1.0\r\nContent-Type: " + contentType + "; charset=UTF-8\r\n\r\nMail-Data: " + mailData + "\r\nInbox-URL: /cgi-bin/HoTMaiL\r\nFolders-URL: /cgi-bin/folders\r\nPost-URL: http://www.hotmail.com\r\n")
+}
+
 func offlineDeletionNotification(deleted int) []byte {
 	return []byte(fmt.Sprintf("MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsactivemailnotification; charset=UTF-8\r\n\r\nSrc-Folder: .!!OIM\r\nDest-Folder: .!!trAsH\r\nMessage-Delta: %d\r\n", deleted))
 }
@@ -136,11 +140,11 @@ func (n *notificationSession) sendInitialOIMMetadata() {
 		return
 	}
 	messages, err := n.server.store.OfflineMessages(n.user.Email)
-	if err != nil || len(messages) == 0 {
+	if err != nil {
 		return
 	}
 	mailData := offlineMailData(messages, false, true)
-	_ = n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, offlineMailNotification("text/x-msmsgsinitialmdatanotification", mailData))
+	_ = n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, initialOfflineMailNotification("text/x-msmsgsinitialmdatanotification", mailData))
 }
 
 func (s *Server) handleRSI(w http.ResponseWriter, r *http.Request) {

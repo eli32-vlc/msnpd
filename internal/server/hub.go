@@ -20,6 +20,9 @@ var switchboardSweepInterval = 30 * time.Second
 type hub struct {
 	store *Store
 
+	tileObjectMu sync.RWMutex
+	tileObjects  map[string]userTileObjectCacheEntry
+
 	mu                    sync.RWMutex
 	notifications         map[string]map[*notificationSession]struct{}
 	userUUX               map[string][]byte
@@ -76,6 +79,7 @@ func newHub(store *Store) *hub {
 		tokens:         make(map[string]chatToken),
 		circleSessions: make(map[string]map[*notificationSession]struct{}),
 		multiparties:   make(map[string]*multiparty),
+		tileObjects:    make(map[string]userTileObjectCacheEntry),
 	}
 	h.nextChatID.Store(100000000)
 	return h
@@ -389,7 +393,7 @@ func ubxArgs(email string, dialect int) []string {
 	return args
 }
 
-func appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
+func (h *hub) appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
 	if viewerDialect < 8 {
 		return args
 	}
@@ -405,6 +409,8 @@ func appendPresenceDetails(args []string, viewerDialect int, observed *notificat
 		}
 		if observedMSNObj != "" {
 			msnobj = observedMSNObj
+		} else if generated := h.presenceObjectReference(observed); generated != "" {
+			msnobj = generated
 		}
 	}
 	args = append(args, capabilitiesForDialect(capabilities, viewerDialect))
@@ -600,7 +606,7 @@ func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *no
 		return
 	}
 	args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
-	viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+	viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 	if viewer.dialect >= 11 && observed != nil {
 		if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 			viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
@@ -644,7 +650,7 @@ func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
 		}
 		if online && visibleStatus(status) {
 			args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 			if viewer.dialect >= 11 && observed != nil {
 				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 					viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
@@ -703,7 +709,7 @@ func (h *hub) broadcastPresence(changedEmail string) {
 		}
 		if allowed && visibleStatus(status) {
 			args := append([]string{status}, presenceUserArgs(changedUser.Email, changedUser.DisplayName, viewer.dialect)...)
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 			if viewer.dialect >= 11 && (uuxPending || viewer.dialect >= 16) {
 				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 					viewer.sendPayload("UBX", ubxArgs(changedUser.Email, viewer.dialect), payload)
@@ -963,7 +969,7 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 			h.sendMSNP21UserPresence(viewer, observedUser, status, online && allowed, "Partial")
 		} else if allowed {
 			args := append([]string{status}, presenceUserArgs(observedUser.Email, observedUser.DisplayName, viewer.dialect)...)
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
 			sendFLN(viewer, observedUser.Email)
 		}
@@ -999,10 +1005,10 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	}
 	if ns.dialect >= 18 {
 		args := append([]string{status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
-		ns.send("NLN", appendPresenceDetails(args, ns.dialect, observed)...)
+		ns.send("NLN", h.appendPresenceDetails(args, ns.dialect, observed)...)
 	} else {
 		args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
-		ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
+		ns.send("ILN", h.appendPresenceDetails(args, ns.dialect, observed)...)
 	}
 	if ns.dialect >= 11 && observed != nil {
 		if payload := h.composedUUXPayload(observed, ns); len(payload) > 0 {

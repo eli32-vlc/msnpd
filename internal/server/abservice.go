@@ -318,6 +318,8 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 			response, err = s.handleABFindByContacts(user, info)
 		case "ABUpdate":
 			response, err = s.handleABUpdate(user, info)
+		case "ABDelete":
+			response, err = s.handleABDelete(user, info)
 		case "ABAdd":
 			response, err = s.handleABAdd(user, info)
 		case "DeleteContact":

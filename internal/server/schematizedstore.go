@@ -544,6 +544,7 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 	if err := s.store.SaveUserTile(user.Email, mimeType, data, small, dynamicMimeType, dynamicData); err != nil {
 		return "", err
 	}
+	s.hub.broadcastPresence(user.Email)
 	if create && relationship == "Messenger User Tile" {
 		if err := s.store.SaveStorageRelationship(user.Email, storageObjectID(user.Email, "118"), storageObjectID(user.Email, "205"), "/UserTiles"); err != nil {
 			return "", err

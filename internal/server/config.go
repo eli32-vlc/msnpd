@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 
@@ -10,17 +11,20 @@ import (
 )
 
 type Config struct {
-	PublicHost        string `yaml:"public_host"`
-	DispatchAddr      string `yaml:"dispatch_addr"`
-	NotificationAddr  string `yaml:"notification_addr"`
-	SwitchboardAddr   string `yaml:"switchboard_addr"`
-	HTTPAuthAddr      string `yaml:"http_auth_addr"`
-	HTTPAuthPublicURL string `yaml:"http_auth_public_url,omitempty"`
-	HTTPAuthTLSCert   string `yaml:"http_auth_tls_cert"`
-	HTTPAuthTLSKey    string `yaml:"http_auth_tls_key"`
-	DatabasePath      string `yaml:"database_path"`
-	SignupEnabled     bool   `yaml:"signup_enabled"`
-	MPOPEndpointLimit int    `yaml:"mpop_endpoint_limit"`
+	PublicHost             string `yaml:"public_host"`
+	DispatchAddr           string `yaml:"dispatch_addr"`
+	NotificationAddr       string `yaml:"notification_addr"`
+	SwitchboardAddr        string `yaml:"switchboard_addr"`
+	DispatchPublicAddr     string `yaml:"dispatch_public_addr,omitempty"`
+	NotificationPublicAddr string `yaml:"notification_public_addr,omitempty"`
+	SwitchboardPublicAddr  string `yaml:"switchboard_public_addr,omitempty"`
+	HTTPAuthAddr           string `yaml:"http_auth_addr"`
+	HTTPAuthPublicURL      string `yaml:"http_auth_public_url,omitempty"`
+	HTTPAuthTLSCert        string `yaml:"http_auth_tls_cert"`
+	HTTPAuthTLSKey         string `yaml:"http_auth_tls_key"`
+	DatabasePath           string `yaml:"database_path"`
+	SignupEnabled          bool   `yaml:"signup_enabled"`
+	MPOPEndpointLimit      int    `yaml:"mpop_endpoint_limit"`
 }
 
 func DefaultConfig() Config {
@@ -67,6 +71,18 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if cfg.MPOPEndpointLimit < 0 {
 		return cfg, errors.New("mpop_endpoint_limit must not be negative")
+	}
+	for name, value := range map[string]string{
+		"dispatch_public_addr":     cfg.DispatchPublicAddr,
+		"notification_public_addr": cfg.NotificationPublicAddr,
+		"switchboard_public_addr":  cfg.SwitchboardPublicAddr,
+	} {
+		if value == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(value); err != nil {
+			return cfg, errors.New(name + " must be a host:port address")
+		}
 	}
 	if cfg.HTTPAuthPublicURL != "" && !validHTTPAuthPublicURL(cfg.HTTPAuthPublicURL) {
 		return cfg, errors.New("http_auth_public_url must be an absolute http or https URL without a path, query, fragment, or userinfo")

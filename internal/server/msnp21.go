@@ -200,8 +200,7 @@ func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bo
 	userTile := ""
 	_, observed, _ := h.presenceSession(changedUser.Email)
 	if observed != nil {
-		_, _, msnobj := observed.presenceDetails()
-		if msnobj != "" {
+		if msnobj := h.presenceObjectReference(observed); msnobj != "" {
 			userTile = `<UserTileLocation>` + xmlEscape(msnobj) + `</UserTileLocation>`
 		}
 	}
@@ -596,9 +595,13 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	}
 
 	if newStatus != "" {
-		n.setPresence(newStatus, capabilities, msnobj)
+		if msnobjSet {
+			n.setPresence(newStatus, capabilities, msnobj, true)
+		} else {
+			n.setPresence(newStatus, capabilities, msnobj)
+		}
 	} else if msnobjSet {
-		n.setPresence(status, capabilities, msnobj)
+		n.setPresence(status, capabilities, msnobj, true)
 	}
 	if userDataUpdated {
 		if psmSet {

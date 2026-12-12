@@ -53,7 +53,13 @@ func (s *Server) boundAddr(name string) string {
 }
 
 func (s *Server) publicServiceAddr(name, configured string) string {
-	if addr := s.boundAddr(name); addr != "" {
+	return s.publicServiceAddrWithOverride(name, configured, "")
+}
+
+func (s *Server) publicServiceAddrWithOverride(name, configured, override string) string {
+	if override != "" {
+		configured = override
+	} else if addr := s.boundAddr(name); addr != "" {
 		configured = addr
 	}
 	return publicAddress(s.cfg.PublicHost, configured)

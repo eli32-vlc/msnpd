@@ -71,6 +71,9 @@ type gatewayConn struct {
 	authMu        sync.Mutex
 	authenticated bool
 	evicted       bool
+
+	remoteMu sync.RWMutex
+	remote   *net.TCPAddr
 }
 
 func (c *gatewayConn) markAuthenticated() bool {
@@ -265,8 +268,39 @@ func (c *gatewayConn) credentials() gatewayCredentials {
 	return c.creds
 }
 
-func (c *gatewayConn) LocalAddr() net.Addr              { return gatewayAddr("gateway") }
-func (c *gatewayConn) RemoteAddr() net.Addr             { return gatewayAddr("http") }
+func parseTCPRemoteAddr(value string) *net.TCPAddr {
+	host, portText, err := net.SplitHostPort(value)
+	if err != nil {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.Atoi(portText)
+	if ip == nil || err != nil || port < 0 || port > 65535 {
+		return nil
+	}
+	return &net.TCPAddr{IP: ip, Port: port}
+}
+
+func (c *gatewayConn) setRemoteAddr(value string) {
+	remote := parseTCPRemoteAddr(value)
+	if remote == nil {
+		return
+	}
+	c.remoteMu.Lock()
+	c.remote = remote
+	c.remoteMu.Unlock()
+}
+
+func (c *gatewayConn) LocalAddr() net.Addr { return gatewayAddr("gateway") }
+func (c *gatewayConn) RemoteAddr() net.Addr {
+	c.remoteMu.RLock()
+	defer c.remoteMu.RUnlock()
+	if c.remote != nil {
+		remote := *c.remote
+		return &remote
+	}
+	return gatewayAddr("http")
+}
 func (c *gatewayConn) SetDeadline(time.Time) error      { return nil }
 func (c *gatewayConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *gatewayConn) SetWriteDeadline(time.Time) error { return nil }
@@ -460,6 +494,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		conn := newGatewayConn()
+		conn.setRemoteAddr(r.RemoteAddr)
 		for attempts := 0; attempts < 10; attempts++ {
 			base := strconv.FormatUint(gatewayRandomNumber()%900000000000000000+100000000000000000, 10)
 			candidate := &gatewaySession{id: base, serverType: serverType, conn: conn, lastActivity: time.Now()}
@@ -491,6 +526,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session.conn.setCredentials(gatewayRequestCredentials(r))
+	session.conn.setRemoteAddr(r.RemoteAddr)
 	session.touch()
 	if action != "poll" {
 		if err := session.conn.feed(body); err != nil {

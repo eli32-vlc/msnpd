@@ -3,9 +3,12 @@ package server
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,12 +41,14 @@ type notificationSession struct {
 	machineGUID         string
 	circleAuthenticated bool
 	notificationOrder   uint64
+	xfrCount            int
 	chatEnabled         atomic.Bool
 
 	statusMu               sync.RWMutex
 	status                 string
 	capabilities           string
 	msnobj                 string
+	msnobjSet              bool
 	endpointCapabilities   string
 	endpointPECapabilities string
 	endpointPEVersion      string
@@ -64,12 +69,15 @@ func (n *notificationSession) setStatus(status string) {
 	n.setPresence(status, "0", "")
 }
 
-func (n *notificationSession) setPresence(status, capabilities, msnobj string) {
+func (n *notificationSession) setPresence(status, capabilities, msnobj string, objectSet ...bool) {
 	n.statusMu.Lock()
 	n.status = status
 	n.capabilities = capabilities
 	n.endpointCapabilities = capabilities
 	n.msnobj = msnobj
+	if len(objectSet) != 0 {
+		n.msnobjSet = objectSet[0]
+	}
 	n.statusMu.Unlock()
 }
 
@@ -83,6 +91,12 @@ func (n *notificationSession) presenceDetails() (status, capabilities, msnobj st
 	n.statusMu.RLock()
 	defer n.statusMu.RUnlock()
 	return n.status, n.capabilities, n.msnobj
+}
+
+func (n *notificationSession) presenceObjectSet() bool {
+	n.statusMu.RLock()
+	defer n.statusMu.RUnlock()
+	return n.msnobjSet
 }
 
 func (s *Server) serveNotification(c *wireConn) {
@@ -150,6 +164,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("INF", trid, "MD5")
 
 	case "CVR", "CVQ":
+		n.xfrCount = xfrCountFromCVRArgs(args[1:])
 		latest, minimum, downloadURL, infoURL := clientVersionInfo(n.dialect)
 		n.send(command, trid, latest, latest, minimum, downloadURL, infoURL)
 
@@ -410,7 +425,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			_, _, msnobj = n.presenceDetails()
 		}
 		first := n.currentStatus() == ""
-		n.setPresence(status, capabilities, msnobj)
+		n.setPresence(status, capabilities, msnobj, hasMSNObj)
 		response := []string{trid, status}
 		if n.dialect >= 8 {
 			response = append(response, capabilities)
@@ -506,7 +521,35 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return false
 
 	case "XFR":
-		if n.user == nil || len(args) < 2 || strings.ToUpper(args[1]) != "SB" {
+		if n.user == nil || len(args) < 2 {
+			return false
+		}
+		serverType := strings.ToUpper(args[1])
+		if serverType == "NS" {
+			address := n.server.publicServiceAddrWithOverride("notification", n.server.cfg.NotificationAddr, n.server.cfg.NotificationPublicAddr)
+			transferType := "U"
+			if _, gateway := n.conn.conn.(*gatewayConn); gateway {
+				address = n.server.publicServiceAddr("httpauth", n.server.cfg.HTTPAuthAddr)
+				transferType = "G"
+			}
+			xfrArgs := []string{trid, "NS", address}
+			if n.dialect >= 21 {
+				count := n.xfrCount
+				if count == 0 {
+					count = 1
+				}
+				xfrArgs = append(xfrArgs, transferType, "D", xfrCountCookie(count+1))
+			} else if n.dialect >= 13 {
+				xfrArgs = append(xfrArgs, transferType, "D")
+			} else if n.dialect >= 7 {
+				xfrArgs = append(xfrArgs, "0", n.server.publicServiceAddrWithOverride("dispatch", n.server.cfg.DispatchAddr, n.server.cfg.DispatchPublicAddr))
+			} else if n.dialect >= 3 {
+				xfrArgs = append(xfrArgs, "0")
+			}
+			n.send("XFR", xfrArgs...)
+			return false
+		}
+		if serverType != "SB" {
 			return false
 		}
 		status := n.currentStatus()
@@ -519,7 +562,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			n.send("500", trid)
 			return true
 		}
-		xfrArgs := []string{trid, "SB", n.server.publicServiceAddr("switchboard", n.server.cfg.SwitchboardAddr), "CKI", token}
+		xfrArgs := []string{trid, "SB", n.server.publicServiceAddrWithOverride("switchboard", n.server.cfg.SwitchboardAddr, n.server.cfg.SwitchboardPublicAddr), "CKI", token}
 		if n.dialect >= 13 {
 			xfrArgs = append(xfrArgs, "U", "messenger.msn.com")
 		}
@@ -540,7 +583,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return false
 	}
 	authType := strings.ToUpper(args[0])
-	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18) || (authType == "WEB" && n.dialect >= 16)
+	validAuthType := (authType == "CTP" && n.dialect == 2) || (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18) || (authType == "WEB" && n.dialect >= 16)
 	if !validAuthType {
 		n.send("911", trid)
 		return false
@@ -565,6 +608,18 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return n.completeLogin(trid, user)
 	}
 	stage := strings.ToUpper(args[1])
+	if authType == "CTP" {
+		if stage != "I" || len(args) < 4 {
+			n.send("911", trid)
+			return false
+		}
+		user, err := n.server.store.AuthenticatePassword(NormalizeEmail(args[2]), args[3])
+		if err != nil {
+			n.send("911", trid)
+			return false
+		}
+		return n.completeLogin(trid, user)
+	}
 	if authType == "SHA" && stage != "A" {
 		n.send("911", trid)
 		return false
@@ -743,6 +798,36 @@ func (s *Server) hydrateStorageProfilePresence(email string) {
 
 const mspAuthTicketSuffix = "Y6+H31sTUOFkqjNTDYqAAFLr5Ote7BMrMnUIzpg860jh084QMgs5djRQLLQP0TVOFkKdWDwAJdEWcfsI9YL8otN9kSfhTaPHR1njHmG0H98O2NE/Ck6zrog3UJFmYlCnHidZk1g3AzUNVXmjZoyMSyVvoHLjQSzoGRpgHg3hHdi7zrFhcYKWD8XeNYdoz9wfA2YAAAgZIgF9kFvsy2AC0Fl/ezc/fSo6YgB9TwmXyoK0wm0F9nz5EfhHQLu2xxgsvMOiXUSFSpN1cZaNzEk/KGVa3Z33Mcu0qJqvXoLyv2VjQyI0VLH6YlW5E+GMwWcQurXB9hT/DnddM5Ggzk3nX8uMSV4kV+AgF1EWpiCdLViRI6DmwwYDtUJU6W6wQXsfyTm6CNMv0eE0wFXmZvoKaL24fggkp99dX+m1vgMQJ39JblVH9cmnnkBQcKkV8lnQJ003fd6iIFzGpgPBW5Z3T1Bp7uzSGMWnHmrEw8eOpKC5ny4x8uoViXDmA2UId23xYSoJ/GQrMjqB+NslqnuVsOBE1oWpNrmfSKhGU1X0kR4Eves56t5i5n3XU+7ne0MkcUzlrMi89n2j8aouf0zeuD7o+ngqvfRCsOqjaU71XWtuD4ogu2X7/Ajtwkxg/UJDFGAnCxFTTd4dqrrEpKyMK8eWBMaartFxwwrH39HMpx1T9JgknJ1hFWELzG8b302sKy64nCseOTGaZrdH63pjGkT7vzyIxVH/b+yJwDRmy/PlLz7fmUj6zpTBNmCtl1EGFOEFdtI2R04EprIkLXbtpoIPA7m0TPZURpnWufCSsDtD91ChxR8j/FnQ/gOOyKg/EJrTcHvM1e50PMRmoRZGlltBRRwBV+ArPO64On6zygr5zud5o/aADF1laBjkuYkjvUVsXwgnaIKbTLN2+sr/WjogxT1Yins79jPa1+3dDenxZtE/rHA/6qsdJmo5BJZqNYQUFrnpkU428LryMnBaNp2BW51JRsWXPAA7yCi0wDlHzEDxpqaOnhI4Ol87ra+VAg==&p="
 
+func passportMemberIDs(email string) (int32, int32) {
+	compact := strings.ReplaceAll(userUUID(email), "-", "")
+	raw, err := hex.DecodeString(compact)
+	if err != nil || len(raw) != 16 {
+		return 1, 1
+	}
+	high := int32(binary.BigEndian.Uint32(raw[0:4]))
+	low := int32(binary.BigEndian.Uint32(raw[12:16]))
+	if high == 0 {
+		high = 1
+	}
+	if low == 0 {
+		low = 1
+	}
+	return high, low
+}
+
+func clientEndpointProfileFields(conn net.Conn) (string, string) {
+	if conn == nil {
+		return "", ""
+	}
+	address, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return "", ""
+	}
+	port := uint16(address.Port)
+	swapped := port<<8 | port>>8
+	return address.IP.String(), strconv.Itoa(int(swapped))
+}
+
 func (n *notificationSession) sendProfile() {
 	abchMigrated := "0"
 	nickname := ""
@@ -754,9 +839,11 @@ func (n *notificationSession) sendProfile() {
 	if n.authToken != "" {
 		mspAuth = n.authToken + mspAuthTicketSuffix
 	}
+	memberHigh, memberLow := passportMemberIDs(n.user.Email)
+	clientIP, clientPort := clientEndpointProfileFields(n.conn.conn)
 	payload := []byte(fmt.Sprintf(
-		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: %d\r\n%s\r\n",
-		time.Now().Unix(), n.user.ID, mspAuth, abchMigrated, mpopEnabled(n.dialect, n.server.mpopEnabledForUser(n.user.Email)), nickname,
+		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: %d\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 536872513\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: %s\r\nClientPort: %s\r\nABCHMigrated: %s\r\nMPOPEnabled: %d\r\n%s\r\n",
+		time.Now().Unix(), memberHigh, memberLow, mspAuth, clientIP, clientPort, abchMigrated, mpopEnabled(n.dialect, n.server.mpopEnabledForUser(n.user.Email)), nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }
