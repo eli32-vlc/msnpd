@@ -107,6 +107,7 @@ const (
 	tokenDomainMessenger      = "messenger.msn.com"
 	tokenDomainMessengerClear = "messengerclear.live.com"
 	tokenDomainContacts       = "contacts.msn.com"
+	tokenDomainWebProfile     = "webprofile.msnpd.local"
 	tokenDomainPassportTB     = "http://passport.net/tb"
 )
 

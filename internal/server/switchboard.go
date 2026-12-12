@@ -96,6 +96,10 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			s.send("911", trid)
 			return false
 		}
+		if !markGatewayAuthenticated(s.conn) {
+			chat.cancelJoin()
+			return false
+		}
 		s.user = user
 		s.machineGUID = machineGUID
 		s.chat = chat
@@ -131,6 +135,10 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		if machineGUID != "" && chat.hasEndpoint(email, machineGUID) {
 			chat.cancelJoin()
 			s.send("911", trid)
+			return false
+		}
+		if !markGatewayAuthenticated(s.conn) {
+			chat.cancelJoin()
 			return false
 		}
 		s.user = user

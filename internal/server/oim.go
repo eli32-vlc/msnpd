@@ -174,7 +174,7 @@ func (s *Server) handleRSI(w http.ResponseWriter, r *http.Request) {
 	if passportCookie != nil {
 		ticket = passportTicket(xmlText(xmlChild(passportCookie, "t")))
 	}
-	user, err := s.store.AuthenticateTokenIdentity(ticket, tokenDomainMessenger)
+	user, err := s.store.AuthenticateTokenIdentity(ticket, tokenDomainMessenger, tokenDomainWebProfile)
 	if err != nil {
 		writeRSIFault(w, "Schema validation error")
 		return

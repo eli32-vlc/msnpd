@@ -4044,3 +4044,341 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 		t.Fatalf("unexpected bridge signout BYE %#v", bye.Args)
 	}
 }
+
+type gatewayTestClient struct {
+	t         *testing.T
+	baseURL   string
+	sessionID string
+	incoming  bytes.Buffer
+	reader    *bufio.Reader
+	closed    bool
+}
+
+func openGatewayTestClient(t *testing.T, cfg Config, serverType string) *gatewayTestClient {
+	t.Helper()
+	return openGatewayTestClientWithBody(t, cfg, serverType, nil)
+}
+
+func openGatewayTestClientWithBody(t *testing.T, cfg Config, serverType string, body []byte) *gatewayTestClient {
+	t.Helper()
+	g := &gatewayTestClient{t: t, baseURL: "http://" + cfg.HTTPAuthAddr + "/gateway/gateway.dll"}
+	g.reader = bufio.NewReader(&g.incoming)
+	g.post("Action=open&Server="+serverType+"&IP=127.0.0.1", body, nil)
+	if g.sessionID == "" {
+		t.Fatal("gateway response did not include a session ID")
+	}
+	return g
+}
+
+func (g *gatewayTestClient) post(action string, body []byte, headers map[string]string) {
+	g.t.Helper()
+	endpoint := g.baseURL + "?" + action
+	if action != "" {
+		endpoint += "&"
+	}
+	if g.sessionID != "" {
+		endpoint += "SessionID=" + g.sessionID
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/x-msn-messenger")
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	responseBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		g.t.Fatalf("gateway status %d: %s", resp.StatusCode, string(responseBody))
+	}
+	for _, part := range strings.Split(resp.Header.Get("X-MSN-Messenger"), ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(key, "SessionID") {
+			g.sessionID = value
+		}
+		if strings.EqualFold(key, "Session") && strings.EqualFold(value, "close") {
+			g.closed = true
+		}
+	}
+	_, _ = g.incoming.Write(responseBody)
+}
+
+func (g *gatewayTestClient) send(command string, args ...string) {
+	g.t.Helper()
+	var buf bytes.Buffer
+	if err := msnp.WriteMessage(bufio.NewWriter(&buf), command, args...); err != nil {
+		g.t.Fatal(err)
+	}
+	g.post("", buf.Bytes(), nil)
+}
+
+func (g *gatewayTestClient) sendWithHeaders(command string, args []string, headers map[string]string) {
+	g.t.Helper()
+	var buf bytes.Buffer
+	if err := msnp.WriteMessage(bufio.NewWriter(&buf), command, args...); err != nil {
+		g.t.Fatal(err)
+	}
+	g.post("", buf.Bytes(), headers)
+}
+
+func (g *gatewayTestClient) sendPayload(command string, args []string, payload []byte) {
+	g.t.Helper()
+	var buf bytes.Buffer
+	if err := msnp.WritePayload(bufio.NewWriter(&buf), command, args, payload); err != nil {
+		g.t.Fatal(err)
+	}
+	g.post("", buf.Bytes(), nil)
+}
+
+func (g *gatewayTestClient) poll(lifespan int) {
+	g.t.Helper()
+	action := "Action=poll"
+	if lifespan > 0 {
+		action += "&Lifespan=" + fmt.Sprint(lifespan)
+	}
+	g.post(action, nil, nil)
+}
+
+func (g *gatewayTestClient) expect(command string) *msnp.Message {
+	g.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		msg, err := msnp.ReadMessage(g.reader)
+		if err == nil {
+			if msg.Command == command {
+				return msg
+			}
+			continue
+		}
+		lastErr = err
+		g.poll(0)
+		time.Sleep(10 * time.Millisecond)
+	}
+	g.t.Fatalf("waiting for %s: %v", command, lastErr)
+	return nil
+}
+
+func TestHTTPGatewayLegacyLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	alice := openGatewayTestClient(t, cfg, "NS")
+	alice.send("VER", "1", "MSNP5", "CVR0")
+	alice.expect("VER")
+	alice.send("INF", "2")
+	alice.expect("INF")
+	alice.send("USR", "3", "MD5", "I", "alice@example.com")
+	challenge := alice.expect("USR")
+	if len(challenge.Args) < 4 {
+		t.Fatalf("unexpected gateway challenge args %#v", challenge.Args)
+	}
+	user, err := store.GetUser("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice.send("USR", "4", "MD5", "S", LegacyMD5(user.Salt, "secret"))
+	response := alice.expect("USR")
+	if len(response.Args) < 3 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected gateway login response %#v", response.Args)
+	}
+}
+
+func TestHTTPGatewayWEBLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
+	alice := openGatewayTestClient(t, cfg, "NS")
+	alice.send("VER", "1", "MSNP16", "CVR0")
+	alice.expect("VER")
+	alice.sendWithHeaders("USR", []string{"2", "WEB", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"}, map[string]string{
+		"X-MSN-Auth":         "Use-X-MSN-SslAuthToken",
+		"X-MSN-SslAuthToken": token,
+	})
+	response := alice.expect("USR")
+	if len(response.Args) < 3 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected WEB login response %#v", response.Args)
+	}
+	profile := alice.expect("MSG")
+	profileText := string(profile.Payload)
+	if strings.Contains(profileText, "MSPAuth: "+token) {
+		t.Fatalf("WEB profile reused the short-lived sign-in token %q", profile.Payload)
+	}
+	mspAuthStart := strings.Index(profileText, "MSPAuth: ")
+	if mspAuthStart < 0 {
+		t.Fatalf("WEB profile missing MSPAuth credential %q", profileText)
+	}
+	profileTokenStart := mspAuthStart + len("MSPAuth: ")
+	if len(profileText) < profileTokenStart+authTokenLength {
+		t.Fatalf("WEB profile MSPAuth credential is truncated %q", profileText)
+	}
+	profileToken := profileText[profileTokenStart : profileTokenStart+authTokenLength]
+	cookieResponse := soapServiceRequestWithCookie(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "", `<abId>00000000-0000-0000-0000-000000000000</abId>`, profileToken+mspAuthTicketSuffix)
+	cookieResponse.Body.Close()
+	if cookieResponse.StatusCode != http.StatusOK {
+		t.Fatalf("WEB profile MSPAuth cookie rejected by address book: %d", cookieResponse.StatusCode)
+	}
+
+	second := openGatewayTestClient(t, cfg, "NS")
+	second.send("VER", "1", "MSNP16", "CVR0")
+	second.expect("VER")
+	second.sendWithHeaders("USR", []string{"2", "WEB", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"}, map[string]string{
+		"X-MSN-Auth":         "Use-X-MSN-SslAuthToken",
+		"X-MSN-SslAuthToken": profileToken,
+	})
+	second.expect("911")
+}
+
+func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	req, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/gateway/gateway.dll?SessionID=123456789.12345", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown gateway session status %d", resp.StatusCode)
+	}
+}
+
+func TestHTTPGatewaySwitchboardJoinAndMessage(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := loginMSNP(t, cfg, store, "MSNP5", "alice@example.com", "secret")
+	bob := openGatewayTestClient(t, cfg, "NS")
+	bob.send("VER", "1", "MSNP5", "CVR0")
+	bob.expect("VER")
+	bob.send("INF", "2")
+	bob.expect("INF")
+	bob.send("USR", "3", "MD5", "I", "bob@example.com")
+	challenge := bob.expect("USR")
+	if len(challenge.Args) < 4 {
+		t.Fatalf("unexpected gateway challenge args %#v", challenge.Args)
+	}
+	bobUser, err := store.GetUser("bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob.send("USR", "4", "MD5", "S", LegacyMD5(bobUser.Salt, "secret"))
+	bob.expect("USR")
+
+	alice.send("ADD", "5", "FL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	alice.send("ADD", "6", "AL", "bob@example.com", "Bob")
+	alice.expect("ADD")
+	bob.send("ADD", "5", "FL", "alice@example.com", "Alice")
+	bob.expect("ADD")
+	bob.send("ADD", "6", "AL", "alice@example.com", "Alice")
+	bob.expect("ADD")
+	alice.send("CHG", "7", "NLN")
+	alice.expect("CHG")
+	bob.send("CHG", "7", "NLN")
+	bob.expect("CHG")
+
+	alice.send("XFR", "8", "SB")
+	xfr := alice.expect("XFR")
+	if len(xfr.Args) < 5 {
+		t.Fatalf("unexpected switchboard XFR args %#v", xfr.Args)
+	}
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "bob@example.com")
+	aliceSB.expect("CAL")
+
+	rng := bob.expect("RNG")
+	if len(rng.Args) < 6 {
+		t.Fatalf("unexpected gateway RNG args %#v", rng.Args)
+	}
+	bobSB := openGatewayTestClient(t, cfg, "SB")
+	bobSB.send("ANS", "1", "bob@example.com", rng.Args[3], rng.Args[0])
+	bobSB.expect("ANS")
+	aliceSB.expect("JOI")
+
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello through gateway")
+	bobSB.sendPayload("MSG", []string{"2", "A"}, payload)
+	bobSB.expect("ACK")
+	msg := aliceSB.expect("MSG")
+	if !strings.Contains(string(msg.Payload), "hello through gateway") {
+		t.Fatalf("unexpected gateway switchboard payload %q", msg.Payload)
+	}
+}
+
+func TestHTTPGatewayOpenBatch(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	user, err := store.GetUser("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initial bytes.Buffer
+	writer := bufio.NewWriter(&initial)
+	if err := msnp.WriteMessage(writer, "VER", "1", "MSNP5", "CVR0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := msnp.WriteMessage(writer, "INF", "2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := msnp.WriteMessage(writer, "USR", "3", "MD5", "I", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	alice := openGatewayTestClientWithBody(t, cfg, "NS", initial.Bytes())
+	alice.expect("VER")
+	alice.expect("INF")
+	challenge := alice.expect("USR")
+	if len(challenge.Args) < 4 {
+		t.Fatalf("unexpected batched challenge args %#v", challenge.Args)
+	}
+	alice.send("USR", "4", "MD5", "S", LegacyMD5(user.Salt, "secret"))
+	response := alice.expect("USR")
+	if len(response.Args) < 3 || response.Args[1] != "OK" {
+		t.Fatalf("unexpected batched login response %#v", response.Args)
+	}
+}
+
+func TestHTTPGatewayWEBCookieLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
+	alice := openGatewayTestClient(t, cfg, "NS")
+	alice.send("VER", "1", "MSNP16", "CVR0")
+	alice.expect("VER")
+	alice.sendWithHeaders("USR", []string{"2", "WEB", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"}, map[string]string{
+		"X-MSN-Auth": "Use-Cookie",
+		"Cookie":     "MSPAuth=" + token,
+	})
+	response := alice.expect("USR")
+	if len(response.Args) < 3 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected WEB cookie login response %#v", response.Args)
+	}
+}

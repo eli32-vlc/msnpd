@@ -471,10 +471,29 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return false
 	}
 	authType := strings.ToUpper(args[0])
-	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18)
+	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18) || (authType == "WEB" && n.dialect >= 16)
 	if !validAuthType {
 		n.send("911", trid)
 		return false
+	}
+	if authType == "WEB" {
+		if len(args) != 2 || n.user != nil {
+			n.send("911", trid)
+			return false
+		}
+		machineGUID, ok := normalizeMachineGUID(args[1])
+		if !ok {
+			n.send("911", trid)
+			return false
+		}
+		user, token, err := n.authenticateGatewayWeb()
+		if err != nil {
+			n.send("911", trid)
+			return false
+		}
+		n.machineGUID = machineGUID
+		n.authToken = token
+		return n.completeLogin(trid, user)
 	}
 	stage := strings.ToUpper(args[1])
 	if authType == "SHA" && stage != "A" {
@@ -598,6 +617,9 @@ func passportTicket(text string) string {
 }
 
 func (n *notificationSession) completeLogin(trid string, user *User) bool {
+	if !markGatewayAuthenticated(n.conn) {
+		return false
+	}
 	n.user = user
 	n.pendingEmail = ""
 	if n.dialect >= 16 && n.machineGUID != "" {

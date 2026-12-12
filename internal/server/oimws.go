@@ -220,7 +220,7 @@ func (s *Server) handleOIMWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token := passportTicket(ticket.attrs["passport"])
-	user, err := s.store.AuthenticateTokenIdentity(token, tokenDomainMessenger)
+	user, err := s.store.AuthenticateTokenIdentity(token, tokenDomainMessenger, tokenDomainWebProfile)
 	if err != nil {
 		writeOIMFault(w, namespace, "AuthenticationFailed", "")
 		return

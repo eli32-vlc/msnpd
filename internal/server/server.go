@@ -16,9 +16,10 @@ import (
 )
 
 type Server struct {
-	cfg   Config
-	store *Store
-	hub   *hub
+	cfg     Config
+	store   *Store
+	hub     *hub
+	gateway *gatewayManager
 
 	boundMu    sync.RWMutex
 	boundAddrs map[string]string
@@ -31,7 +32,7 @@ type Server struct {
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge)}
 }
 
 func (s *Server) setBoundAddr(name, addr string) {
@@ -72,6 +73,11 @@ func (s *Server) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		s.hub.expireLoop(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.gateway.expireLoop(ctx.Done())
 	}()
 	for _, listener := range listeners {
 		listener := listener
