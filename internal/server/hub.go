@@ -601,6 +601,16 @@ func (h *hub) broadcastCircleRoster(circleID string) {
 	}
 }
 
+func (h *hub) updateUserIdentity(email, displayName string, revision int) {
+	email = NormalizeEmail(email)
+	h.mu.Lock()
+	for session := range h.notifications[email] {
+		session.user.DisplayName = displayName
+		session.user.Revision = revision
+	}
+	h.mu.Unlock()
+}
+
 func (h *hub) broadcastPresence(changedEmail string) {
 	changedEmail = NormalizeEmail(changedEmail)
 	status, observed, online := h.presenceSession(changedEmail)

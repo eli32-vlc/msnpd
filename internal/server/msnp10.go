@@ -31,6 +31,17 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 		if !legacyData {
 			return false
 		}
+		if root, err := parseXMLTree(payload); err == nil {
+			if psmNode := xmlChild(root, "PSM"); psmNode != nil {
+				psm := xmlText(psmNode)
+				if len(psm) > maxUUXPayloadBytes {
+					return false
+				}
+				if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
+					return false
+				}
+			}
+		}
 		n.server.hub.setUserUUX(n.user.Email, payload)
 	case "EndpointData":
 		if n.dialect < 16 {

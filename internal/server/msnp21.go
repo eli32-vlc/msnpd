@@ -482,6 +482,12 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		if !currentMediaSet {
 			currentMedia = userDataPayloadField(oldUUX, "CurrentMedia")
 		}
+		if psmSet {
+			if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
+				n.send("500", trid)
+				return
+			}
+		}
 		n.server.hub.setUserUUX(n.user.Email, []byte(`<Data><PSM>`+xmlEscape(psm)+`</PSM><CurrentMedia>`+xmlEscape(currentMedia)+`</CurrentMedia></Data>`))
 	}
 

@@ -862,6 +862,13 @@ func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
 	if len(uux.Args) != 1 || uux.Args[0] != "5" {
 		t.Fatalf("unexpected UUX response %#v", uux.Args)
 	}
+	profile, err := store.EnsureStorageProfile("bob@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.PersonalStatus != "hello" {
+		t.Fatalf("UUX did not sync roaming personal status %q", profile.PersonalStatus)
+	}
 
 	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
 	alice.expect("SBS")
@@ -4576,5 +4583,192 @@ func TestMsgrConfigRejectsInvalidRequests(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid SOAP MsgrConfig status %d", response.StatusCode)
+	}
+}
+
+func schematizedStoreRequest(t *testing.T, cfg Config, action, token, bodyXML, mspAuthCookie string) *http.Response {
+	t.Helper()
+	ticket := ""
+	if token != "" {
+		ticket = `<TicketToken>t=` + token + `&amp;p=</TicketToken>`
+	}
+	body := `<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header><StorageApplicationHeader xmlns="http://www.msn.com/webservices/storage/w10"><ApplicationID>Messenger Client 8.5</ApplicationID><Scenario>RoamingIdentityChanged</Scenario></StorageApplicationHeader><StorageUserHeader xmlns="http://www.msn.com/webservices/storage/w10"><Puid>0</Puid>` + ticket + `</StorageUserHeader></soap:Header><soap:Body><` + action + ` xmlns="http://www.msn.com/webservices/storage/w10">` + bodyXML + `</` + action + `></soap:Body></soap:Envelope>`
+	request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/storageservice/SchematizedStore.asmx", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Content-Type", "text/xml")
+	request.Header.Set("SOAPAction", "http://www.msn.com/webservices/storage/w10/"+action)
+	if mspAuthCookie != "" {
+		request.AddCookie(&http.Cookie{Name: "MSPAuth", Value: mspAuthCookie})
+	}
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return response
+}
+
+func readResponseText(t *testing.T, response *http.Response) string {
+	t.Helper()
+	data, err := io.ReadAll(response.Body)
+	response.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func storageToken(t *testing.T, cfg Config, email, password string) string {
+	t.Helper()
+	response, err := http.Post("http://"+cfg.HTTPAuthAddr+"/RST.srf", "text/xml", strings.NewReader(rstRequestBodyForDomains(email, password, "http://Passport.NET/tb", tokenDomainStorage)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := readResponseText(t, response)
+	if !strings.Contains(text, tokenDomainStorage) {
+		t.Fatalf("storage token missing from RST response %s", text)
+	}
+	return extractCompactTokenForDomain(t, text, tokenDomainStorage)
+}
+
+const testUserTilePNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := storageToken(t, cfg, "alice@example.com", "secret")
+	cid := deterministicCID("alice@example.com")
+	storageCID := storageHexCID("alice@example.com")
+
+	profileBody := `<profileHandle><Alias><Name>` + cid + `</Name><NameSpace>MyCidStuff</NameSpace></Alias><RelationshipName>MyProfile</RelationshipName></profileHandle><profileAttributes><ResourceID>true</ResourceID><DateModified>true</DateModified><ExpressionProfileAttributes><ResourceID>true</ResourceID><DisplayName>true</DisplayName><PersonalStatus>true</PersonalStatus><StaticUserTilePublicURL>true</StaticUserTilePublicURL><Photo>true</Photo><Flags>true</Flags></ExpressionProfileAttributes></profileAttributes>`
+	response := schematizedStoreRequest(t, cfg, "GetProfile", token, profileBody, "")
+	profile := readResponseText(t, response)
+	if !strings.Contains(profile, "<DisplayName>Alice</DisplayName>") || !strings.Contains(profile, storageCID+"!118") || strings.Contains(profile, "<Photo>") {
+		t.Fatalf("unexpected initial storage profile %s", profile)
+	}
+	assertWellFormedXML(t, []byte(profile))
+
+	updateBody := `<profile><ResourceID>` + storageCID + `!106</ResourceID><ExpressionProfile><FreeText>Update</FreeText><DisplayName>Roaming Alice</DisplayName><PersonalStatus>Roaming status</PersonalStatus></ExpressionProfile></profile>`
+	response = schematizedStoreRequest(t, cfg, "UpdateProfile", token, updateBody, "")
+	updated := readResponseText(t, response)
+	if !strings.Contains(updated, "<UpdateProfileResponse") {
+		t.Fatalf("UpdateProfile failed %s", updated)
+	}
+	user, err := store.GetUser("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if user.DisplayName != "Roaming Alice" {
+		t.Fatalf("UpdateProfile did not update user display name %q", user.DisplayName)
+	}
+
+	documentBody := `<parentHandle><RelationshipName>/UserTiles</RelationshipName><Alias><Name>` + cid + `</Name><NameSpace>MyCidStuff</NameSpace></Alias></parentHandle><document xsi:type="Photo"><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document><relationshipName>Messenger User Tile</relationshipName>`
+	response = schematizedStoreRequest(t, cfg, "CreateDocument", token, documentBody, "")
+	created := readResponseText(t, response)
+	if !strings.Contains(created, "<CreateDocumentResult>"+storageCID+"!205</CreateDocumentResult>") {
+		t.Fatalf("CreateDocument failed %s", created)
+	}
+	assertWellFormedXML(t, []byte(created))
+
+	response = schematizedStoreRequest(t, cfg, "GetProfile", token, profileBody, "")
+	profile = readResponseText(t, response)
+	for _, expected := range []string{"<DisplayName>Roaming Alice</DisplayName>", "<PersonalStatus>Roaming status</PersonalStatus>", "<Photo>", "UserTileStatic", "UserTileSmall", "/storage/usertile/" + cid + "/static", "/storage/usertile/" + cid + "/small"} {
+		if !strings.Contains(profile, expected) {
+			t.Fatalf("storage profile missing %s: %s", expected, profile)
+		}
+	}
+	assertWellFormedXML(t, []byte(profile))
+
+	response = schematizedStoreRequest(t, cfg, "FindDocuments", token, `<objectHandle><RelationshipName>/UserTiles</RelationshipName><Alias><Name>`+cid+`</Name><NameSpace>MyCidStuff</NameSpace></Alias></objectHandle><documentAttributes><ResourceID>true</ResourceID><Name>true</Name></documentAttributes><documentFilter><FilterAttributes>None</FilterAttributes></documentFilter><documentSort><SortBy>DateModified</SortBy></documentSort><findContext><FindMethod>Default</FindMethod><ChunkSize>25</ChunkSize></findContext>`, "")
+	documents := readResponseText(t, response)
+	if !strings.Contains(documents, `<Document xsi:type="Photo">`) || !strings.Contains(documents, storageCID+"!205") {
+		t.Fatalf("FindDocuments did not return the user tile %s", documents)
+	}
+
+	staticResponse, err := http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + cid + "/static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staticData, err := io.ReadAll(staticResponse.Body)
+	staticResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staticResponse.StatusCode != http.StatusOK || staticResponse.Header.Get("Content-Type") != "image/png" || base64.StdEncoding.EncodeToString(staticData) != testUserTilePNGBase64 {
+		t.Fatalf("unexpected static tile response status %d type %q bytes %d", staticResponse.StatusCode, staticResponse.Header.Get("Content-Type"), len(staticData))
+	}
+	smallResponse, err := http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + cid + "/small")
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallData, err := io.ReadAll(smallResponse.Body)
+	smallResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smallResponse.StatusCode != http.StatusOK || smallResponse.Header.Get("Content-Type") != "image/png" || len(smallData) == 0 || bytes.Equal(smallData, staticData) {
+		t.Fatalf("unexpected small tile response status %d type %q bytes %d", smallResponse.StatusCode, smallResponse.Header.Get("Content-Type"), len(smallData))
+	}
+
+	updateDocument := `<document xsi:type="Photo"><ResourceID>` + storageCID + `!205</ResourceID><Name>Example Static Image</Name><DocumentStreams><DocumentStream xsi:type="PhotoStream"><DocumentStreamType>UserTileStatic</DocumentStreamType><MimeType>image/png</MimeType><Data>` + testUserTilePNGBase64 + `</Data><DataSize>0</DataSize></DocumentStream></DocumentStreams></document>`
+	response = schematizedStoreRequest(t, cfg, "UpdateDocument", token, updateDocument, "")
+	updatedDocument := readResponseText(t, response)
+	if !strings.Contains(updatedDocument, "<UpdateDocumentResponse") {
+		t.Fatalf("UpdateDocument failed %s", updatedDocument)
+	}
+
+	response = schematizedStoreRequest(t, cfg, "CreateProfile", token, `<profile><ExpressionProfile><PersonalStatus>created status</PersonalStatus><RoleDefinitionName>ExpressionProfileDefault</RoleDefinitionName></ExpressionProfile></profile>`, "")
+	createdProfile := readResponseText(t, response)
+	if !strings.Contains(createdProfile, "<CreateProfileResult>"+storageCID+"!118</CreateProfileResult>") {
+		t.Fatalf("CreateProfile failed %s", createdProfile)
+	}
+	response = schematizedStoreRequest(t, cfg, "ShareItem", token, `<resourceID>`+storageCID+`!106</resourceID>`, "")
+	if shared := readResponseText(t, response); !strings.Contains(shared, "<ShareItemResult>shared</ShareItemResult>") {
+		t.Fatalf("ShareItem failed %s", shared)
+	}
+	response = schematizedStoreRequest(t, cfg, "CreateRelationships", token, `<relationships><Relationship><SourceID>`+storageCID+`!118</SourceID><TargetID>`+storageCID+`!205</TargetID></Relationship></relationships>`, "")
+	if relationships := readResponseText(t, response); !strings.Contains(relationships, "<CreateRelationshipsResponse") {
+		t.Fatalf("CreateRelationships failed %s", relationships)
+	}
+	response = schematizedStoreRequest(t, cfg, "GetItemVersion", token, `<spaceVersionRequests><SpaceVersionRequest><SpaceHandle><RelationshipName>MySpace</RelationshipName><Alias><NameSpace>MyStuff</NameSpace><Name>alice@example.com</Name></Alias></SpaceHandle><LastModifiedDate>2004-01-01T00:00:00.0000000-08:00</LastModifiedDate></SpaceVersionRequest></spaceVersionRequests><spaceRequestFilter><SpaceFilterAttributes>Annotation</SpaceFilterAttributes><FilterValue>1</FilterValue></spaceRequestFilter>`, "")
+	versions := readResponseText(t, response)
+	if !strings.Contains(versions, "<HasNewItem>false</HasNewItem>") || !strings.Contains(versions, storageHexCID("alice@example.com")+"!blog") {
+		t.Fatalf("GetItemVersion failed %s", versions)
+	}
+	assertWellFormedXML(t, []byte(versions))
+}
+
+func TestSchematizedStoreAuthenticationBoundaries(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	tokens, _ := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	storage := storageToken(t, cfg, "alice@example.com", "secret")
+	body := `<profileHandle><Alias><Name>` + deterministicCID("alice@example.com") + `</Name><NameSpace>MyCidStuff</NameSpace></Alias><RelationshipName>MyProfile</RelationshipName></profileHandle><profileAttributes><ExpressionProfileAttributes><DisplayName>true</DisplayName></ExpressionProfileAttributes></profileAttributes>`
+
+	messengerTicket := schematizedStoreRequest(t, cfg, "GetProfile", tokens[tokenDomainMessenger], body, "")
+	messengerTicketText := readResponseText(t, messengerTicket)
+	if messengerTicket.StatusCode == http.StatusOK || !strings.Contains(messengerTicketText, "Authentication failed") {
+		t.Fatalf("messenger token accepted in storage SOAP ticket auth: %d %s", messengerTicket.StatusCode, messengerTicketText)
+	}
+	messengerCookie := schematizedStoreRequest(t, cfg, "GetProfile", "", body, tokens[tokenDomainMessenger]+mspAuthTicketSuffix)
+	messengerCookieText := readResponseText(t, messengerCookie)
+	if messengerCookie.StatusCode != http.StatusOK || !strings.Contains(messengerCookieText, "<GetProfileResponse") {
+		t.Fatalf("messenger cookie rejected by storage service: %d %s", messengerCookie.StatusCode, messengerCookieText)
+	}
+	storageTicket := schematizedStoreRequest(t, cfg, "GetProfile", storage, body, "")
+	storageTicketText := readResponseText(t, storageTicket)
+	if storageTicket.StatusCode != http.StatusOK || !strings.Contains(storageTicketText, "<GetProfileResponse") {
+		t.Fatalf("storage ticket rejected by storage service: %d %s", storageTicket.StatusCode, storageTicketText)
+	}
+	unauthenticated := schematizedStoreRequest(t, cfg, "GetProfile", "", body, "")
+	unauthenticatedText := readResponseText(t, unauthenticated)
+	if unauthenticated.StatusCode == http.StatusOK || !strings.Contains(unauthenticatedText, "Authentication failed") {
+		t.Fatalf("unauthenticated storage request accepted: %d %s", unauthenticated.StatusCode, unauthenticatedText)
 	}
 }
