@@ -14,6 +14,7 @@ const (
 )
 
 type multiparty struct {
+	creator   string
 	members   map[string]string
 	activated bool
 }
@@ -117,7 +118,7 @@ func (h *hub) createMultiparty(groupID, creatorEmail string) (created, limited b
 	defer h.mu.Unlock()
 	memberships := 0
 	for _, group := range h.multiparties {
-		if _, ok := group.members[creatorEmail]; ok {
+		if group.creator == creatorEmail {
 			memberships++
 		}
 	}
@@ -127,7 +128,7 @@ func (h *hub) createMultiparty(groupID, creatorEmail string) (created, limited b
 	if _, exists := h.multiparties[groupID]; exists {
 		return false, false
 	}
-	h.multiparties[groupID] = &multiparty{members: map[string]string{creatorEmail: multipartyStatePending}}
+	h.multiparties[groupID] = &multiparty{creator: creatorEmail, members: map[string]string{creatorEmail: multipartyStatePending}}
 	return true, false
 }
 

@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -110,5 +111,26 @@ func TestBroadcastPresenceSkipsBlockedViewer(t *testing.T) {
 	h.broadcastPresence("alice@example.com")
 	if bobConn.buf.Len() != 0 {
 		t.Fatalf("blocked viewer received presence %q", bobConn.buf.String())
+	}
+}
+
+func TestMultipartyInvitationsDoNotConsumeCreationQuota(t *testing.T) {
+	h := newHub(nil)
+	for i := 0; i < multipartyMaxGroupsPerMember; i++ {
+		groupID := fmt.Sprintf("group-%02d", i)
+		created, limited := h.createMultiparty(groupID, "alice@example.com")
+		if !created || limited {
+			t.Fatalf("create multiparty %d: created=%v limited=%v", i, created, limited)
+		}
+		if _, ok := h.joinMultipartyMember(groupID, "alice@example.com"); !ok {
+			t.Fatalf("join multiparty %d", i)
+		}
+		if !h.inviteMultipartyMembers(groupID, "alice@example.com", []string{"bob@example.com"}) {
+			t.Fatalf("invite multiparty %d", i)
+		}
+	}
+	created, limited := h.createMultiparty("bob-group", "bob@example.com")
+	if !created || limited {
+		t.Fatalf("invitations consumed creation quota: created=%v limited=%v", created, limited)
 	}
 }
