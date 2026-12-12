@@ -65,3 +65,21 @@ func TestGatewayCapacityEvictsUnauthenticatedSessions(t *testing.T) {
 		t.Fatal("capacity eviction did not retain the new gateway session")
 	}
 }
+
+func TestGatewayRequeuedOutputPrecedesNewOutput(t *testing.T) {
+	conn := newGatewayConn()
+	first := []byte("NLN NLN alice@example.com Alice\r\n")
+	second := []byte("NLN NLN bob@example.com Bob\r\n")
+	if _, err := conn.Write(first); err != nil {
+		t.Fatal(err)
+	}
+	out, _, _ := conn.waitOutput(0, make(chan struct{}))
+	conn.requeueOutput(out)
+	if _, err := conn.Write(second); err != nil {
+		t.Fatal(err)
+	}
+	combined, _, _ := conn.waitOutput(0, make(chan struct{}))
+	if string(combined) != string(first)+string(second) {
+		t.Fatalf("requeued output order %q", combined)
+	}
+}

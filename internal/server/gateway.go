@@ -493,9 +493,9 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-MSN-GWCapabilities", "LP")
 	w.Header().Set("Content-Type", "application/x-msn-messenger")
 	w.WriteHeader(http.StatusOK)
-	n, _ := w.Write(out)
-	if n < len(out) && !closed {
-		session.conn.requeueOutput(out[n:])
+	n, writeErr := w.Write(out)
+	if (writeErr != nil || n < len(out)) && !closed {
+		session.conn.requeueOutput(out)
 	}
 	if closed {
 		s.gateway.remove(session.id)
