@@ -4547,6 +4547,12 @@ func TestHTTPAuthPublicURLConfigValidation(t *testing.T) {
 	if _, err := LoadConfig(path); err == nil {
 		t.Fatal("accepted a public URL with a path")
 	}
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://:443\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("accepted a public URL without a hostname")
+	}
 }
 
 func TestMsgrConfigRejectsInvalidRequests(t *testing.T) {

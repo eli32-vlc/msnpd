@@ -13,6 +13,13 @@ func validMsgrConfigHost(host string) bool {
 	if host == "" || len(host) > 255 {
 		return false
 	}
+	hostname := host
+	if bare, _, err := net.SplitHostPort(host); err == nil {
+		hostname = bare
+	}
+	if strings.Trim(hostname, "[]") == "" {
+		return false
+	}
 	for _, r := range host {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
 			continue
