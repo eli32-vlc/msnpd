@@ -1475,7 +1475,11 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string, group
 	if n.dialect < 10 {
 		response = append(response, fmt.Sprint(mutation.Revision))
 	}
-	response = append(response, n.contactWireID(targetEmail))
+	if n.dialect >= 10 && list == "FL" {
+		response = append(response, n.contactWireID(targetEmail))
+	} else {
+		response = append(response, NormalizeEmail(targetEmail))
+	}
 	if groupID >= 0 {
 		response = append(response, n.groupWireIDForID(groupID))
 	}
