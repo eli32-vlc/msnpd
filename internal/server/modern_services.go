@@ -172,6 +172,10 @@ func (s *Server) handleDirectoryService(w http.ResponseWriter, r *http.Request) 
 		writeSOAPFault(w, "Missing profile identifier")
 		return
 	}
+	if len(ids) > 256 {
+		writeSOAPFault(w, "too many profile identifiers")
+		return
+	}
 	views := make([]string, len(ids))
 	renderedIDs := make([]string, len(ids))
 	for i, id := range ids {
