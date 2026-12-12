@@ -316,15 +316,29 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || n.dialect >= 13 || len(args) < 3 {
 			return false
 		}
+		list := strings.ToUpper(args[1])
+		targetEmail := NormalizeEmail(args[2])
+		if n.dialect >= 10 && list == "FL" {
+			var err error
+			targetEmail, err = n.contactEmailForWire(args[2], true)
+			if err != nil {
+				n.send("216", trid)
+				return true
+			}
+		}
 		groupID := -1
-		if n.dialect >= 7 && strings.ToUpper(args[1]) == "FL" && len(args) >= 4 {
+		if n.dialect >= 7 && list == "FL" && len(args) >= 4 {
 			var ok bool
-			groupID, ok = parseGroupID(args[3])
+			groupID, ok = n.groupIDForWire(args[3])
 			if !ok {
+				if n.dialect >= 10 {
+					n.send("224", trid)
+					return true
+				}
 				return false
 			}
 		}
-		n.handleRemove(trid, strings.ToUpper(args[1]), args[2], groupID)
+		n.handleRemove(trid, list, targetEmail, groupID)
 
 	case "LSG":
 		if n.user == nil || n.dialect < 7 {
@@ -342,7 +356,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || n.dialect < 7 || n.dialect >= 13 || len(args) < 3 {
 			return false
 		}
-		groupID, ok := parseGroupID(args[1])
+		groupID, ok := n.groupIDForWire(args[1])
 		if !ok {
 			return false
 		}
@@ -352,7 +366,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || n.dialect < 7 || n.dialect >= 13 || len(args) < 2 {
 			return false
 		}
-		groupID, ok := parseGroupID(args[1])
+		groupID, ok := n.groupIDForWire(args[1])
 		if !ok {
 			return false
 		}
@@ -722,7 +736,7 @@ const mspAuthTicketSuffix = "Y6+H31sTUOFkqjNTDYqAAFLr5Ote7BMrMnUIzpg860jh084QMgs
 func (n *notificationSession) sendProfile() {
 	abchMigrated := "0"
 	nickname := ""
-	if n.dialect >= 13 {
+	if n.dialect >= 10 {
 		abchMigrated = "1"
 		nickname = "Nickname: " + n.user.DisplayName + "\r\n"
 	}
@@ -942,8 +956,8 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 	if err != nil {
 		return
 	}
-	revision := fmt.Sprint(user.Revision)
-	n.send("SYN", trid, revision, "0", fmt.Sprint(len(contacts)), fmt.Sprint(len(groups)))
+	revision := soapNow()
+	n.send("SYN", trid, revision, revision, fmt.Sprint(len(contacts)), fmt.Sprint(len(groups)))
 	n.send("GTC", user.GTC)
 	n.send("BLP", user.BLP)
 	n.send("PRP", "MFN", user.DisplayName)
@@ -956,7 +970,7 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 		}
 	}
 	for _, group := range groups {
-		n.send("LSG", group.Name, fmt.Sprint(group.ID))
+		n.send("LSG", group.Name, group.GUID)
 	}
 	for _, contact := range contacts {
 		displayName := contact.DisplayName
@@ -965,7 +979,7 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 		}
 		lstArgs := []string{"N=" + contact.Email, "F=" + displayName}
 		if contact.Forward {
-			lstArgs = append(lstArgs, "C="+contact.Email)
+			lstArgs = append(lstArgs, "C="+userUUID(contact.Email))
 		}
 		lstArgs = append(lstArgs, fmt.Sprint(contactListMaskForDialect(contact, n.dialect)))
 		if n.dialect >= 12 {
@@ -976,7 +990,7 @@ func (n *notificationSession) sendMSNP10Sync(trid string, user *User) {
 			lstArgs = append(lstArgs, networkID)
 		}
 		if contact.Forward {
-			lstArgs = append(lstArgs, n.contactGroupList(contact.Email))
+			lstArgs = append(lstArgs, n.contactGroupListWire(contact.Email))
 		}
 		n.send("LST", lstArgs...)
 		if contact.Forward {
@@ -1141,6 +1155,55 @@ func (n *notificationSession) contactGroupList(email string) string {
 	return strings.Join(parts, ",")
 }
 
+func (n *notificationSession) contactWireID(email string) string {
+	if n.dialect >= 10 {
+		return userUUID(email)
+	}
+	return NormalizeEmail(email)
+}
+
+func (n *notificationSession) contactEmailForWire(value string, forwardOnly bool) (string, error) {
+	if n.dialect >= 10 {
+		return n.server.contactEmailForUUID(n.user, value, forwardOnly)
+	}
+	return NormalizeEmail(value), nil
+}
+
+func (n *notificationSession) groupWireIDForID(groupID int) string {
+	if n.dialect < 10 {
+		return fmt.Sprint(groupID)
+	}
+	groups, err := n.server.store.Groups(n.user.Email)
+	if err == nil {
+		for _, group := range groups {
+			if group.ID == groupID {
+				return group.GUID
+			}
+		}
+	}
+	return fmt.Sprint(groupID)
+}
+
+func (n *notificationSession) groupIDForWire(value string) (int, bool) {
+	if n.dialect >= 10 {
+		id, err := n.server.groupIDForUUID(n.user, value)
+		return id, err == nil
+	}
+	return parseGroupID(value)
+}
+
+func (n *notificationSession) contactGroupListWire(email string) string {
+	groups, err := n.server.store.ContactGroups(n.user.Email, email)
+	if err != nil || len(groups) == 0 {
+		return n.groupWireIDForID(0)
+	}
+	parts := make([]string, len(groups))
+	for i, id := range groups {
+		parts[i] = n.groupWireIDForID(id)
+	}
+	return strings.Join(parts, ",")
+}
+
 func (n *notificationSession) sendGroups(trid string) {
 	groups, err := n.server.store.Groups(n.user.Email)
 	if err != nil {
@@ -1172,7 +1235,7 @@ func (n *notificationSession) handleAddGroup(trid, name string) {
 	}
 	n.user.Revision = revision
 	if n.dialect >= 10 {
-		n.send("ADG", trid, name, fmt.Sprint(group.ID))
+		n.send("ADG", trid, name, group.GUID)
 	} else {
 		n.send("ADG", trid, fmt.Sprint(revision), name, fmt.Sprint(group.ID), "0")
 	}
@@ -1195,7 +1258,7 @@ func (n *notificationSession) handleRenameGroup(trid string, groupID int, name s
 	}
 	n.user.Revision = revision
 	if n.dialect >= 10 {
-		n.send("REG", trid, fmt.Sprint(groupID), name)
+		n.send("REG", trid, n.groupWireIDForID(groupID), name)
 	} else {
 		n.send("REG", trid, fmt.Sprint(revision), fmt.Sprint(groupID), name, "0")
 	}
@@ -1216,7 +1279,7 @@ func (n *notificationSession) handleRemoveGroup(trid string, groupID int) {
 	}
 	n.user.Revision = removal.Revision
 	if n.dialect >= 10 {
-		n.send("RMG", trid, fmt.Sprint(groupID))
+		n.send("RMG", trid, n.groupWireIDForID(groupID))
 	} else {
 		n.send("RMG", trid, fmt.Sprint(removal.Revision), fmt.Sprint(groupID))
 	}
@@ -1250,8 +1313,12 @@ func (n *notificationSession) handleADC(trid string, args []string) bool {
 		return true
 	}
 	if list == "FL" && strings.HasPrefix(args[1], "C=") && len(args) >= 3 {
-		targetEmail := NormalizeEmail(args[1][2:])
-		groupID, ok := parseGroupID(args[2])
+		targetEmail, err := n.contactEmailForWire(args[1][2:], true)
+		if err != nil {
+			n.send("216", trid)
+			return true
+		}
+		groupID, ok := n.groupIDForWire(args[2])
 		if !ok {
 			return false
 		}
@@ -1326,9 +1393,9 @@ func (n *notificationSession) handleAddVersion(trid, list, targetEmail, displayN
 	if modern {
 		targetEmail = NormalizeEmail(targetEmail)
 		if groupID >= 0 {
-			n.send("ADC", trid, list, "C="+targetEmail, fmt.Sprint(groupID))
+			n.send("ADC", trid, list, "C="+n.contactWireID(targetEmail), n.groupWireIDForID(groupID))
 		} else if list == "FL" {
-			n.send("ADC", trid, list, "N="+targetEmail, "F="+displayName, "C="+targetEmail)
+			n.send("ADC", trid, list, "N="+targetEmail, "F="+displayName, "C="+n.contactWireID(targetEmail))
 		} else {
 			n.send("ADC", trid, list, "N="+targetEmail)
 		}
@@ -1407,9 +1474,9 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string, group
 	if n.dialect < 10 {
 		response = append(response, fmt.Sprint(mutation.Revision))
 	}
-	response = append(response, NormalizeEmail(targetEmail))
+	response = append(response, n.contactWireID(targetEmail))
 	if groupID >= 0 {
-		response = append(response, fmt.Sprint(groupID))
+		response = append(response, n.groupWireIDForID(groupID))
 	}
 	n.send("REM", response...)
 	if list == "FL" && groupID < 0 {

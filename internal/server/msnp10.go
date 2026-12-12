@@ -89,7 +89,11 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 }
 
 func (n *notificationSession) handleSBP(trid string, args []string) {
-	contactEmail := NormalizeEmail(strings.TrimPrefix(args[0], "C="))
+	contactEmail, err := n.contactEmailForWire(strings.TrimPrefix(args[0], "C="), true)
+	if err != nil {
+		n.send("216", trid)
+		return
+	}
 	key := strings.ToUpper(args[1])
 	value := args[2]
 	valid := map[string]bool{"MFN": true, "MOB": true, "WWE": true, "PHM": true, "HSB": true, "MNI": true}

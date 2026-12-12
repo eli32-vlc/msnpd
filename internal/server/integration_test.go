@@ -751,7 +751,7 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 	alice := loginMSNPTWN(t, cfg, "MSNP10", "alice@example.com", "secret")
 	alice.send("SYN", "4", "0", "0")
 	syn := alice.expect("SYN")
-	if len(syn.Args) != 5 || syn.Args[2] != "0" || syn.Args[3] != "0" || syn.Args[4] != "1" {
+	if len(syn.Args) != 5 || syn.Args[1] == "0" || syn.Args[2] == "0" || syn.Args[3] != "0" || syn.Args[4] != "1" {
 		t.Fatalf("unexpected MSNP10 SYN args %#v", syn.Args)
 	}
 	gtc := alice.expect("GTC")
@@ -764,7 +764,7 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 		t.Fatalf("unexpected MSNP10 MFN args %#v", prp.Args)
 	}
 	lsg := alice.expect("LSG")
-	if len(lsg.Args) != 2 || lsg.Args[0] != "Other Contacts" || lsg.Args[1] != "0" {
+	if len(lsg.Args) != 2 || lsg.Args[0] != "Other Contacts" || len(lsg.Args[1]) != 36 {
 		t.Fatalf("unexpected MSNP10 LSG args %#v", lsg.Args)
 	}
 
@@ -777,7 +777,7 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 
 	alice.send("ADC", "6", "FL", "N=bob@example.com", "F=Bob")
 	adc := alice.expect("ADC")
-	if len(adc.Args) != 5 || adc.Args[1] != "FL" || adc.Args[2] != "N=bob@example.com" || adc.Args[3] != "F=Bob" || adc.Args[4] != "C=bob@example.com" {
+	if len(adc.Args) != 5 || adc.Args[1] != "FL" || adc.Args[2] != "N=bob@example.com" || adc.Args[3] != "F=Bob" || adc.Args[4] != "C="+userUUID("bob@example.com") {
 		t.Fatalf("unexpected MSNP10 ADC args %#v", adc.Args)
 	}
 	reverse := bob.expect("ADC")
@@ -785,15 +785,15 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 		t.Fatalf("unexpected pending ADC args %#v", reverse.Args)
 	}
 
-	alice.send("ADC", "7", "FL", "C=bob@example.com", groupID)
+	alice.send("ADC", "7", "FL", "C="+userUUID("bob@example.com"), groupID)
 	groupADC := alice.expect("ADC")
-	if len(groupADC.Args) != 4 || groupADC.Args[2] != "C=bob@example.com" || groupADC.Args[3] != groupID {
+	if len(groupADC.Args) != 4 || groupADC.Args[2] != "C="+userUUID("bob@example.com") || groupADC.Args[3] != groupID {
 		t.Fatalf("unexpected group ADC args %#v", groupADC.Args)
 	}
 
-	alice.send("SBP", "10", "bob@example.com", "MFN", "Bobby")
+	alice.send("SBP", "10", userUUID("bob@example.com"), "MFN", "Bobby")
 	sbp := alice.expect("SBP")
-	if len(sbp.Args) != 4 || sbp.Args[1] != "bob@example.com" || sbp.Args[2] != "MFN" || sbp.Args[3] != "Bobby" {
+	if len(sbp.Args) != 4 || sbp.Args[1] != userUUID("bob@example.com") || sbp.Args[2] != "MFN" || sbp.Args[3] != "Bobby" {
 		t.Fatalf("unexpected SBP args %#v", sbp.Args)
 	}
 	contact, err := store.ContactFlags("alice@example.com", "bob@example.com")
@@ -817,9 +817,9 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 		t.Fatalf("MFN did not update display name %q", user.DisplayName)
 	}
 
-	alice.send("REM", "9", "FL", "bob@example.com", groupID)
+	alice.send("REM", "9", "FL", userUUID("bob@example.com"), groupID)
 	rem := alice.expect("REM")
-	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != "bob@example.com" || rem.Args[3] != groupID {
+	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != userUUID("bob@example.com") || rem.Args[3] != groupID {
 		t.Fatalf("unexpected MSNP10 REM args %#v", rem.Args)
 	}
 }
@@ -962,7 +962,7 @@ func TestMSNP11UUXGCFAndChallenge(t *testing.T) {
 
 	alice.send("ADC", "7", "FL", "N=tel:+15551111222", "F=John")
 	telADC := alice.expect("ADC")
-	if len(telADC.Args) != 5 || telADC.Args[2] != "N=tel:+15551111222" || telADC.Args[4] != "C=tel:+15551111222" {
+	if len(telADC.Args) != 5 || telADC.Args[2] != "N=tel:+15551111222" || telADC.Args[4] != "C="+userUUID("tel:+15551111222") {
 		t.Fatalf("unexpected telephone ADC args %#v", telADC.Args)
 	}
 	flags, err := store.ContactFlags("alice@example.com", "tel:+15551111222")
@@ -1010,7 +1010,7 @@ func TestMSNP12SyncNetworkIDAndLKP(t *testing.T) {
 	alice.send("SYN", "4", "0", "0")
 	alice.expect("SYN")
 	lst := alice.expect("LST")
-	if len(lst.Args) != 6 || lst.Args[0] != "N=bob@example.com" || lst.Args[1] != "F=Bob" || lst.Args[2] != "C=bob@example.com" || lst.Args[3] != "1" || lst.Args[4] != "1" || lst.Args[5] != "0" {
+	if len(lst.Args) != 6 || lst.Args[0] != "N=bob@example.com" || lst.Args[1] != "F=Bob" || lst.Args[2] != "C="+userUUID("bob@example.com") || lst.Args[3] != "1" || lst.Args[4] != "1" || len(lst.Args[5]) != 36 {
 		t.Fatalf("unexpected MSNP12 LST args %#v", lst.Args)
 	}
 	telLST := alice.expect("LST")
