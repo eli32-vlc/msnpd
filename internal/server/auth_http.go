@@ -271,14 +271,9 @@ func (s *Server) handleRST(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
-	email, password, domains, ok := parseRSTRequest(body)
 	now := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	user, domains, ok := s.authenticateRSTRequest(body)
 	if !ok {
-		writeRSTAuthFailure(w, now)
-		return
-	}
-	user, err := s.store.AuthenticatePassword(email, password)
-	if err != nil {
 		writeRSTAuthFailure(w, now)
 		return
 	}
@@ -308,7 +303,17 @@ func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstToke
 	material := rstTokenMaterial{
 		tokens:       make(map[string]string),
 		binarySecret: binarySecret,
-		cipherValue:  rstLegacyCipherValue,
+	}
+	for _, domain := range domains {
+		if !strings.EqualFold(domain, tokenDomainPassportTB) {
+			continue
+		}
+		legacyToken, err := s.store.CreateAuthTokenWithSecret(email, 24*time.Hour, tokenDomainPassportTB, rst2LegacyBinarySecret)
+		if err != nil {
+			return rstTokenMaterial{}, err
+		}
+		material.cipherValue = legacyToken
+		break
 	}
 	for _, domain := range domains {
 		if domain == "" || strings.EqualFold(domain, tokenDomainPassportTB) {
@@ -343,22 +348,31 @@ func uniqueRSTDomains(domains []string) []string {
 	return unique
 }
 
-func parseRSTRequest(body []byte) (email, password string, domains []string, ok bool) {
+type rstRequestDetails struct {
+	email    string
+	password string
+	tbCipher string
+	nonce    string
+	domains  []string
+}
+
+func parseRSTRequestDetails(body []byte) (rstRequestDetails, bool) {
 	decoder := xml.NewDecoder(bytes.NewReader(body))
 	capturing := ""
 	var text strings.Builder
+	var details rstRequestDetails
 	for {
 		token, err := decoder.Token()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return "", "", nil, false
+			return rstRequestDetails{}, false
 		}
 		switch element := token.(type) {
 		case xml.StartElement:
 			switch element.Name.Local {
-			case "Username", "Password", "Address":
+			case "Username", "Password", "Address", "CipherValue", "Nonce":
 				capturing = element.Name.Local
 				text.Reset()
 			}
@@ -376,29 +390,72 @@ func parseRSTRequest(body []byte) (email, password string, domains []string, ok 
 			}
 			switch capturing {
 			case "Username":
-				if email == "" {
-					email = NormalizeEmail(value)
+				if details.email == "" {
+					details.email = NormalizeEmail(value)
 				}
 			case "Password":
-				if password == "" {
-					password = value
+				if details.password == "" {
+					details.password = value
 				}
 			case "Address":
 				if value != "" {
-					domains = append(domains, value)
+					details.domains = append(details.domains, value)
+				}
+			case "CipherValue":
+				if details.tbCipher == "" {
+					details.tbCipher = value
+				}
+			case "Nonce":
+				if details.nonce == "" {
+					details.nonce = value
 				}
 			}
 			capturing = ""
 		}
 	}
-	domains = uniqueRSTDomains(domains)
+	details.domains = uniqueRSTDomains(details.domains)
 	serviceDomains := 0
-	for _, domain := range domains {
+	for _, domain := range details.domains {
 		if !strings.EqualFold(domain, tokenDomainPassportTB) {
 			serviceDomains++
 		}
 	}
-	return email, password, domains, ValidEmail(email) && password != "" && serviceDomains <= maxRSTServiceDomains
+	return details, serviceDomains <= maxRSTServiceDomains
+}
+
+func parseRSTRequest(body []byte) (email, password string, domains []string, ok bool) {
+	details, valid := parseRSTRequestDetails(body)
+	return details.email, details.password, details.domains, valid && ValidEmail(details.email) && details.password != ""
+}
+
+func rstRequestNonce(body []byte) string {
+	details, _ := parseRSTRequestDetails(body)
+	return details.nonce
+}
+
+func (s *Server) authenticateRSTRequest(body []byte) (*User, []string, bool) {
+	details, ok := parseRSTRequestDetails(body)
+	if !ok {
+		return nil, nil, false
+	}
+	if details.tbCipher != "" && details.email == "" {
+		if !validateRST2SignedRequest(body, details) {
+			return nil, nil, false
+		}
+		user, err := s.store.AuthenticateTokenIdentity(details.tbCipher, tokenDomainPassportTB)
+		if err != nil {
+			return nil, nil, false
+		}
+		return user, details.domains, true
+	}
+	if !ValidEmail(details.email) || details.password == "" {
+		return nil, nil, false
+	}
+	user, err := s.store.AuthenticatePassword(details.email, details.password)
+	if err != nil {
+		return nil, nil, false
+	}
+	return user, details.domains, true
 }
 
 func writeRSTAuthFailure(w http.ResponseWriter, serverTime string) {

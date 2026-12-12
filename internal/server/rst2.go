@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,14 +25,9 @@ func (s *Server) handleRST2(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return
 	}
-	email, password, domains, ok := parseRSTRequest(body)
 	now := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	user, domains, ok := s.authenticateRSTRequest(body)
 	if !ok {
-		writeRST2AuthFailure(w, now)
-		return
-	}
-	user, err := s.store.AuthenticatePassword(email, password)
-	if err != nil {
 		writeRST2AuthFailure(w, now)
 		return
 	}
@@ -43,7 +39,7 @@ func (s *Server) handleRST2(w http.ResponseWriter, r *http.Request) {
 	expiry := time.Now().UTC().Add(24 * time.Hour).Format("2006-01-02T15:04:05Z")
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(renderRST2Response(user, material, domains, now, expiry)))
+	_, _ = w.Write([]byte(renderRST2Response(user, material, domains, now, expiry, bytes.Contains(body, []byte("RequestMultipleSecurityTokens")), rstRequestNonce(body))))
 }
 
 func renderRST2TokenResponse(token, domain, created, expires, binarySecret string, index int, legacy bool) string {
@@ -72,7 +68,7 @@ func renderRST2TokenResponse(token, domain, created, expires, binarySecret strin
 	return out.String()
 }
 
-func renderRST2Response(user *User, material rstTokenMaterial, domains []string, created, expires string) string {
+func renderRST2Response(user *User, material rstTokenMaterial, domains []string, created, expires string, collection bool, requestNonce string) string {
 	var responses strings.Builder
 	compactIndex := 1
 	for _, domain := range domains {
@@ -93,8 +89,15 @@ func renderRST2Response(user *User, material rstTokenMaterial, domains []string,
 	if createdTime, err := time.Parse("2006-01-02T15:04:05Z", created); err == nil {
 		headerExpires = createdTime.Add(5 * time.Minute).Format("2006-01-02T15:04:05Z")
 	}
-	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+	rendered := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <S:Envelope xmlns:S="http://www.w3.org/2003/05/soap-envelope" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsa="http://www.w3.org/2005/08/addressing"><S:Header><wsa:Action xmlns:S="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="Action" S:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2005/02/trust/RSTR/Issue</wsa:Action><wsa:To xmlns:S="http://www.w3.org/2003/05/soap-envelope" xmlns:wsa="http://www.w3.org/2005/08/addressing" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="To" S:mustUnderstand="1">http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To><wsse:Security S:mustUnderstand="1"><wsu:Timestamp xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="TS"><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wsu:Timestamp></wsse:Security><psf:pp xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><psf:serverVersion>1</psf:serverVersion><psf:PUID>%s</psf:PUID><psf:configVersion>16.000.26889.00</psf:configVersion><psf:uiVersion>3.100.2179.0</psf:uiVersion><psf:mobileConfigVersion>16.000.26208.0</psf:mobileConfigVersion><psf:appDataVersion>1</psf:appDataVersion><psf:authstate>0x48803</psf:authstate><psf:reqstatus>0x0</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">XYZPPLOGN1A23 2017.09.28.12.44.07</psf:serverInfo><psf:cookies/><psf:browserCookies><psf:browserCookie Name="MH" URL="http://www.msn.com">MSFT; path=/; domain=.msn.com; expires=Wed, 30-Dec-2037 16:00:00 GMT</psf:browserCookie><psf:browserCookie Name="MHW" URL="http://www.msn.com">; path=/; domain=.msn.com; expires=Thu, 30-Oct-1980 16:00:00 GMT</psf:browserCookie><psf:browserCookie Name="MH" URL="http://www.live.com">MSFT; path=/; domain=.live.com; expires=Wed, 30-Dec-2037 16:00:00 GMT</psf:browserCookie><psf:browserCookie Name="MHW" URL="http://www.live.com">; path=/; domain=.live.com; expires=Thu, 30-Oct-1980 16:00:00 GMT</psf:browserCookie></psf:browserCookies><psf:credProperties><psf:credProperty Name="MainBrandID">MSFT</psf:credProperty><psf:credProperty Name="BrandIDList"></psf:credProperty><psf:credProperty Name="IsWinLiveUser">true</psf:credProperty><psf:credProperty Name="CID">%s</psf:credProperty><psf:credProperty Name="AuthMembername">%s</psf:credProperty><psf:credProperty Name="Country">US</psf:credProperty><psf:credProperty Name="Language">1033</psf:credProperty><psf:credProperty Name="FirstName">John</psf:credProperty><psf:credProperty Name="LastName">Doe</psf:credProperty><psf:credProperty Name="ChildFlags">00000001</psf:credProperty><psf:credProperty Name="Flags">40100643</psf:credProperty><psf:credProperty Name="FlagsV2">00000000</psf:credProperty><psf:credProperty Name="IP">127.0.0.1</psf:credProperty><psf:credProperty Name="AssociatedForStrongAuth">0</psf:credProperty></psf:credProperties><psf:extProperties><psf:extProperty Name="ANON" Expiry="Wed, 30-Dec-2037 16:00:00 GMT" Domains="bing.com;atdmt.com" IgnoreRememberMe="false">A=B97FB2EE7DB4CE0D0D5B8107FFFFFFFF&amp;E=1542&amp;W=1</psf:extProperty><psf:extProperty Name="NAP" Expiry="Wed, 30-Dec-2037 16:00:00 GMT" Domains="bing.com;atdmt.com" IgnoreRememberMe="false">V=1.9&amp;E=14e8&amp;C=uT838e-8kV7Jbm-HqQel-ETkvE7QSUGh6ywMjZQ9JJyYtNKxtdfCBw&amp;W=1</psf:extProperty><psf:extProperty Name="LastUsedCredType">1</psf:extProperty><psf:extProperty Name="WebCredType">1</psf:extProperty><psf:extProperty Name="CID">%s</psf:extProperty></psf:extProperties><psf:response/></psf:pp></S:Header><S:Body><wst:RequestSecurityTokenResponseCollection xmlns:S="http://www.w3.org/2003/05/soap-envelope" xmlns:wst="http://schemas.xmlsoap.org/ws/2005/02/trust" xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:saml="urn:oasis:names:tc:SAML:1.0:assertion" xmlns:wsp="http://schemas.xmlsoap.org/ws/2004/09/policy" xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault">%s</wst:RequestSecurityTokenResponseCollection></S:Body></S:Envelope>`, xmlEscape(created), xmlEscape(headerExpires), xmlEscape(puid), xmlEscape(created), xmlEscape(cid), xmlEscape(user.Email), xmlEscape(cid), responses.String())
+	if !collection {
+		rendered = rst2SingleResponseForm(rendered)
+	}
+	if requestNonce != "" {
+		rendered = signRST2Response(rendered)
+	}
+	return rendered
 }
 
 func writeRST2AuthFailure(w http.ResponseWriter, serverTime string) {
