@@ -278,3 +278,16 @@ func TestBridgeInvitationRefreshesEmptyChatLifetime(t *testing.T) {
 		t.Fatalf("invitation did not refresh empty chat lifetime: %s", c.emptySince)
 	}
 }
+
+func TestBridgeQueueCapacityIsPerRecipient(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello")
+	for i := 0; i < bridgeQueuedMessageLimit; i++ {
+		if status := c.sendOrQueueBridgeMessage("alice@example.com", "carol@example.com", "Alice", payload); status != bridgeSendAccepted {
+			t.Fatalf("queued carol message %d status %v", i, status)
+		}
+	}
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("bob queue blocked by carol backlog: %v", status)
+	}
+}
