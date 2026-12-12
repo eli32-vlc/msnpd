@@ -3907,6 +3907,36 @@ func TestFindMembershipDeltaSync(t *testing.T) {
 	}
 }
 
+func TestSOAPReverseMembershipSendsABNotification(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bob := loginMSNPTWN(t, cfg, "MSNP13", "bob@example.com", "secret")
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	createContact := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "CreateContact", token, `<contactHandle><Email>bob@example.com</Email></contactHandle>`)
+	defer createContact.Body.Close()
+	if createContact.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(createContact.Body)
+		t.Fatalf("CreateContact status %d response %s", createContact.StatusCode, body)
+	}
+	bob.expect("ADL")
+	notification := bob.expect("NOT")
+	payload := string(notification.Payload)
+	if !strings.Contains(payload, "<TO pid=") || !strings.Contains(payload, `name="bob@example.com"`) || !strings.Contains(payload, "&lt;Service&gt;ABCHInternal&lt;/Service&gt;") || !strings.Contains(payload, "&lt;CID&gt;"+deterministicCID("bob@example.com")+"&lt;/CID&gt;") || !strings.Contains(payload, "&lt;HasNewItem&gt;false&lt;/HasNewItem&gt;") {
+		t.Fatalf("unexpected address-book notification payload %q", payload)
+	}
+	assertSOAPXMLWellFormed(t, notification.Payload)
+}
+
 func TestSOAPContactAndGroupMutations(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

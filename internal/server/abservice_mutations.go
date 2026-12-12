@@ -77,6 +77,7 @@ func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverse
 	for _, reverse := range s.hub.notificationSessions(targetEmail) {
 		sendReverseListUpdate(reverse, user, reverseRevision, added, pending)
 	}
+	s.notifyAddressBookChanged(targetEmail)
 }
 
 func (s *Server) applySOAPPrivacyMutation(user *User, targetEmail, list string, add bool) error {
