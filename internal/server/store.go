@@ -2113,6 +2113,22 @@ func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) execSyncWrite(write func(tx *sql.Tx, now int64) (sql.Result, error)) (sql.Result, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	result, err := write(tx, s.nextSyncTime())
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *Store) AddCircleMember(circleID, email string) error {
 	circleID = normalizeCircleID(circleID)
 	if _, err := s.Circle(circleID); err != nil {
@@ -2122,11 +2138,12 @@ func (s *Store) AddCircleMember(circleID, email string) error {
 	if err != nil {
 		return err
 	}
-	now := s.nextSyncTime()
-	result, err := s.db.Exec(
-		`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
-		circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+			circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2141,10 +2158,12 @@ func (s *Store) AddCircleMember(circleID, email string) error {
 }
 
 func (s *Store) ResetCircleMembership(circleID, email string) error {
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleEmpty, circleStateEmpty, s.nextSyncTime(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleEmpty, circleStateEmpty, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2207,10 +2226,12 @@ func (s *Store) InviteCircleMember(circleID, inviterEmail, targetEmail, inviteMe
 	if err != nil {
 		return err
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = ?, inviter_name = ?, invite_message = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleStatePendingOutbound, circleStateWaitingResponse, inviterUser.Email, inviterUser.DisplayName, inviteMessage, s.nextSyncTime(), circleID, NormalizeEmail(targetEmail),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = ?, inviter_name = ?, invite_message = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleStatePendingOutbound, circleStateWaitingResponse, inviterUser.Email, inviterUser.DisplayName, inviteMessage, now, circleID, NormalizeEmail(targetEmail),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2240,10 +2261,12 @@ func (s *Store) finishCircleInvite(circleID, email string, state int) error {
 	if membership.Role != circleRoleStatePendingOutbound || membership.State != circleStateWaitingResponse {
 		return ErrCircleInviteInvalid
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleMember, state, s.nextSyncTime(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleMember, state, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2258,10 +2281,12 @@ func (s *Store) finishCircleInvite(circleID, email string, state int) error {
 }
 
 func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking bool) error {
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		boolInt(blocking), s.nextSyncTime(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			boolInt(blocking), now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2331,10 +2356,12 @@ func (s *Store) LeaveCircle(circleID, email string) error {
 			return ErrCircleCantLeave
 		}
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleMember, circleStateEmpty, s.nextSyncTime(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleMember, circleStateEmpty, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
