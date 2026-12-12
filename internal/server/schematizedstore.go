@@ -211,12 +211,19 @@ func (s *Server) renderStorageGetProfile(r *http.Request, ns string, user *User,
 	if err != nil {
 		return "", err
 	}
+	linkedTile := false
+	if tile != nil {
+		linkedTile, err = s.store.HasStorageRelationship(user.Email, storageObjectID(user.Email, "118"), storageObjectID(user.Email, "205"))
+		if err != nil {
+			return "", err
+		}
+	}
 	modified := storageTime(profile.Modified)
 	base := s.msgrConfigBaseURL(r)
 	staticURL := base + "/storage/usertile/" + cid + "/static"
 	var out strings.Builder
 	out.WriteString(`<GetProfileResponse xmlns="` + ns + `"><GetProfileResult><ResourceID>` + xmlEscape(storageObjectID(user.Email, "106")) + `</ResourceID><DateModified>` + modified + `</DateModified><ExpressionProfile><ResourceID>` + xmlEscape(storageObjectID(user.Email, "118")) + `</ResourceID><DateModified>` + modified + `</DateModified><Version>205</Version><Flags>0</Flags>`)
-	if tile != nil {
+	if tile != nil && linkedTile {
 		out.WriteString(`<Photo><ResourceID>` + xmlEscape(storageObjectID(user.Email, "205")) + `</ResourceID><Name>User Tile</Name><DateModified>` + storageTime(tile.UpdatedAt) + `</DateModified><DocumentStreams><DocumentStream><DocumentStreamName>UserTileStatic</DocumentStreamName><MimeType>` + xmlEscape(tile.MimeType) + `</MimeType><DataSize>` + intString(len(tile.StaticData)) + `</DataSize><PreAuthURL>` + xmlEscape(staticURL) + `</PreAuthURL><DocumentStreamType>UserTileStatic</DocumentStreamType></DocumentStream>`)
 		if len(tile.DynamicData) != 0 {
 			out.WriteString(`<DocumentStream><DocumentStreamName>UserTileDynamic</DocumentStreamName><MimeType>` + xmlEscape(tile.DynamicMimeType) + `</MimeType><DataSize>` + intString(len(tile.DynamicData)) + `</DataSize><PreAuthURL>` + xmlEscape(base+"/storage/usertile/"+cid+"/dynamic") + `</PreAuthURL><DocumentStreamType>UserTileDynamic</DocumentStreamType></DocumentStream>`)
@@ -426,6 +433,7 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 	if document == nil {
 		return "", errors.New("Missing document")
 	}
+	relationship := ""
 	if create {
 		if xmlChild(actionXML, "parentHandle") == nil {
 			return "", errors.New("Missing parent handle")
@@ -433,7 +441,7 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 		if err := validateStorageAlias(actionXML, "parentHandle", user, cid); err != nil {
 			return "", err
 		}
-		relationship := xmlText(xmlChild(actionXML, "relationshipName"))
+		relationship = xmlText(xmlChild(actionXML, "relationshipName"))
 		parentRelationship := xmlText(xmlChild(xmlChild(actionXML, "parentHandle"), "RelationshipName"))
 		switch relationship {
 		case "Messenger User Tile":
@@ -507,6 +515,11 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 	}
 	if err := s.store.SaveUserTile(user.Email, mimeType, data, small, dynamicMimeType, dynamicData); err != nil {
 		return "", err
+	}
+	if create && relationship == "Messenger User Tile" {
+		if err := s.store.SaveStorageRelationship(user.Email, storageObjectID(user.Email, "118"), storageObjectID(user.Email, "205"), "/UserTiles"); err != nil {
+			return "", err
+		}
 	}
 	if !create {
 		return `<UpdateDocumentResponse xmlns="` + ns + `" />`, nil

@@ -5610,6 +5610,12 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	if err != nil || hasRelationship {
 		t.Fatalf("DeleteRelationships did not remove relationship: %v", err)
 	}
+
+	response = schematizedStoreRequest(t, cfg, "GetProfile", token, profileBody, "")
+	profile = readResponseText(t, response)
+	if strings.Contains(profile, "<Photo>") {
+		t.Fatalf("deleted relationship left photo attached: %s", profile)
+	}
 	response = schematizedStoreRequest(t, cfg, "GetItemVersion", token, `<spaceVersionRequests><SpaceVersionRequest><SpaceHandle><RelationshipName>MySpace</RelationshipName><Alias><NameSpace>MyStuff</NameSpace><Name>alice@example.com</Name></Alias></SpaceHandle><LastModifiedDate>2004-01-01T00:00:00.0000000-08:00</LastModifiedDate></SpaceVersionRequest></spaceVersionRequests><spaceRequestFilter><SpaceFilterAttributes>Annotation</SpaceFilterAttributes><FilterValue>1</FilterValue></spaceRequestFilter>`, "")
 	versions := readResponseText(t, response)
 	if !strings.Contains(versions, "<HasNewItem>false</HasNewItem>") || !strings.Contains(versions, storageHexCID("alice@example.com")+"!blog") {
