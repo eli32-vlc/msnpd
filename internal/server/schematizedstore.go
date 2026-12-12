@@ -420,12 +420,16 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 	return `<CreateDocumentResponse xmlns="` + ns + `"><CreateDocumentResult>` + xmlEscape(storageObjectID(user.Email, "205")) + `</CreateDocumentResult></CreateDocumentResponse>`, nil
 }
 
+var userTileDecodeBudget = make(chan struct{}, 4)
+
 func processUserTile(data []byte) (string, []byte, error) {
+	userTileDecodeBudget <- struct{}{}
+	defer func() { <-userTileDecodeBudget }()
 	config, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return "", nil, errors.New("Unsupported image format")
 	}
-	if config.Width <= 0 || config.Height <= 0 || config.Width > 4096 || config.Height > 4096 {
+	if config.Width <= 0 || config.Height <= 0 || config.Width > 1024 || config.Height > 1024 {
 		return "", nil, errors.New("Unsupported image dimensions")
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
