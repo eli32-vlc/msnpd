@@ -335,7 +335,14 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 		return groupID
 	}
 	existing, hasBridge := c.distinctUserEmails()
-	if !hasBridge {
+	inviteeHasModernEndpoint := false
+	for _, session := range s.hub.notificationSessions(inviteeEmail) {
+		if session.dialect >= 21 {
+			inviteeHasModernEndpoint = true
+			break
+		}
+	}
+	if !hasBridge && !inviteeHasModernEndpoint {
 		return ""
 	}
 	prospective := make(map[string]bool, len(existing)+1)

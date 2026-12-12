@@ -2185,6 +2185,75 @@ func TestMultipartyBridgeMembershipAndDirectRoutingBoundaries(t *testing.T) {
 	}
 }
 
+func TestLegacyOnlyGroupMigratesWhenInvitingFirstModernMember(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP12", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("CHG", "1", "NLN", "1073741824")
+	alice.expect("CHG")
+	carol := loginMSNPTWN(t, cfg, "MSNP12", "carol@example.com", "secret")
+	defer carol.conn.Close()
+	carol.send("CHG", "1", "NLN", "1073741824")
+	carol.expect("CHG")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	sendMSNP21UserPUT(t, bob, "bob@example.com", bobEndpoint, "2", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+
+	alice.send("XFR", "2", "SB")
+	xfr := alice.expect("XFR")
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer aliceSB.conn.Close()
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "carol@example.com")
+	aliceSB.expect("CAL")
+	carolRNG := carol.expect("RNG")
+	carolSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer carolSB.conn.Close()
+	carolSB.send("ANS", "1", "carol@example.com", carolRNG.Args[3], carolRNG.Args[0])
+	carolSB.expect("ANS")
+	aliceSB.expect("JOI")
+
+	aliceSB.send("CAL", "3", "bob@example.com")
+	aliceSB.expect("CAL")
+	invite := expectMultipartyNFY(t, bob)
+	if !strings.Contains(string(invite.Payload), "<state>Pending</state>") {
+		t.Fatalf("first modern invitee did not receive a pending multiparty invitation %q", invite.Payload)
+	}
+	groupAddress := msnp21GroupAddress(t, invite.Payload)
+	joinMSNP21Multiparty(t, bob, "bob@example.com", bobEndpoint, groupAddress, "5")
+	joi := carolSB.expect("JOI")
+	if len(joi.Args) == 0 || joi.Args[0] != "bob@example.com" {
+		t.Fatalf("legacy group did not see the modern member join %#v", joi.Args)
+	}
+
+	legacyBody := "legacy-only group hello"
+	aliceSB.sendPayload("MSG", []string{"4", "A"}, []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"+legacyBody))
+	aliceSB.expect("ACK")
+	sdg := bob.expect("SDG")
+	if !strings.Contains(string(sdg.Payload), "To: "+groupAddress+"\r\n") || !strings.HasSuffix(string(sdg.Payload), legacyBody) {
+		t.Fatalf("first modern member did not receive migrated group traffic %q", sdg.Payload)
+	}
+}
+
 func expectMultipartyNFY(t *testing.T, client *testClient) *msnp.Message {
 	t.Helper()
 	for i := 0; i < 12; i++ {
