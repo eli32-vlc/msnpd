@@ -118,12 +118,12 @@ func (s *Server) renderMsgrConfig(r *http.Request, modern bool) string {
 	}
 	out.WriteString(`</Simple><TabConfig><msntabsettings><oemtotallimit>0</oemtotallimit><oemdisplaylimit>0</oemdisplaylimit></msntabsettings><msntabdata></msntabdata></TabConfig><AbchCfg><abchconfig><url>` + xmlEscape(baseURL) + `/abservice/abservice.asmx</url></abchconfig></AbchCfg>`)
 	if !modern {
-		out.WriteString(`<AdMainConfig><AdDownloadTimeInMinutes>120</AdDownloadTimeInMinutes><AdMainCfg>` + xmlEscape(baseURL) + `/</AdMainCfg></AdMainConfig><AdPhoneConfig>` + xmlEscape(baseURL) + `/</AdPhoneConfig>`)
+		out.WriteString(`<AdMainConfig><AdDownloadTimeInMinutes>120</AdDownloadTimeInMinutes><AdMainCfg>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdMainCfg></AdMainConfig><AdPhoneConfig>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdPhoneConfig>`)
 	}
 	if modern {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRotation>0</TextAdRotation><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRotation>0</TextAdRotation><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	} else {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/</AdBanner20URL><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdBanner20URL><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	}
 	out.WriteString(`<AppDirPageURL>` + xmlEscape(baseURL) + `/</AppDirPageURL><AppDirSeviceURL>` + xmlEscape(baseURL) + `/</AppDirSeviceURL><AppDirVersionURL>` + xmlEscape(baseURL) + `/</AppDirVersionURL></AppDirConfig>`)
 	out.WriteString(msgrConfigSearch())

@@ -60,7 +60,14 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/Config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/config/MsgrConfig.asmx", s.handleMsgrConfig)
 	mux.HandleFunc("/etc/MsgrConfig", s.handleMsgrConfig)
+	mux.HandleFunc("/etc/text-ad-service", s.handleTextAdService)
+	mux.HandleFunc("/svcs/mms/tabs.asp", s.handleLegacyTabs)
+	mux.HandleFunc("/svcs/mms/portal.asp", s.handleLegacyPortal)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/imeen_") || strings.HasPrefix(r.URL.Path, "/meen_") {
+			s.handleLegacyMeenRedirect(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/Users(") {
 			s.handleLiveAtomStatus(w, r)
 			return

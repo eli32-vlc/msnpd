@@ -6858,6 +6858,39 @@ func TestHTTPAuthPublicURLConfigValidation(t *testing.T) {
 	}
 }
 
+func TestLegacyWebCompanionServices(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	base := "http://" + cfg.HTTPAuthAddr
+
+	response, err := http.Get(base + "/etc/text-ad-service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := readResponseText(t, response)
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, "<TEXTAD>") || !strings.Contains(body, "<hiturl>"+base+"/</hiturl>") {
+		t.Fatalf("unexpected text ad response %d %q", response.StatusCode, body)
+	}
+
+	response, err = http.Get(base + "/svcs/mms/tabs.asp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body = readResponseText(t, response)
+	if response.StatusCode != http.StatusOK || !strings.Contains(body, "<msntabdata>") || !strings.Contains(body, "/svcs/mms/portal.asp") {
+		t.Fatalf("unexpected tabs response %d %q", response.StatusCode, body)
+	}
+
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err = client.Get(base + "/imeen_en-us/60")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusFound || response.Header.Get("Location") != "/svcs/mms/tabs.asp" {
+		t.Fatalf("unexpected meen redirect %d %q", response.StatusCode, response.Header.Get("Location"))
+	}
+}
+
 func TestMsgrConfigRejectsInvalidRequests(t *testing.T) {
 	cfg, _ := startTestServer(t)
 	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/Config/MsgrConfig.asmx?op=Bad&ver=8.5.1302")
