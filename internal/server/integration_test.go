@@ -80,6 +80,18 @@ func (c *testClient) expectAny() *msnp.Message {
 	return msg
 }
 
+func (c *testClient) expectNoFrame(duration time.Duration) {
+	c.t.Helper()
+	c.conn.SetReadDeadline(time.Now().Add(duration))
+	msg, err := msnp.ReadMessage(c.r)
+	if err == nil {
+		c.t.Fatalf("unexpected frame %s %#v %q", msg.Command, msg.Args, msg.Payload)
+	}
+	if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		c.t.Fatalf("waiting for no frame: %v", err)
+	}
+}
+
 func (c *testClient) expectClosed() {
 	c.t.Helper()
 	c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
@@ -2108,6 +2120,9 @@ func TestMSNP21MultipartyLegacyInterop(t *testing.T) {
 	bobSB.send("CAL", "3", "carol@example.com")
 	bobSB.expect("CAL")
 	expectNFYFromContaining(t, carol, groupAddress, "<state>Pending</state>")
+	bobSB.sendPayload("MSG", []string{"4", "A"}, legacyPayload)
+	bobSB.expect("ACK")
+	carol.expectNoFrame(150 * time.Millisecond)
 	joinMSNP21Multiparty(t, carol, "carol@example.com", carolEndpoint, groupAddress, "5")
 	expectNFYFromContaining(t, alice, groupAddress, `<id>1:carol@example.com</id>`)
 	joi := bobSB.expect("JOI")

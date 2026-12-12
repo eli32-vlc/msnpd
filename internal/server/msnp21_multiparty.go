@@ -440,7 +440,9 @@ func (s *Server) leaveMultipartyLegacyMember(groupID, email string) {
 
 func (n *notificationSession) sendMultipartyBootstrap() {
 	for _, snapshot := range n.server.hub.multipartySnapshotsForUser(n.user.Email) {
-		n.server.ensureMultipartyBridgeRepresentation(snapshot.groupID, n.user.Email)
+		if snapshot.state == multipartyStateAccepted {
+			n.server.ensureMultipartyBridgeRepresentation(snapshot.groupID, n.user.Email)
+		}
 		to := "1:" + NormalizeEmail(n.user.Email) + ";epid=" + n.machineGUID
 		n.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(snapshot.groupID), "/circle", "Full", "application/circles+xml", nil))
 		n.sendMultipartyRoster(snapshot.groupID, snapshot)
