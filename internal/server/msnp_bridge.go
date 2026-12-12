@@ -172,6 +172,8 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 	if c == nil {
 		c = n.server.hub.createBridgeChat()
 		c.joinBridge(n.server, n.user)
+	}
+	if c.needsBridgeInvite(recipient.Email) {
 		invited := false
 		for _, session := range legacySessions {
 			token, err := n.server.hub.createInvite(c, recipient.Email)

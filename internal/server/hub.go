@@ -41,15 +41,16 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
-	bridgeMu        sync.Mutex
-	mu              sync.Mutex
-	nextJoinOrder   uint64
-	participants    map[*switchboardSession]struct{}
-	pendingJoins    int
-	joining         int
-	emptySince      time.Time
-	bridgeMessages  []bridgeQueuedMessage
-	joinedRealUsers map[string]struct{}
+	bridgeMu         sync.Mutex
+	mu               sync.Mutex
+	nextJoinOrder    uint64
+	participants     map[*switchboardSession]struct{}
+	pendingJoins     int
+	joining          int
+	emptySince       time.Time
+	bridgeMessages   []bridgeQueuedMessage
+	joinedRealUsers  map[string]struct{}
+	invitedRealUsers map[string]time.Time
 }
 
 func newHub(store *Store) *hub {
@@ -998,17 +999,14 @@ func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
 	for _, c := range h.chats {
 		chats = append(chats, c)
 	}
-	invited := make(map[*chat]bool)
-	for _, token := range h.tokens {
-		if token.email == recipientEmail {
-			invited[token.chat] = true
-		}
-	}
 	h.mu.RUnlock()
 	var selected *chat
+	selectedScore := 0
 	for _, c := range chats {
-		if c.matchesBridgeChat(senderEmail, recipientEmail, invited[c]) && (selected == nil || c.id < selected.id) {
+		score := c.bridgeChatMatch(senderEmail, recipientEmail)
+		if score > selectedScore || (score == selectedScore && score > 0 && selected != nil && c.id < selected.id) {
 			selected = c
+			selectedScore = score
 		}
 	}
 	return selected
@@ -1023,6 +1021,12 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 	h.mu.Lock()
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
+	c.mu.Lock()
+	if c.invitedRealUsers == nil {
+		c.invitedRealUsers = make(map[string]time.Time)
+	}
+	c.invitedRealUsers[NormalizeEmail(email)] = time.Now()
+	c.mu.Unlock()
 	return token, nil
 }
 
@@ -1093,7 +1097,7 @@ func (c *chat) bridgeParticipant(email string) *switchboardSession {
 	return nil
 }
 
-func (c *chat) matchesBridgeChat(senderEmail, recipientEmail string, invited bool) bool {
+func (c *chat) bridgeChatMatch(senderEmail, recipientEmail string) int {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
 	c.mu.Lock()
@@ -1109,8 +1113,37 @@ func (c *chat) matchesBridgeChat(senderEmail, recipientEmail string, invited boo
 			hasRecipient = true
 		}
 	}
+	if !hasBridge {
+		return 0
+	}
+	if hasRecipient {
+		return 2
+	}
 	_, recipientJoined := c.joinedRealUsers[recipientEmail]
-	return hasBridge && (hasRecipient || (invited && !recipientJoined))
+	_, recipientInvited := c.invitedRealUsers[recipientEmail]
+	if recipientJoined || recipientInvited {
+		return 1
+	}
+	return 0
+}
+
+func (c *chat) needsBridgeInvite(recipientEmail string) bool {
+	recipientEmail = NormalizeEmail(recipientEmail)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for participant := range c.participants {
+		if !participant.bridge && NormalizeEmail(participant.user.Email) == recipientEmail {
+			return false
+		}
+	}
+	invitedAt, invited := c.invitedRealUsers[recipientEmail]
+	if !invited {
+		return true
+	}
+	if _, joined := c.joinedRealUsers[recipientEmail]; joined {
+		return true
+	}
+	return time.Since(invitedAt) >= switchboardTokenTTL
 }
 
 func (c *chat) realParticipantsLocked() int {

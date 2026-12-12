@@ -136,7 +136,7 @@ func TestMultipartyInvitationsDoNotConsumeCreationQuota(t *testing.T) {
 	}
 }
 
-func TestBridgeChatDoesNotReuseInvitationAfterParticipantLeaves(t *testing.T) {
+func TestBridgeChatReinvitesFormerParticipant(t *testing.T) {
 	h := newHub(nil)
 	c := h.createBridgeChat()
 	c.joinBridge(nil, &User{Email: "alice@example.com", DisplayName: "Alice"})
@@ -149,8 +149,11 @@ func TestBridgeChatDoesNotReuseInvitationAfterParticipantLeaves(t *testing.T) {
 		t.Fatal("active bridge chat should be found")
 	}
 	c.leave(participant)
-	if found := h.findBridgeChat("alice@example.com", "bob@example.com"); found != nil {
-		t.Fatalf("stale invitation reused chat %d", found.id)
+	if found := h.findBridgeChat("alice@example.com", "bob@example.com"); found != c {
+		t.Fatal("former bridge chat should be reused")
+	}
+	if !c.needsBridgeInvite("bob@example.com") {
+		t.Fatal("former participant should receive a fresh invitation")
 	}
 }
 
