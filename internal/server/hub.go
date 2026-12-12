@@ -49,7 +49,7 @@ type chat struct {
 	joining          int
 	emptySince       time.Time
 	bridgeMessages   []bridgeQueuedMessage
-	joinedRealUsers  map[string]struct{}
+	joinedRealUsers  map[string]time.Time
 	invitedRealUsers map[string]time.Time
 }
 
@@ -1140,7 +1140,8 @@ func (c *chat) needsBridgeInvite(recipientEmail string) bool {
 	if !invited {
 		return true
 	}
-	if _, joined := c.joinedRealUsers[recipientEmail]; joined {
+	joinedAt, joined := c.joinedRealUsers[recipientEmail]
+	if joined && !invitedAt.After(joinedAt) {
 		return true
 	}
 	return time.Since(invitedAt) >= switchboardTokenTTL
@@ -1266,9 +1267,9 @@ func (c *chat) join(ss *switchboardSession) {
 	c.joining++
 	c.participants[ss] = struct{}{}
 	if c.joinedRealUsers == nil {
-		c.joinedRealUsers = make(map[string]struct{})
+		c.joinedRealUsers = make(map[string]time.Time)
 	}
-	c.joinedRealUsers[NormalizeEmail(ss.user.Email)] = struct{}{}
+	c.joinedRealUsers[NormalizeEmail(ss.user.Email)] = time.Now()
 	c.emptySince = time.Time{}
 	c.mu.Unlock()
 }
