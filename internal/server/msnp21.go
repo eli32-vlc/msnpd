@@ -226,8 +226,9 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		if viewer.dialect < 21 || (selfMessage && viewer == n) || (targetEndpoint != "" && viewer.machineGUID != targetEndpoint) {
 			continue
 		}
-		viewer.sendPayload("SDG", []string{"0"}, payload)
-		delivered = true
+		if err := viewer.sendPayload("SDG", []string{"0"}, payload); err == nil {
+			delivered = true
+		}
 	}
 	bridgeStatus := bridgeSendUnavailable
 	if !selfMessage && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
