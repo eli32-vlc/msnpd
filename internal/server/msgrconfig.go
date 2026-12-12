@@ -27,7 +27,21 @@ func validMsgrConfigHost(host string) bool {
 	return true
 }
 
+func (s *Server) configuredMsgrConfigPublicURL() *url.URL {
+	if !validHTTPAuthPublicURL(s.cfg.HTTPAuthPublicURL) {
+		return nil
+	}
+	u, err := url.Parse(s.cfg.HTTPAuthPublicURL)
+	if err != nil {
+		return nil
+	}
+	return u
+}
+
 func (s *Server) msgrConfigHost(r *http.Request) string {
+	if u := s.configuredMsgrConfigPublicURL(); u != nil {
+		return u.Host
+	}
 	if validMsgrConfigHost(r.Host) {
 		return r.Host
 	}
@@ -38,6 +52,9 @@ func (s *Server) msgrConfigHost(r *http.Request) string {
 }
 
 func (s *Server) msgrConfigBaseURL(r *http.Request) string {
+	if u := s.configuredMsgrConfigPublicURL(); u != nil {
+		return u.Scheme + "://" + u.Host
+	}
 	scheme := "http"
 	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
 	if s.cfg.HTTPAuthTLSCert != "" || strings.EqualFold(strings.TrimSpace(proto), "https") {

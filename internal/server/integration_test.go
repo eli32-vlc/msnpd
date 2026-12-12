@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -4508,6 +4510,42 @@ func TestMsgrConfigSOAPUsesWLMCookieVersion(t *testing.T) {
 	assertWellFormedXML(t, body)
 	if !strings.Contains(string(body), "<P2PConfig>") {
 		t.Fatalf("modern SOAP MsgrConfig cookie response missing P2P config %q", body)
+	}
+}
+
+func TestMsgrConfigConfiguredPublicURLOverridesUpstreamHost(t *testing.T) {
+	s := &Server{cfg: Config{HTTPAuthPublicURL: "https://messenger.example.com"}}
+	request := httptest.NewRequest(http.MethodGet, "http://upstream.internal:1866/Config/MsgrConfig.asmx", nil)
+	request.Host = "upstream.internal:1866"
+	config := s.renderMsgrConfig(request, true)
+	if !strings.Contains(config, "<url>https://messenger.example.com/abservice/abservice.asmx</url>") {
+		t.Fatalf("MsgrConfig did not use configured public URL %q", config)
+	}
+	if !strings.Contains(config, `<domain name="messenger.example.com"/>`) {
+		t.Fatalf("MsgrConfig did not use configured public host as trusted domain %q", config)
+	}
+	if strings.Contains(config, "upstream.internal:1866/abservice") {
+		t.Fatalf("MsgrConfig leaked upstream host %q", config)
+	}
+}
+
+func TestHTTPAuthPublicURLConfigValidation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://messenger.example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPAuthPublicURL != "https://messenger.example.com" {
+		t.Fatalf("unexpected public URL %q", cfg.HTTPAuthPublicURL)
+	}
+	if err := os.WriteFile(path, []byte("http_auth_public_url: https://messenger.example.com/private\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil {
+		t.Fatal("accepted a public URL with a path")
 	}
 }
 

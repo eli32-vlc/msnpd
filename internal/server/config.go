@@ -3,20 +3,22 @@ package server
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	PublicHost       string `yaml:"public_host"`
-	DispatchAddr     string `yaml:"dispatch_addr"`
-	NotificationAddr string `yaml:"notification_addr"`
-	SwitchboardAddr  string `yaml:"switchboard_addr"`
-	HTTPAuthAddr     string `yaml:"http_auth_addr"`
-	HTTPAuthTLSCert  string `yaml:"http_auth_tls_cert"`
-	HTTPAuthTLSKey   string `yaml:"http_auth_tls_key"`
-	DatabasePath     string `yaml:"database_path"`
+	PublicHost        string `yaml:"public_host"`
+	DispatchAddr      string `yaml:"dispatch_addr"`
+	NotificationAddr  string `yaml:"notification_addr"`
+	SwitchboardAddr   string `yaml:"switchboard_addr"`
+	HTTPAuthAddr      string `yaml:"http_auth_addr"`
+	HTTPAuthPublicURL string `yaml:"http_auth_public_url,omitempty"`
+	HTTPAuthTLSCert   string `yaml:"http_auth_tls_cert"`
+	HTTPAuthTLSKey    string `yaml:"http_auth_tls_key"`
+	DatabasePath      string `yaml:"database_path"`
 }
 
 func DefaultConfig() Config {
@@ -28,6 +30,20 @@ func DefaultConfig() Config {
 		HTTPAuthAddr:     "127.0.0.1:1866",
 		DatabasePath:     "msnpd.db",
 	}
+}
+
+func validHTTPAuthPublicURL(value string) bool {
+	u, err := url.Parse(value)
+	if err != nil || u.User != nil || u.Host == "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	return validMsgrConfigHost(u.Host)
 }
 
 func LoadConfig(path string) (Config, error) {
@@ -44,6 +60,9 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if (cfg.HTTPAuthTLSCert == "") != (cfg.HTTPAuthTLSKey == "") {
 		return cfg, errors.New("http_auth_tls_cert and http_auth_tls_key must be configured together")
+	}
+	if cfg.HTTPAuthPublicURL != "" && !validHTTPAuthPublicURL(cfg.HTTPAuthPublicURL) {
+		return cfg, errors.New("http_auth_public_url must be an absolute http or https URL without a path, query, fragment, or userinfo")
 	}
 	return cfg, nil
 }
