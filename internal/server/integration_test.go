@@ -1489,6 +1489,78 @@ func TestMSNP15SSOLogin(t *testing.T) {
 	notification.expect("QRY")
 }
 
+func TestMSNP21RejectedInitialPUTDoesNotConsumeBootstrap(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", "queued", randomUUID(), 1); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", token[tokenDomainMessengerClear], secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+
+	oversizedBody := `<user><s n="IM"><Status>NLN</Status></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM><RUM>` + strings.Repeat("x", maxUUXPayloadBytes) + `</RUM></s></user>`
+	oversizedPUT := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid={AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}\r\n\r\nReliability: 1.0\r\nFlags: ACK\r\nStream: 1\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(oversizedBody)) + "\r\n\r\n" + oversizedBody)
+	alice.sendPayload("PUT", []string{"5"}, oversizedPUT)
+	rejected := alice.expect("201")
+	if len(rejected.Args) != 1 || rejected.Args[0] != "5" {
+		t.Fatalf("unexpected oversized PUT rejection %#v", rejected.Args)
+	}
+
+	body := `<user><s n="IM"><Status>NLN</Status></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s></user>`
+	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "6", body)
+	initialOIM := alice.expect("MSG")
+	if !strings.Contains(string(initialOIM.Payload), "text/x-msmsgsinitialmdatanotification") {
+		t.Fatalf("corrected initial PUT did not send offline-message bootstrap %q", initialOIM.Payload)
+	}
+}
+
+func TestRejectedLegacyUUXDoesNotUpdateRoamingStatus(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, secret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	alice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", token[tokenDomainMessengerClear], secret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer alice.conn.Close()
+
+	firstPayload := []byte(`<Data><RUM>` + strings.Repeat("x", maxUUXPayloadBytes/2) + `</RUM></Data>`)
+	alice.sendPayload("UUX", []string{"5"}, firstPayload)
+	alice.expect("UUX")
+	secondPayload := []byte(`<Data><PSM>rejected roaming status</PSM><Scene>` + strings.Repeat("y", maxUUXPayloadBytes/2) + `</Scene></Data>`)
+	alice.sendPayload("UUX", []string{"6"}, secondPayload)
+	closed := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		alice.conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		_, err := msnp.ReadMessage(alice.r)
+		if err == nil {
+			continue
+		}
+		if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+			closed = true
+			break
+		}
+	}
+	if !closed {
+		t.Fatal("oversized cumulative UUX did not close the connection")
+	}
+	profile, err := store.EnsureStorageProfile("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.PersonalStatus == "rejected roaming status" {
+		t.Fatal("rejected UUX updated roaming personal status")
+	}
+}
+
 func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

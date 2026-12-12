@@ -540,6 +540,30 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		updates = append(updates, update)
 	}
 
+	if first && psmSet && psm == "" {
+		psmSet = false
+	}
+	userDataUpdated := psmSet || currentMediaSet || len(personalFields) != 0
+	var mergedUserData []byte
+	if userDataUpdated {
+		metadataUpdates := make(map[string]string, len(personalFields)+2)
+		if psmSet {
+			metadataUpdates["PSM"] = psm
+		}
+		if currentMediaSet {
+			metadataUpdates["CurrentMedia"] = currentMedia
+		}
+		for field, value := range personalFields {
+			metadataUpdates[field] = value
+		}
+		var ok bool
+		mergedUserData, ok = mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), metadataUpdates)
+		if !ok {
+			n.send("201", trid)
+			return
+		}
+	}
+
 	if friendlyNameSet && friendlyName != "" {
 		currentUser, err := n.server.store.GetUser(n.user.Email)
 		if err != nil {
@@ -567,37 +591,19 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.setPrivateEndpointData(update.name, update.nameSet, update.idle, update.idleSet, update.clientType, update.clientTypeSet, update.state, update.stateSet)
 	}
 
-	if first && psmSet && psm == "" {
-		psmSet = false
-	}
 	if newStatus != "" {
 		n.setPresence(newStatus, capabilities, msnobj)
 	} else if msnobjSet {
 		n.setPresence(status, capabilities, msnobj)
 	}
-	if psmSet || currentMediaSet || len(personalFields) != 0 {
-		updates := make(map[string]string, len(personalFields)+2)
-		if psmSet {
-			updates["PSM"] = psm
-		}
-		if currentMediaSet {
-			updates["CurrentMedia"] = currentMedia
-		}
-		for field, value := range personalFields {
-			updates[field] = value
-		}
-		merged, ok := mergeUserDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email), updates)
-		if !ok {
-			n.send("201", trid)
-			return
-		}
+	if userDataUpdated {
 		if psmSet {
 			if err := n.server.store.UpdateStorageProfile(n.user.Email, nil, &psm); err != nil {
 				n.send("500", trid)
 				return
 			}
 		}
-		n.server.hub.setUserUUX(n.user.Email, merged)
+		n.server.hub.setUserUUX(n.user.Email, mergedUserData)
 	}
 
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
