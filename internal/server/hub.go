@@ -41,15 +41,15 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
-	bridgeMu            sync.Mutex
-	mu                  sync.Mutex
-	nextJoinOrder       uint64
-	participants        map[*switchboardSession]struct{}
-	pendingJoins        int
-	joining             int
-	emptySince          time.Time
-	bridgeMessages      []bridgeQueuedMessage
-	hadRealParticipants bool
+	bridgeMu        sync.Mutex
+	mu              sync.Mutex
+	nextJoinOrder   uint64
+	participants    map[*switchboardSession]struct{}
+	pendingJoins    int
+	joining         int
+	emptySince      time.Time
+	bridgeMessages  []bridgeQueuedMessage
+	joinedRealUsers map[string]struct{}
 }
 
 func newHub(store *Store) *hub {
@@ -1109,7 +1109,8 @@ func (c *chat) matchesBridgeChat(senderEmail, recipientEmail string, invited boo
 			hasRecipient = true
 		}
 	}
-	return hasBridge && (hasRecipient || (invited && !c.hadRealParticipants))
+	_, recipientJoined := c.joinedRealUsers[recipientEmail]
+	return hasBridge && (hasRecipient || (invited && !recipientJoined))
 }
 
 func (c *chat) realParticipantsLocked() int {
@@ -1214,7 +1215,10 @@ func (c *chat) join(ss *switchboardSession) {
 	ss.joining = true
 	c.joining++
 	c.participants[ss] = struct{}{}
-	c.hadRealParticipants = true
+	if c.joinedRealUsers == nil {
+		c.joinedRealUsers = make(map[string]struct{})
+	}
+	c.joinedRealUsers[NormalizeEmail(ss.user.Email)] = struct{}{}
 	c.emptySince = time.Time{}
 	c.mu.Unlock()
 }
