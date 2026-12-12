@@ -41,12 +41,13 @@ type chatToken struct {
 type chat struct {
 	id uint64
 
-	mu             sync.Mutex
-	nextJoinOrder  uint64
-	participants   map[*switchboardSession]struct{}
-	pendingJoins   int
-	emptySince     time.Time
-	bridgeMessages []bridgeQueuedMessage
+	mu                  sync.Mutex
+	nextJoinOrder       uint64
+	participants        map[*switchboardSession]struct{}
+	pendingJoins        int
+	emptySince          time.Time
+	bridgeMessages      []bridgeQueuedMessage
+	hadRealParticipants bool
 }
 
 func newHub(store *Store) *hub {
@@ -1004,7 +1005,7 @@ func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
 	h.mu.RUnlock()
 	var selected *chat
 	for _, c := range chats {
-		if c.bridgeParticipant(senderEmail) != nil && (invited[c] || c.hasRealParticipant(recipientEmail)) && (selected == nil || c.id < selected.id) {
+		if c.matchesBridgeChat(senderEmail, recipientEmail, invited[c]) && (selected == nil || c.id < selected.id) {
 			selected = c
 		}
 	}
@@ -1090,16 +1091,23 @@ func (c *chat) bridgeParticipant(email string) *switchboardSession {
 	return nil
 }
 
-func (c *chat) hasRealParticipant(email string) bool {
-	email = NormalizeEmail(email)
+func (c *chat) matchesBridgeChat(senderEmail, recipientEmail string, invited bool) bool {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	hasBridge := false
+	hasRecipient := false
 	for participant := range c.participants {
-		if !participant.bridge && NormalizeEmail(participant.user.Email) == email {
-			return true
+		email := NormalizeEmail(participant.user.Email)
+		if participant.bridge && email == senderEmail {
+			hasBridge = true
+		}
+		if !participant.bridge && email == recipientEmail {
+			hasRecipient = true
 		}
 	}
-	return false
+	return hasBridge && (hasRecipient || (invited && !c.hadRealParticipants))
 }
 
 func (c *chat) realParticipantsLocked() int {
@@ -1187,6 +1195,7 @@ func (c *chat) join(ss *switchboardSession) {
 	ss.joinOrder = c.nextJoinOrder
 	c.nextJoinOrder++
 	c.participants[ss] = struct{}{}
+	c.hadRealParticipants = true
 	c.emptySince = time.Time{}
 	c.mu.Unlock()
 }

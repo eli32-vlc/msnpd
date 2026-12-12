@@ -134,3 +134,21 @@ func TestMultipartyInvitationsDoNotConsumeCreationQuota(t *testing.T) {
 		t.Fatalf("invitations consumed creation quota: created=%v limited=%v", created, limited)
 	}
 }
+
+func TestBridgeChatDoesNotReuseInvitationAfterParticipantLeaves(t *testing.T) {
+	h := newHub(nil)
+	c := h.createBridgeChat()
+	c.joinBridge(nil, &User{Email: "alice@example.com", DisplayName: "Alice"})
+	if _, err := h.createInvite(c, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	participant := &switchboardSession{server: &Server{hub: h}, user: &User{Email: "bob@example.com", DisplayName: "Bob"}}
+	c.join(participant)
+	if h.findBridgeChat("alice@example.com", "bob@example.com") != c {
+		t.Fatal("active bridge chat should be found")
+	}
+	c.leave(participant)
+	if found := h.findBridgeChat("alice@example.com", "bob@example.com"); found != nil {
+		t.Fatalf("stale invitation reused chat %d", found.id)
+	}
+}
