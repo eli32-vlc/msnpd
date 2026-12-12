@@ -217,7 +217,11 @@ func (s *Server) renderStorageGetProfile(r *http.Request, ns string, user *User,
 	var out strings.Builder
 	out.WriteString(`<GetProfileResponse xmlns="` + ns + `"><GetProfileResult><ResourceID>` + xmlEscape(storageObjectID(user.Email, "106")) + `</ResourceID><DateModified>` + modified + `</DateModified><ExpressionProfile><ResourceID>` + xmlEscape(storageObjectID(user.Email, "118")) + `</ResourceID><DateModified>` + modified + `</DateModified><Version>205</Version><Flags>0</Flags>`)
 	if tile != nil {
-		out.WriteString(`<Photo><ResourceID>` + xmlEscape(storageObjectID(user.Email, "205")) + `</ResourceID><Name>User Tile</Name><DateModified>` + storageTime(tile.UpdatedAt) + `</DateModified><DocumentStreams><DocumentStream><DocumentStreamName>UserTileStatic</DocumentStreamName><MimeType>` + xmlEscape(tile.MimeType) + `</MimeType><DataSize>` + intString(len(tile.StaticData)) + `</DataSize><PreAuthURL>` + xmlEscape(staticURL) + `</PreAuthURL><DocumentStreamType>UserTileStatic</DocumentStreamType></DocumentStream><DocumentStream><DocumentStreamName>UserTileSmall</DocumentStreamName><MimeType>image/png</MimeType><DataSize>` + intString(len(tile.SmallData)) + `</DataSize><PreAuthURL>` + xmlEscape(base+"/storage/usertile/"+cid+"/small") + `</PreAuthURL><DocumentStreamType>Named</DocumentStreamType></DocumentStream></DocumentStreams></Photo>`)
+		out.WriteString(`<Photo><ResourceID>` + xmlEscape(storageObjectID(user.Email, "205")) + `</ResourceID><Name>User Tile</Name><DateModified>` + storageTime(tile.UpdatedAt) + `</DateModified><DocumentStreams><DocumentStream><DocumentStreamName>UserTileStatic</DocumentStreamName><MimeType>` + xmlEscape(tile.MimeType) + `</MimeType><DataSize>` + intString(len(tile.StaticData)) + `</DataSize><PreAuthURL>` + xmlEscape(staticURL) + `</PreAuthURL><DocumentStreamType>UserTileStatic</DocumentStreamType></DocumentStream>`)
+		if len(tile.DynamicData) != 0 {
+			out.WriteString(`<DocumentStream><DocumentStreamName>UserTileDynamic</DocumentStreamName><MimeType>` + xmlEscape(tile.DynamicMimeType) + `</MimeType><DataSize>` + intString(len(tile.DynamicData)) + `</DataSize><PreAuthURL>` + xmlEscape(base+"/storage/usertile/"+cid+"/dynamic") + `</PreAuthURL><DocumentStreamType>UserTileDynamic</DocumentStreamType></DocumentStream>`)
+		}
+		out.WriteString(`<DocumentStream><DocumentStreamName>UserTileSmall</DocumentStreamName><MimeType>image/png</MimeType><DataSize>` + intString(len(tile.SmallData)) + `</DataSize><PreAuthURL>` + xmlEscape(base+"/storage/usertile/"+cid+"/small") + `</PreAuthURL><DocumentStreamType>Named</DocumentStreamType></DocumentStream></DocumentStreams></Photo>`)
 	}
 	out.WriteString(`<PersonalStatus>` + xmlEscape(profile.PersonalStatus) + `</PersonalStatus><PersonalStatusLastModified>` + storageTime(profile.PersonalStatusModified) + `</PersonalStatusLastModified><DisplayName>` + xmlEscape(user.DisplayName) + `</DisplayName><DisplayNameLastModified>` + storageTime(profile.DisplayNameModified) + `</DisplayNameLastModified>`)
 	out.WriteString(`<StaticUserTilePublicURL>` + xmlEscape(staticURL) + `</StaticUserTilePublicURL></ExpressionProfile></GetProfileResult></GetProfileResponse>`)
@@ -372,9 +376,11 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 		}
 	}
 	streams := xmlChildren(xmlChild(document, "DocumentStreams"), "DocumentStream")
-	var data []byte
+	var data, dynamicData []byte
+	dynamicMimeType := ""
 	for _, stream := range streams {
-		if xmlText(xmlChild(stream, "DocumentStreamType")) != "UserTileStatic" {
+		streamType := xmlText(xmlChild(stream, "DocumentStreamType"))
+		if streamType != "UserTileStatic" && streamType != "UserTileDynamic" {
 			continue
 		}
 		encodedData := strings.Map(func(r rune) rune {
@@ -390,8 +396,19 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 		if len(decoded) == 0 || len(decoded) > maxUserTileBytes {
 			return "", errors.New("Invalid document size")
 		}
-		data = decoded
-		break
+		if streamType == "UserTileStatic" {
+			data = decoded
+			continue
+		}
+		mimeType := strings.ToLower(strings.TrimSpace(xmlText(xmlChild(stream, "MimeType"))))
+		if mimeType == "cab" {
+			mimeType = "application/vnd.ms-cab-compressed"
+		}
+		if mimeType != "application/vnd.ms-cab-compressed" {
+			return "", errors.New("Unsupported dynamic user tile type")
+		}
+		dynamicData = decoded
+		dynamicMimeType = mimeType
 	}
 	if data == nil {
 		return "", errors.New("Missing user tile data")
@@ -409,7 +426,7 @@ func (s *Server) handleStorageDocument(ns string, user *User, cid string, action
 	if err != nil {
 		return "", err
 	}
-	if err := s.store.SaveUserTile(user.Email, mimeType, data, small); err != nil {
+	if err := s.store.SaveUserTile(user.Email, mimeType, data, small, dynamicMimeType, dynamicData); err != nil {
 		return "", err
 	}
 	if !create {
@@ -456,7 +473,7 @@ func (s *Server) handleStorageUserTile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/storage/usertile/"), "/")
-	if len(parts) != 2 || parts[0] == "" || (parts[1] != "static" && parts[1] != "small") {
+	if len(parts) != 2 || parts[0] == "" || (parts[1] != "static" && parts[1] != "small" && parts[1] != "dynamic") {
 		http.NotFound(w, r)
 		return
 	}
@@ -470,6 +487,13 @@ func (s *Server) handleStorageUserTile(w http.ResponseWriter, r *http.Request) {
 	if parts[1] == "small" {
 		data = tile.SmallData
 		contentType = "image/png"
+	} else if parts[1] == "dynamic" {
+		data = tile.DynamicData
+		contentType = tile.DynamicMimeType
+	}
+	if len(data) == 0 || contentType == "" {
+		http.NotFound(w, r)
+		return
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Cache-Control", "public, max-age=60")

@@ -335,6 +335,7 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 	}
 	forwardAdded := false
 	reverseRevision := 0
+	pendingReverse := false
 	failed := false
 	apply := func(bit int, list string, present bool) {
 		if operation.bits&bit == 0 || failed {
@@ -354,6 +355,7 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 			if list == "FL" {
 				forwardAdded = mutation.ForwardAdded
 				reverseRevision = mutation.ReverseRevision
+				pendingReverse = mutation.PendingReverse
 			}
 			return
 		}
@@ -367,6 +369,7 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 		}
 		if list == "FL" {
 			reverseRevision = mutation.ReverseRevision
+			pendingReverse = mutation.PendingReverse
 		}
 	}
 	apply(mlForward, "FL", flags.Forward)
@@ -377,11 +380,11 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 		if adding && forwardAdded {
 			n.server.hub.sendContactPresence(n, trid, operation.email)
 			for _, reverse := range n.server.hub.notificationSessions(operation.email) {
-				sendReverseListUpdate(reverse, n.user, reverseRevision, true)
+				sendReverseListUpdate(reverse, n.user, reverseRevision, true, pendingReverse)
 			}
 		} else if !adding {
 			for _, reverse := range n.server.hub.notificationSessions(operation.email) {
-				sendReverseListUpdate(reverse, n.user, reverseRevision, false)
+				sendReverseListUpdate(reverse, n.user, reverseRevision, false, pendingReverse)
 			}
 		}
 	}
@@ -394,20 +397,26 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 	return !failed
 }
 
-func sendReverseListUpdate(reverse *notificationSession, user *User, reverseRevision int, added bool) {
+func sendReverseListUpdate(reverse *notificationSession, user *User, reverseRevision int, added bool, pending bool) {
+	list := "RL"
+	mask := 8
+	if pending && reverse.dialect >= 10 {
+		list = "PL"
+		mask = 16
+	}
 	if reverse.dialect >= 13 {
 		command := "RML"
 		if added {
 			command = "ADL"
 		}
-		reverse.sendPayload(command, []string{"0"}, []byte(reverseMembershipPayload(user.Email)))
+		reverse.sendPayload(command, []string{"0"}, []byte(reverseMembershipPayload(user.Email, mask)))
 		return
 	}
 	if reverse.dialect >= 10 {
 		if added {
-			reverse.send("ADC", "0", "RL", "N="+user.Email, "F="+user.DisplayName)
+			reverse.send("ADC", "0", list, "N="+user.Email, "F="+user.DisplayName)
 		} else {
-			reverse.send("REM", "0", "RL", user.Email)
+			reverse.send("REM", "0", list, user.Email)
 		}
 		return
 	}
@@ -418,12 +427,12 @@ func sendReverseListUpdate(reverse *notificationSession, user *User, reverseRevi
 	}
 }
 
-func reverseMembershipPayload(email string) string {
+func reverseMembershipPayload(email string, listMask int) string {
 	local, domain, ok := strings.Cut(email, "@")
 	if !ok {
 		return `<ml/>`
 	}
-	return `<ml><d n="` + xmlEscape(domain) + `"><c n="` + xmlEscape(local) + `" l="8" t="1"/></d></ml>`
+	return `<ml><d n="` + xmlEscape(domain) + `"><c n="` + xmlEscape(local) + `" l="` + strconv.Itoa(listMask) + `" t="1"/></d></ml>`
 }
 
 func (n *notificationSession) handleUUN(trid, target, notificationType string, payload []byte) {

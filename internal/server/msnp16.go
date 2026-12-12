@@ -134,8 +134,8 @@ func (n *notificationSession) endpointSnapshot() endpointDataSnapshot {
 	}
 }
 
-func mpopEnabled(dialect int) int {
-	if dialect >= 16 {
+func mpopEnabled(dialect int, userEnabled bool) int {
+	if dialect >= 16 && userEnabled {
 		return 1
 	}
 	return 0

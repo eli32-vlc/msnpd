@@ -500,8 +500,8 @@ func TestCombinedContactsOmitsEmptyTombstones(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(contacts) != 1 || !contacts[0].Reverse || contacts[0].Forward {
-		t.Fatalf("reverse-only contact missing or incorrectly revived: %#v", contacts)
+	if len(contacts) != 1 || !contacts[0].Reverse || !contacts[0].Pending || contacts[0].Forward {
+		t.Fatalf("pending reverse contact missing or incorrectly revived: %#v", contacts)
 	}
 }
 

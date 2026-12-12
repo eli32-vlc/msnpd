@@ -69,9 +69,9 @@ func (s *Server) groupIDForUUID(user *User, uuidValue string) (int, error) {
 	return 0, ErrGroupNotFound
 }
 
-func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverseRevision int, added bool) {
+func (s *Server) notifyReverseMembership(targetEmail string, user *User, reverseRevision int, added bool, pending bool) {
 	for _, reverse := range s.hub.notificationSessions(targetEmail) {
-		sendReverseListUpdate(reverse, user, reverseRevision, added)
+		sendReverseListUpdate(reverse, user, reverseRevision, added, pending)
 	}
 }
 
@@ -102,8 +102,9 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 		return "", errors.New("missing contacts")
 	}
 	type contactAddition struct {
-		email       string
-		displayName string
+		email          string
+		displayName    string
+		profileUpdates []ContactProfileFragmentUpdate
 	}
 	var additions []contactAddition
 	for _, contactXML := range xmlChildren(contacts, "Contact") {
@@ -129,7 +130,11 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 		if displayName == "" {
 			displayName = email
 		}
-		additions = append(additions, contactAddition{email: email, displayName: displayName})
+		profileUpdates, err := soapContactProfileUpdates(contactInfo, nil, true, false)
+		if err != nil {
+			return "", err
+		}
+		additions = append(additions, contactAddition{email: email, displayName: displayName, profileUpdates: profileUpdates})
 	}
 	if len(additions) == 0 {
 		return "", errors.New("missing contacts")
@@ -146,8 +151,15 @@ func (s *Server) handleABContactAdd(user *User, info soapRequestInfo) (string, e
 			}
 			return "", err
 		}
+		profileUpdates, err := mergeContactProfileUpdates(user.Email, addition.email, s.store, addition.profileUpdates)
+		if err != nil {
+			return "", err
+		}
+		if err := s.store.ReplaceContactProfileFragments(user.Email, addition.email, profileUpdates); err != nil {
+			return "", err
+		}
 		if mutation.ForwardAdded {
-			s.notifyReverseMembership(addition.email, user, mutation.ReverseRevision, true)
+			s.notifyReverseMembership(addition.email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
 			s.hub.broadcastPresence(addition.email)
 		}
 		if firstGUID == "" {
@@ -181,7 +193,7 @@ func (s *Server) handleABContactDelete(user *User, info soapRequestInfo) (string
 			}
 			return "", err
 		}
-		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false)
+		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false, mutation.PendingReverse)
 		for _, session := range s.hub.notificationSessions(user.Email) {
 			sendFLN(session, email)
 		}
@@ -220,6 +232,10 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 	}
 	for _, update := range updates {
 		properties := strings.Fields(xmlText(xmlChild(update.xml, "propertiesChanged")))
+		profileUpdates, err := soapContactProfileUpdates(update.info, properties, false, update.isMe)
+		if err != nil {
+			return "", err
+		}
 		for _, property := range properties {
 			switch property {
 			case "DisplayName", "QuickName", "ContactQuickName", "ContactDisplayName":
@@ -242,8 +258,20 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 				}
 			}
 		}
+		profileUpdates, err = mergeContactProfileUpdates(user.Email, update.email, s.store, profileUpdates)
+		if err != nil {
+			return "", err
+		}
+		if err := s.store.ReplaceContactProfileFragments(user.Email, update.email, profileUpdates); err != nil {
+			return "", err
+		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactUpdate", ""), nil
+}
+
+func (s *Server) mpopEnabledForUser(email string) bool {
+	value, err := s.store.UserProperty(email, "MSN.IM.MPOP")
+	return err != nil || value != "0"
 }
 
 func (s *Server) applySOAPContactAnnotations(user *User, email string, contactInfo *xmlNode, isMe bool) error {
@@ -268,6 +296,16 @@ func (s *Server) applySOAPContactAnnotations(user *User, email string, contactIn
 				return errors.New("invalid GTC annotation")
 			}
 			if _, err := s.store.SetPrivacy(user.Email, "GTC", mapped); err != nil {
+				return err
+			}
+		case "MSN.IM.MPOP":
+			if !isMe || value == "" {
+				continue
+			}
+			if value != "0" && value != "1" {
+				return errors.New("invalid MPOP annotation")
+			}
+			if _, err := s.store.SetUserProperty(user.Email, "MSN.IM.MPOP", value); err != nil {
 				return err
 			}
 		case "MSN.IM.BLP":
@@ -400,7 +438,7 @@ func (s *Server) handleABGroupDelete(user *User, info soapRequestInfo) (string, 
 			return "", err
 		}
 		for _, removed := range removal.RemovedContacts {
-			s.notifyReverseMembership(removed.Email, user, removed.ReverseRevision, false)
+			s.notifyReverseMembership(removed.Email, user, removed.ReverseRevision, false, false)
 		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupDelete", ""), nil
@@ -526,7 +564,7 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 				return "", err
 			}
 			if mutation.ForwardAdded {
-				s.notifyReverseMembership(contact.email, user, mutation.ReverseRevision, true)
+				s.notifyReverseMembership(contact.email, user, mutation.ReverseRevision, true, mutation.PendingReverse)
 				s.hub.broadcastPresence(contact.email)
 			}
 		}
@@ -602,6 +640,7 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 	}
 	type memberMutation struct {
 		list    string
+		role    string
 		address string
 	}
 	var mutations []memberMutation
@@ -613,6 +652,14 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 			list = "AL"
 		case "Block":
 			list = "BL"
+		case "Reverse":
+			if !add {
+				return "", errors.New("unsupported member role")
+			}
+		case "Pending":
+			if add {
+				return "", errors.New("unsupported member role")
+			}
 		default:
 			return "", errors.New("unsupported member role")
 		}
@@ -639,10 +686,20 @@ func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, a
 					return "", ErrConflictingLists
 				}
 			}
-			mutations = append(mutations, memberMutation{list: list, address: address})
+			mutations = append(mutations, memberMutation{list: list, role: role, address: address})
 		}
 	}
 	for _, mutation := range mutations {
+		if mutation.role == "Reverse" || mutation.role == "Pending" {
+			_, err := s.store.ClearPendingMembership(user.Email, mutation.address, mutation.role == "Reverse")
+			if errors.Is(err, ErrContactMissing) && (!add || mutation.role == "Pending") {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
 		if err := s.applySOAPPrivacyMutation(user, mutation.address, mutation.list, add); err != nil {
 			if errors.Is(err, ErrContactExists) && add {
 				continue

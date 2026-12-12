@@ -50,10 +50,25 @@ type Contact struct {
 	Allow            bool
 	Block            bool
 	Reverse          bool
+	ReverseHidden    bool
+	Pending          bool
 	UpdatedAt        int64
 	ForwardChangedAt int64
 	AllowChangedAt   int64
 	BlockChangedAt   int64
+	PendingChangedAt int64
+}
+
+type ContactProfileFragment struct {
+	Tag       string
+	Fragment  string
+	UpdatedAt int64
+}
+
+type ContactProfileFragmentUpdate struct {
+	Tag      string
+	Fragment string
+	Delete   bool
 }
 
 type OfflineMessage struct {
@@ -76,10 +91,12 @@ type StorageProfile struct {
 }
 
 type UserTile struct {
-	MimeType   string
-	StaticData []byte
-	SmallData  []byte
-	UpdatedAt  time.Time
+	MimeType        string
+	StaticData      []byte
+	SmallData       []byte
+	DynamicMimeType string
+	DynamicData     []byte
+	UpdatedAt       time.Time
 }
 
 const (
@@ -165,6 +182,8 @@ func (s *Store) globalAddressBookMaxSyncTime() (int64, error) {
 		UNION ALL SELECT forward_changed_at FROM contacts
 		UNION ALL SELECT allow_changed_at FROM contacts
 		UNION ALL SELECT block_changed_at FROM contacts
+		UNION ALL SELECT updated_at FROM contact_profile_fragments
+		UNION ALL SELECT updated_at FROM pending_memberships
 		UNION ALL SELECT updated_at FROM user_groups
 		UNION ALL SELECT updated_at FROM user_group_tombstones
 		UNION ALL SELECT updated_at FROM circle_memberships
@@ -184,10 +203,12 @@ func (s *Store) addressBookMaxSyncTime(ownerEmail string) (int64, error) {
 		UNION ALL SELECT allow_changed_at FROM contacts WHERE user_id = ?
 		UNION ALL SELECT block_changed_at FROM contacts WHERE user_id = ?
 		UNION ALL SELECT forward_changed_at FROM contacts WHERE contact_email = ?
+		UNION ALL SELECT updated_at FROM contact_profile_fragments WHERE user_id = ?
+		UNION ALL SELECT updated_at FROM pending_memberships WHERE user_id = ?
 		UNION ALL SELECT updated_at FROM user_groups WHERE user_id = ?
 		UNION ALL SELECT updated_at FROM user_group_tombstones WHERE user_id = ?
 		UNION ALL SELECT m.updated_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
-	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
+	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
 	return maxSync, err
 }
 
@@ -240,6 +261,14 @@ func (s *Store) migrate() error {
 			block_changed_at INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, contact_email)
 		)`,
+		`CREATE TABLE IF NOT EXISTS contact_profile_fragments (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			contact_email TEXT NOT NULL COLLATE NOCASE,
+			tag TEXT NOT NULL,
+			fragment TEXT NOT NULL,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, contact_email, tag)
+		)`,
 		`CREATE TABLE IF NOT EXISTS server_settings (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
@@ -271,7 +300,16 @@ func (s *Store) migrate() error {
 			mime_type TEXT NOT NULL,
 			static_data BLOB NOT NULL,
 			small_data BLOB NOT NULL,
+			dynamic_mime_type TEXT NOT NULL DEFAULT '',
+			dynamic_data BLOB,
 			updated_at INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS pending_memberships (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			contact_email TEXT NOT NULL COLLATE NOCASE,
+			updated_at INTEGER NOT NULL,
+			deleted INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (user_id, contact_email)
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_groups (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -347,6 +385,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureOfflineMessageSequence(); err != nil {
+		return err
+	}
+	if err := s.ensureUserTileDynamicSchema(); err != nil {
 		return err
 	}
 	return s.ensureAddressBookDeltaSchema()
@@ -439,6 +480,29 @@ func (s *Store) ensureOfflineMessageSequence() error {
 	}
 	_, err = s.db.Exec(`ALTER TABLE offline_messages ADD COLUMN sequence_num INTEGER NOT NULL DEFAULT 1`)
 	return err
+}
+
+func (s *Store) ensureUserTileDynamicSchema() error {
+	columns := []struct {
+		name       string
+		definition string
+	}{
+		{"dynamic_mime_type", "TEXT NOT NULL DEFAULT ''"},
+		{"dynamic_data", "BLOB"},
+	}
+	for _, column := range columns {
+		exists, err := s.tableHasColumn("user_tiles", column.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.Exec(`ALTER TABLE user_tiles ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureAddressBookDeltaSchema() error {
@@ -830,7 +894,7 @@ func (s *Store) UpdateStorageProfile(email string, displayName, personalStatus *
 	return tx.Commit()
 }
 
-func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byte) error {
+func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byte, dynamicMimeType string, dynamicData []byte) error {
 	u, err := s.GetUser(email)
 	if err != nil {
 		return err
@@ -844,7 +908,7 @@ func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byt
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO user_tiles (user_id, cid, mime_type, static_data, small_data, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET mime_type = excluded.mime_type, static_data = excluded.static_data, small_data = excluded.small_data, updated_at = excluded.updated_at`, u.ID, deterministicCID(email), mimeType, staticData, smallData, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_tiles (user_id, cid, mime_type, static_data, small_data, dynamic_mime_type, dynamic_data, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET mime_type = excluded.mime_type, static_data = excluded.static_data, small_data = excluded.small_data, dynamic_mime_type = excluded.dynamic_mime_type, dynamic_data = excluded.dynamic_data, updated_at = excluded.updated_at`, u.ID, deterministicCID(email), mimeType, staticData, smallData, dynamicMimeType, dynamicData, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE storage_profiles SET profile_modified = ? WHERE user_id = ?`, now, u.ID); err != nil {
@@ -855,12 +919,12 @@ func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byt
 
 func (s *Store) UserTile(email string) (*UserTile, error) {
 	row := s.db.QueryRow(
-		`SELECT t.mime_type, t.static_data, t.small_data, t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
+		`SELECT t.mime_type, t.static_data, t.small_data, t.dynamic_mime_type, t.dynamic_data, t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
 		NormalizeEmail(email),
 	)
 	tile := &UserTile{}
 	var updatedAt int64
-	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &updatedAt)
+	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &tile.DynamicMimeType, &tile.DynamicData, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -872,10 +936,10 @@ func (s *Store) UserTile(email string) (*UserTile, error) {
 }
 
 func (s *Store) UserTileByCID(cid string) (*UserTile, error) {
-	row := s.db.QueryRow(`SELECT mime_type, static_data, small_data, updated_at FROM user_tiles WHERE cid = ?`, cid)
+	row := s.db.QueryRow(`SELECT mime_type, static_data, small_data, dynamic_mime_type, dynamic_data, updated_at FROM user_tiles WHERE cid = ?`, cid)
 	tile := &UserTile{}
 	var updatedAt int64
-	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &updatedAt)
+	err := row.Scan(&tile.MimeType, &tile.StaticData, &tile.SmallData, &tile.DynamicMimeType, &tile.DynamicData, &updatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -899,6 +963,7 @@ type ContactMutation struct {
 	Revision        int
 	ReverseRevision int
 	ForwardAdded    bool
+	PendingReverse  bool
 }
 
 func (s *Store) AddContact(ownerEmail, list, targetEmail, displayName string) (*ContactMutation, error) {
@@ -1024,6 +1089,19 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, err
 	}
 	forwardAdded := upperList == "FL" && !forwardIntToBool(forwardInt)
+	if upperList == "FL" || upperList == "BL" {
+		if err := clearPendingMembershipTx(tx, owner, targetEmail, now, true); err != nil {
+			return nil, err
+		}
+	}
+	pendingReverse := false
+	if forwardAdded && target != nil {
+		var err error
+		pendingReverse, err = upsertPendingMembershipTx(tx, target, owner.Email, now)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if groupID != nil && *groupID != 0 {
 		_, err = tx.Exec(
 			`INSERT INTO contact_group_memberships (user_id, contact_email, group_id) VALUES (?, ?, ?)`,
@@ -1041,6 +1119,7 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, err
 	}
 	mutation.ForwardAdded = forwardAdded
+	mutation.PendingReverse = pendingReverse
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1099,8 +1178,23 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 	if affected == 0 {
 		return nil, ErrContactMissing
 	}
+	pendingReverse := false
 	if upperList == "FL" {
+		if target != nil {
+			pendingResult, err := tx.Exec(`UPDATE pending_memberships SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`, now, target.ID, owner.Email)
+			if err != nil {
+				return nil, err
+			}
+			if affected, err := pendingResult.RowsAffected(); err != nil {
+				return nil, err
+			} else {
+				pendingReverse = affected != 0
+			}
+		}
 		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
 			return nil, err
 		}
 	}
@@ -1108,6 +1202,7 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 	if err != nil {
 		return nil, err
 	}
+	mutation.PendingReverse = pendingReverse
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1157,6 +1252,69 @@ func scanContact(row interface{ Scan(...any) error }) (Contact, error) {
 	c.Allow = allow != 0
 	c.Block = block != 0
 	return c, nil
+}
+
+func (s *Store) ReplaceContactProfileFragments(ownerEmail, targetEmail string, updates []ContactProfileFragmentUpdate) error {
+	if len(updates) == 0 {
+		return nil
+	}
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return err
+	}
+	targetEmail = NormalizeEmail(targetEmail)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := s.nextSyncTime()
+	for _, update := range updates {
+		if update.Tag == "" || len(update.Tag) > 64 {
+			return errors.New("invalid contact profile field")
+		}
+		if update.Delete {
+			if _, err := tx.Exec(`DELETE FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ? AND tag = ?`, owner.ID, targetEmail, update.Tag); err != nil {
+				return err
+			}
+			continue
+		}
+		if update.Fragment == "" || len(update.Fragment) > 64*1024 {
+			return errors.New("invalid contact profile data")
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO contact_profile_fragments (user_id, contact_email, tag, fragment, updated_at) VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(user_id, contact_email, tag) DO UPDATE SET fragment = excluded.fragment, updated_at = excluded.updated_at`,
+			owner.ID, targetEmail, update.Tag, update.Fragment, now,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`UPDATE contacts SET updated_at = ? WHERE user_id = ? AND contact_email = ?`, now, owner.ID, targetEmail); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ContactProfileFragments(ownerEmail, targetEmail string) (map[string]ContactProfileFragment, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT tag, fragment, updated_at FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ?`, owner.ID, NormalizeEmail(targetEmail))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	fragments := make(map[string]ContactProfileFragment)
+	for rows.Next() {
+		var fragment ContactProfileFragment
+		if err := rows.Scan(&fragment.Tag, &fragment.Fragment, &fragment.UpdatedAt); err != nil {
+			return nil, err
+		}
+		fragments[fragment.Tag] = fragment
+	}
+	return fragments, rows.Err()
 }
 
 func (s *Store) Contacts(ownerEmail, list string) ([]Contact, error) {
@@ -1556,6 +1714,19 @@ func (s *Store) SetUserProperty(email, key, value string) (int, error) {
 	return revision, nil
 }
 
+func (s *Store) UserProperty(email, key string) (string, error) {
+	u, err := s.GetUser(email)
+	if err != nil {
+		return "", err
+	}
+	var value string
+	err = s.db.QueryRow(`SELECT value FROM user_properties WHERE user_id = ? AND key = ?`, u.ID, strings.ToUpper(key)).Scan(&value)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	return value, err
+}
+
 func (s *Store) UserProperties(email string) (map[string]string, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
@@ -1821,6 +1992,31 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 		contact.ForwardChangedAt = reverseContact.ForwardChangedAt
 		combined[reverseContact.Email] = contact
 	}
+	pending, err := s.PendingMemberships(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	for _, pendingContact := range pending {
+		contact := combined[pendingContact.Email]
+		if contact.Email == "" {
+			contact = Contact{Email: pendingContact.Email, DisplayName: pendingContact.DisplayName}
+		}
+		contact.Pending = true
+		contact.PendingChangedAt = pendingContact.PendingChangedAt
+		combined[pendingContact.Email] = contact
+	}
+	hiddenReverse, err := s.hiddenReversePendingEmails(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	for email := range hiddenReverse {
+		contact := combined[email]
+		if contact.Email == "" || !contact.Reverse {
+			continue
+		}
+		contact.ReverseHidden = true
+		combined[email] = contact
+	}
 	emails := make([]string, 0, len(combined))
 	for email := range combined {
 		emails = append(emails, email)
@@ -1829,12 +2025,162 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 	contacts := make([]Contact, 0, len(emails))
 	for _, email := range emails {
 		contact := combined[email]
-		if !contact.Forward && !contact.Allow && !contact.Block && !contact.Reverse {
+		visibleReverse := contact.Reverse && !contact.ReverseHidden
+		if !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
 			continue
 		}
 		contacts = append(contacts, contact)
 	}
 	return contacts, nil
+}
+
+func (s *Store) IsPendingMembership(ownerEmail, targetEmail string) (bool, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return false, err
+	}
+	var deleted int
+	err = s.db.QueryRow(
+		`SELECT deleted FROM pending_memberships WHERE user_id = ? AND contact_email = ?`,
+		owner.ID, NormalizeEmail(targetEmail),
+	).Scan(&deleted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return deleted == 0, err
+}
+
+func (s *Store) PendingMemberships(ownerEmail string) ([]Contact, error) {
+	return s.pendingMemberships(ownerEmail, 0, false)
+}
+
+func (s *Store) PendingMembershipChanges(ownerEmail string, since int64) ([]Contact, error) {
+	return s.pendingMemberships(ownerEmail, since, true)
+}
+
+func (s *Store) pendingMemberships(ownerEmail string, since int64, includeDeleted bool) ([]Contact, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT p.contact_email, u.display_name, p.updated_at, p.deleted
+		FROM pending_memberships p JOIN users u ON u.email = p.contact_email
+		WHERE p.user_id = ? AND p.updated_at > ?`
+	if !includeDeleted {
+		query += ` AND p.deleted = 0`
+	}
+	query += ` ORDER BY p.contact_email`
+	rows, err := s.db.Query(query, owner.ID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var contacts []Contact
+	for rows.Next() {
+		var contact Contact
+		var deleted int
+		if err := rows.Scan(&contact.Email, &contact.DisplayName, &contact.PendingChangedAt, &deleted); err != nil {
+			return nil, err
+		}
+		contact.Pending = deleted == 0
+		contacts = append(contacts, contact)
+	}
+	return contacts, rows.Err()
+}
+
+func (s *Store) hiddenReversePendingEmails(ownerEmail string) (map[string]bool, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT contact_email FROM pending_memberships WHERE user_id = ? AND deleted = 1`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hidden := make(map[string]bool)
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, err
+		}
+		hidden[email] = true
+	}
+	return hidden, rows.Err()
+}
+
+func (s *Store) ClearPendingMembership(ownerEmail, targetEmail string, accepted bool) (int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	resolution := 1
+	if accepted {
+		resolution = 2
+	}
+	result, err := tx.Exec(
+		`UPDATE pending_memberships SET deleted = ?, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`,
+		resolution, s.nextSyncTime(), owner.ID, NormalizeEmail(targetEmail),
+	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrContactMissing
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
+}
+
+func clearPendingMembershipTx(tx *sql.Tx, owner *User, targetEmail string, now int64, accepted bool) error {
+	resolution := 1
+	if accepted {
+		resolution = 2
+	}
+	_, err := tx.Exec(
+		`UPDATE pending_memberships SET deleted = ?, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`,
+		resolution, now, owner.ID, NormalizeEmail(targetEmail),
+	)
+	return err
+}
+
+func upsertPendingMembershipTx(tx *sql.Tx, pendingOwner *User, contactEmail string, now int64) (bool, error) {
+	contactEmail = NormalizeEmail(contactEmail)
+	if strings.EqualFold(pendingOwner.Email, contactEmail) {
+		return false, nil
+	}
+	var reciprocalForward int
+	err := tx.QueryRow(
+		`SELECT forward FROM contacts WHERE user_id = ? AND contact_email = ?`,
+		pendingOwner.ID, contactEmail,
+	).Scan(&reciprocalForward)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if reciprocalForward != 0 {
+		return false, nil
+	}
+	_, err = tx.Exec(
+		`INSERT INTO pending_memberships (user_id, contact_email, updated_at, deleted) VALUES (?, ?, ?, 0)
+		 ON CONFLICT(user_id, contact_email) DO UPDATE SET updated_at = excluded.updated_at, deleted = 0`,
+		pendingOwner.ID, contactEmail, now,
+	)
+	return err == nil, err
 }
 
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
