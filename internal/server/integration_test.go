@@ -1572,6 +1572,16 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 		t.Fatalf("unexpected MSNP21 presence update %q", updateText)
 	}
 
+	legacyAlice := loginMSNPSSO(t, cfg, "MSNP18", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}")
+	defer legacyAlice.conn.Close()
+	legacyAlice.sendPayload("UUX", []string{"7"}, []byte(`<Data><PSM>legacy endpoint status</PSM></Data>`))
+	legacyAlice.expect("UUX")
+	legacyUpdate := expectNFYFromContaining(t, bob, "1:alice@example.com", "<PSM>legacy endpoint status</PSM>")
+	legacyUpdateText := string(legacyUpdate.Payload)
+	if !strings.Contains(legacyUpdateText, "<Scene>beach</Scene>") || !strings.Contains(legacyUpdateText, "<SignatureSound>signature sound</SignatureSound>") || !strings.Contains(legacyUpdateText, "<RUM>remote status</RUM>") {
+		t.Fatalf("legacy UUX erased MSNP21 metadata %q", legacyUpdateText)
+	}
+
 	hiddenBody := strings.Replace(putBody, ">BSY<", ">HDN<", -1)
 	sendMSNP21UserPUT(t, alice, "alice@example.com", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}", "60", hiddenBody)
 	expectNFYFromContaining(t, alice, "1:alice@example.com", "<Status>HDN</Status>")

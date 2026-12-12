@@ -42,7 +42,12 @@ func (n *notificationSession) handleUUX(trid string, payload []byte) bool {
 				}
 			}
 		}
-		n.server.hub.setUserUUX(n.user.Email, payload)
+		incomingFields := userDataPayloadFields(payload)
+		mergedFields := userDataPayloadFields(n.server.hub.userUUXPayload(n.user.Email))
+		for field, value := range incomingFields {
+			mergedFields[field] = value
+		}
+		n.server.hub.setUserUUX(n.user.Email, renderUserDataPayload(mergedFields))
 	case "EndpointData":
 		if n.dialect < 16 {
 			return false
