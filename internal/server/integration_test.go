@@ -110,6 +110,18 @@ func expectNFYFrom(t *testing.T, client *testClient, from string) *msnp.Message 
 	return expectNFYFromContaining(t, client, from, "From: ")
 }
 
+func expectNFYDELContaining(t *testing.T, client *testClient, from, needle string) *msnp.Message {
+	t.Helper()
+	for i := 0; i < 10; i++ {
+		frame := client.expectAny()
+		if frame.Command == "NFY" && len(frame.Args) == 1 && frame.Args[0] == "DEL" && strings.Contains(string(frame.Payload), "From: "+from+"\r\n") && strings.Contains(string(frame.Payload), needle) {
+			return frame
+		}
+	}
+	t.Fatalf("timed out waiting for NFY DEL from %s containing %s", from, needle)
+	return nil
+}
+
 func startTestServer(t *testing.T) (Config, *Store) {
 	t.Helper()
 	cfg := DefaultConfig()
@@ -1524,6 +1536,271 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 
 	alice.conn.Close()
 	expectNFYFromContaining(t, bob, "1:alice@example.com", "<Status>FLN</Status>")
+}
+
+func msnp21PublicationPayload(to, from, endpoint, uri, contentType, body string) []byte {
+	return []byte("Routing: 1.0\r\nTo: " + to + "\r\nFrom: 1:" + from + ";epid=" + endpoint + "\r\n\r\nReliability: 1.0\r\n\r\nPublication: 1.0\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\nContent-Type: " + contentType + "\r\nUri: " + uri + "\r\n\r\n" + body)
+}
+
+func msnp21GroupSDGPayload(to, from, endpoint, body string) []byte {
+	return []byte("Routing: 1.0\r\nTo: " + to + "\r\nFrom: 1:" + from + ";epid=" + endpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + body)
+}
+
+func msnp21GroupAddress(t *testing.T, payload []byte) string {
+	t.Helper()
+	text := string(payload)
+	marker := "\r\nFrom: 10:"
+	start := strings.Index(text, marker)
+	if start < 0 {
+		t.Fatalf("multiparty response has no group From header %q", text)
+	}
+	start += len("\r\nFrom: ")
+	end := strings.Index(text[start:], "\r\n")
+	if end < 0 {
+		t.Fatalf("unterminated multiparty From header %q", text)
+	}
+	return text[start : start+end]
+}
+
+func joinMSNP21Multiparty(t *testing.T, client *testClient, email, endpoint, groupAddress, trid string) {
+	t.Helper()
+	body := `<circle><roster><id>IM</id><user><id>1:` + email + `</id></user></roster></circle>`
+	client.sendPayload("PUT", []string{trid}, msnp21PublicationPayload(groupAddress, email, endpoint, "/circle", "application/circles+xml", body))
+	client.expect("PUT")
+	to := "1:" + email + ";epid=" + strings.ToLower(endpoint)
+	full := expectNFYFromContaining(t, client, groupAddress, "NotifType: Full")
+	if !strings.Contains(string(full.Payload), "To: "+to+"\r\n") || !strings.Contains(string(full.Payload), "Content-Length: 0") {
+		t.Fatalf("unexpected multiparty full notification %q", full.Payload)
+	}
+}
+
+func TestMSNP21MultipartyClosureCancelsPendingInvites(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, invitee := range []string{"bob@example.com", "carol@example.com"} {
+		if _, err := store.AddContact(invitee, "AL", "alice@example.com", "Alice"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	carolToken, carolSecret := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	carolEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	carol := loginMSNPSSO(t, cfg, "MSNP21", "carol@example.com", carolToken[tokenDomainMessengerClear], carolSecret, carolEndpoint)
+	defer carol.conn.Close()
+
+	groups := make([]string, 0, 2)
+	for i := 0; i < 2; i++ {
+		trid := fmt.Sprint(20 + i)
+		alice.sendPayload("PUT", []string{trid}, msnp21PublicationPayload("10:00000000-0000-0000-0000-000000000000@live.com", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", ""))
+		created := alice.expect("PUT")
+		groups = append(groups, msnp21GroupAddress(t, created.Payload))
+		joinMSNP21Multiparty(t, alice, "alice@example.com", aliceEndpoint, groups[i], fmt.Sprint(30+i))
+	}
+	for i, invited := range []struct {
+		email  string
+		client *testClient
+	}{
+		{"bob@example.com", bob},
+		{"carol@example.com", carol},
+	} {
+		body := `<circle><roster><id>IM</id><user><id>1:` + invited.email + `</id></user></roster></circle>`
+		alice.sendPayload("PUT", []string{fmt.Sprint(40 + i)}, msnp21PublicationPayload(groups[i]+";path=IM", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", body))
+		alice.expect("PUT")
+		expectNFYFromContaining(t, invited.client, groups[i], "<state>Pending</state>")
+	}
+
+	leaveURI := "/circle/roster(IM)/user(1:alice@example.com)"
+	alice.sendPayload("DEL", []string{"50"}, msnp21PublicationPayload(groups[0], "alice@example.com", aliceEndpoint, leaveURI, "application/circles+xml", ""))
+	alice.expect("DEL")
+	bobClosed := expectNFYDELContaining(t, bob, groups[0], "Uri: /circle\r\n")
+	if !strings.Contains(string(bobClosed.Payload), "Content-Length: 0") {
+		t.Fatalf("multiparty closure notification had a body %q", bobClosed.Payload)
+	}
+
+	alice.conn.Close()
+	carolClosed := expectNFYDELContaining(t, carol, groups[1], "Uri: /circle\r\n")
+	if !strings.Contains(string(carolClosed.Payload), "Content-Length: 0") {
+		t.Fatalf("disconnect closure notification had a body %q", carolClosed.Payload)
+	}
+
+	for i, invited := range []struct {
+		email    string
+		client   *testClient
+		endpoint string
+	}{
+		{"bob@example.com", bob, bobEndpoint},
+		{"carol@example.com", carol, carolEndpoint},
+	} {
+		body := `<circle><roster><id>IM</id><user><id>1:` + invited.email + `</id></user></roster></circle>`
+		invited.client.sendPayload("PUT", []string{"9"}, msnp21PublicationPayload(groups[i], invited.email, invited.endpoint, "/circle", "application/circles+xml", body))
+		if denied := invited.client.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "9" {
+			t.Fatalf("closed multiparty accepted a stale invitation %#v", denied.Args)
+		}
+	}
+}
+
+func TestMSNP21MultipartyCreationLimit(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	create := msnp21PublicationPayload("10:00000000-0000-0000-0000-000000000000@live.com", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", "")
+	for i := 0; i < multipartyMaxGroupsPerMember; i++ {
+		trid := fmt.Sprint(20 + i)
+		alice.sendPayload("PUT", []string{trid}, create)
+		created := alice.expect("PUT")
+		if len(created.Args) != 2 || created.Args[0] != trid || created.Args[1] != "OK" {
+			t.Fatalf("multiparty create %d failed %#v", i, created.Args)
+		}
+	}
+	alice.sendPayload("PUT", []string{"99"}, create)
+	if denied := alice.expect("217"); len(denied.Args) == 0 || denied.Args[0] != "99" {
+		t.Fatalf("unexpected multiparty creation-limit response %#v", denied.Args)
+	}
+}
+
+func TestMSNP21MultipartyConversations(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, invitee := range []string{"bob@example.com", "carol@example.com"} {
+		if _, err := store.AddContact(invitee, "AL", "alice@example.com", "Alice"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceToken, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobToken, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	carolToken, carolSecret := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
+	daveToken, daveSecret := rstTokensAndSecret(t, cfg, "dave@example.com", "secret")
+
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	carolEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	daveEndpoint := "{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	bobSecondEndpoint := "{BBBBBBB0-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	bobSecond := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobToken[tokenDomainMessengerClear], bobSecret, bobSecondEndpoint)
+	defer bobSecond.conn.Close()
+	carol := loginMSNPSSO(t, cfg, "MSNP21", "carol@example.com", carolToken[tokenDomainMessengerClear], carolSecret, carolEndpoint)
+	defer carol.conn.Close()
+	dave := loginMSNPSSO(t, cfg, "MSNP21", "dave@example.com", daveToken[tokenDomainMessengerClear], daveSecret, daveEndpoint)
+	defer dave.conn.Close()
+
+	create := msnp21PublicationPayload("10:00000000-0000-0000-0000-000000000000@live.com", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", "")
+	alice.sendPayload("PUT", []string{"20"}, create)
+	created := alice.expect("PUT")
+	if len(created.Args) != 2 || created.Args[0] != "20" || created.Args[1] != "OK" {
+		t.Fatalf("unexpected multiparty create response %#v", created.Args)
+	}
+	groupAddress := msnp21GroupAddress(t, created.Payload)
+	if !strings.HasPrefix(groupAddress, "10:") || !strings.HasSuffix(groupAddress, "@live.com") || strings.Contains(string(created.Payload), "Publication:") {
+		t.Fatalf("unexpected multiparty create payload %q", created.Payload)
+	}
+
+	joinMSNP21Multiparty(t, alice, "alice@example.com", aliceEndpoint, groupAddress, "21")
+	aliceJoin := expectNFYFromContaining(t, alice, groupAddress, `<id>1:alice@example.com</id>`)
+	if strings.Contains(string(aliceJoin.Payload), "<state>") {
+		t.Fatalf("accepted multiparty roster contained a state %q", aliceJoin.Payload)
+	}
+
+	for i, invited := range []struct {
+		email    string
+		client   *testClient
+		endpoint string
+	}{
+		{"bob@example.com", bob, bobEndpoint},
+		{"carol@example.com", carol, carolEndpoint},
+	} {
+		body := `<circle><roster><id>IM</id><user><id>1:` + invited.email + `</id></user></roster></circle>`
+		alice.sendPayload("PUT", []string{fmt.Sprint(22 + i)}, msnp21PublicationPayload(groupAddress+";path=IM", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", body))
+		alice.expect("PUT")
+		invite := expectNFYFromContaining(t, invited.client, groupAddress, "<state>Pending</state>")
+		if !strings.Contains(string(invite.Payload), `<id>1:`+invited.email+`</id>`) {
+			t.Fatalf("unexpected multiparty invite %q", invite.Payload)
+		}
+		joinMSNP21Multiparty(t, invited.client, invited.email, invited.endpoint, groupAddress, "5")
+		roster := expectNFYFromContaining(t, invited.client, groupAddress, `<id>1:`+invited.email+`</id>`)
+		if !strings.Contains(string(roster.Payload), `<id>1:alice@example.com</id>`) {
+			t.Fatalf("multiparty join roster omitted existing creator %q", roster.Payload)
+		}
+		expectNFYFromContaining(t, alice, groupAddress, `<id>1:`+invited.email+`</id>`)
+		if invited.email == "bob@example.com" {
+			otherEndpointRoster := expectNFYFromContaining(t, bobSecond, groupAddress, `<id>1:alice@example.com</id>`)
+			if !strings.Contains(string(otherEndpointRoster.Payload), `<id>1:bob@example.com</id>`) {
+				t.Fatalf("multiparty sibling endpoint roster omitted joining user %q", otherEndpointRoster.Payload)
+			}
+		}
+	}
+
+	daveJoinBody := `<circle><roster><id>IM</id><user><id>1:dave@example.com</id></user></roster></circle>`
+	dave.sendPayload("PUT", []string{"5"}, msnp21PublicationPayload(groupAddress, "dave@example.com", daveEndpoint, "/circle", "application/circles+xml", daveJoinBody))
+	if denied := dave.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "5" {
+		t.Fatalf("unexpected uninvited multiparty join response %#v", denied.Args)
+	}
+
+	messageBody := "hello temporary group"
+	messagePayload := msnp21GroupSDGPayload(groupAddress, "alice@example.com", aliceEndpoint, messageBody)
+	alice.sendPayload("SDG", []string{"30"}, messagePayload)
+	for _, client := range []*testClient{bob, bobSecond, carol} {
+		relayed := client.expect("SDG")
+		if len(relayed.Args) != 1 || relayed.Args[0] != "0" || !bytes.Equal(relayed.Payload, messagePayload) {
+			t.Fatalf("unexpected multiparty SDG relay %#v %q", relayed.Args, relayed.Payload)
+		}
+	}
+
+	aliceSecondEndpoint := "{EEEEEEEE-EEEE-EEEE-EEEE-EEEEEEEEEEEE}"
+	aliceSecond := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, aliceSecondEndpoint)
+	defer aliceSecond.conn.Close()
+	sendMSNP21UserPUT(t, aliceSecond, "alice@example.com", aliceSecondEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+	bootstrap := expectNFYFromContaining(t, aliceSecond, groupAddress, `<id>1:carol@example.com</id>`)
+	if !strings.Contains(string(bootstrap.Payload), `<id>1:alice@example.com</id>`) || !strings.Contains(string(bootstrap.Payload), `<id>1:bob@example.com</id>`) {
+		t.Fatalf("multiparty endpoint bootstrap omitted members %q", bootstrap.Payload)
+	}
+
+	leaveURI := "/circle/roster(IM)/user(1:bob@example.com)"
+	bob.sendPayload("DEL", []string{"6"}, msnp21PublicationPayload(groupAddress, "bob@example.com", bobEndpoint, leaveURI, "application/circles+xml", ""))
+	bob.expect("DEL")
+	for _, client := range []*testClient{alice, bob, carol} {
+		expectNFYFromContaining(t, client, groupAddress, leaveURI)
+	}
+
+	bobMessage := msnp21GroupSDGPayload(groupAddress, "bob@example.com", bobEndpoint, "after leaving")
+	bob.sendPayload("SDG", []string{"7"}, bobMessage)
+	if denied := bob.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "7" {
+		t.Fatalf("unexpected former member multiparty SDG response %#v", denied.Args)
+	}
+
+	carol.conn.Close()
+	expectNFYFromContaining(t, alice, groupAddress, "/circle/roster(IM)/user(1:carol@example.com)")
 }
 
 func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {

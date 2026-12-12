@@ -234,6 +234,14 @@ func (n *notificationSession) handleSDG(trid string, payload []byte) {
 		n.handleCircleSDG(trid, payload)
 		return
 	}
+	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "10:") {
+		if n.dialect < 21 {
+			n.send("201", trid)
+			return
+		}
+		n.handleMultipartySDG(trid, payload)
+		return
+	}
 	if n.dialect < 21 {
 		n.send("201", trid)
 		return
@@ -452,6 +460,7 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
 	if first {
+		n.sendMultipartyBootstrap()
 		n.server.hub.sendInitialPresence(n, trid)
 		n.sendInitialOIMMetadata()
 	}
@@ -462,6 +471,14 @@ func (n *notificationSession) handlePUT(trid string, payload []byte) {
 	routing, _, _, _, ok := splitCircleMIME(payload)
 	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "9:") {
 		n.handleCirclePUT(trid, payload)
+		return
+	}
+	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "10:") {
+		if n.dialect < 21 {
+			n.send("201", trid)
+			return
+		}
+		n.handleMultipartyPUT(trid, payload)
 		return
 	}
 	if n.dialect < 21 {
@@ -531,6 +548,11 @@ func (n *notificationSession) handleUserDEL(trid string, payload []byte) {
 func (n *notificationSession) handleDEL(trid string, payload []byte) {
 	if n.dialect < 21 {
 		n.send("201", trid)
+		return
+	}
+	routing, _, _, _, ok := splitCircleMIME(payload)
+	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "10:") {
+		n.handleMultipartyDEL(trid, payload)
 		return
 	}
 	n.handleUserDEL(trid, payload)
