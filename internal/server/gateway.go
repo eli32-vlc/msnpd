@@ -147,9 +147,14 @@ func (c *gatewayConn) signal() {
 	}
 }
 
-func (c *gatewayConn) waitOutput(wait time.Duration) ([]byte, bool) {
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
+func (c *gatewayConn) waitOutput(wait time.Duration, done <-chan struct{}) ([]byte, bool, bool) {
+	var deadline *time.Timer
+	var deadlineC <-chan time.Time
+	if wait > 0 {
+		deadline = time.NewTimer(wait)
+		deadlineC = deadline.C
+		defer deadline.Stop()
+	}
 	for {
 		c.mu.Lock()
 		if len(c.out) > 0 || c.closed {
@@ -157,23 +162,53 @@ func (c *gatewayConn) waitOutput(wait time.Duration) ([]byte, bool) {
 			c.out = nil
 			closed := c.closed
 			c.mu.Unlock()
-			return out, closed
+			return out, closed, false
 		}
 		c.mu.Unlock()
 		if wait == 0 {
-			return nil, false
+			return nil, false, false
 		}
 		select {
 		case <-c.notify:
-		case <-deadline.C:
+		case <-deadlineC:
 			c.mu.Lock()
-			out := append([]byte(nil), c.out...)
-			c.out = nil
-			closed := c.closed
+			if len(c.out) > 0 || c.closed {
+				out := append([]byte(nil), c.out...)
+				c.out = nil
+				closed := c.closed
+				c.mu.Unlock()
+				return out, closed, false
+			}
 			c.mu.Unlock()
-			return out, closed
+			return nil, false, false
+		case <-done:
+			return nil, false, true
 		}
 	}
+}
+
+func (c *gatewayConn) requeueOutput(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if len(c.out)+len(p) > gatewayMaxOutputBytes {
+		c.closed = true
+		c.cond.Broadcast()
+		c.mu.Unlock()
+		c.signal()
+		return
+	}
+	out := make([]byte, 0, len(c.out)+len(p))
+	out = append(out, p...)
+	out = append(out, c.out...)
+	c.out = out
+	c.mu.Unlock()
+	c.signal()
 }
 
 func (c *gatewayConn) setCredentials(creds gatewayCredentials) {
@@ -404,7 +439,10 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 			wait = time.Duration(lifespan) * time.Second
 		}
 	}
-	out, closed := session.conn.waitOutput(wait)
+	out, closed, canceled := session.conn.waitOutput(wait, r.Context().Done())
+	if canceled {
+		return
+	}
 	fullID := session.id + "." + strconv.FormatUint(gatewayRandomNumber()%90000+10000, 10)
 	host := r.Host
 	if host == "" {
@@ -423,7 +461,10 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-MSN-GWCapabilities", "LP")
 	w.Header().Set("Content-Type", "application/x-msn-messenger")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(out)
+	n, _ := w.Write(out)
+	if n < len(out) && !closed {
+		session.conn.requeueOutput(out[n:])
+	}
 	if closed {
 		s.gateway.remove(session.id)
 	}
