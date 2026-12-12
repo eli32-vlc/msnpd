@@ -499,7 +499,7 @@ func (s *Store) ensureAddressBookDeltaSchema() error {
 	if _, err := s.db.Exec(`DELETE FROM user_groups WHERE deleted = 1`); err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES ('ab_delta_epoch', ?)`, strconv.FormatInt(now, 10))
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES ('ab_delta_epoch', ?)`, strconv.FormatInt(now-1, 10))
 	return err
 }
 
