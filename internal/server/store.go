@@ -258,7 +258,8 @@ func (s *Store) addressBookMaxSyncTime(ownerEmail string) (int64, error) {
 		UNION ALL SELECT updated_at FROM user_groups WHERE user_id = ?
 		UNION ALL SELECT updated_at FROM user_group_tombstones WHERE user_id = ?
 		UNION ALL SELECT m.updated_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
-	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
+		UNION ALL SELECT m.blocking_changed_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
+	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.Email).Scan(&maxSync)
 	return maxSync, err
 }
 
