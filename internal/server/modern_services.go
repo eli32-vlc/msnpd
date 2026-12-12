@@ -319,7 +319,12 @@ func (s *Server) handleLiveAtomStatus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	personalStatus := xmlText(xmlChild(entry, "title"))
+	titleNode := xmlChild(entry, "title")
+	if titleNode == nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	personalStatus := xmlText(titleNode)
 	if len(personalStatus) > 512 {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 		return

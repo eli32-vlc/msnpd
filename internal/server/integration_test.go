@@ -6157,4 +6157,26 @@ func TestModernCompanionServices(t *testing.T) {
 	if profile.PersonalStatus != "Atom roaming status" {
 		t.Fatalf("Atom personal status %q", profile.PersonalStatus)
 	}
+
+	missingTitleRequest, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/Users("+aliceCID+")/Status", strings.NewReader(`<?xml version="1.0" encoding="utf-8"?><entry xmlns="http://www.w3.org/2005/Atom"></entry>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingTitleRequest.Header.Set("Content-Type", "application/atom+xml")
+	missingTitleRequest.Header.Set("Authorization", "WLID1.0 t="+tokens[tokenDomainRPST]+"&p=")
+	missingTitleResponse, err := http.DefaultClient.Do(missingTitleRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingTitleResponse.Body.Close()
+	if missingTitleResponse.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing Atom title status %d", missingTitleResponse.StatusCode)
+	}
+	profile, err = store.EnsureStorageProfile("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profile.PersonalStatus != "Atom roaming status" {
+		t.Fatalf("missing Atom title changed personal status to %q", profile.PersonalStatus)
+	}
 }
