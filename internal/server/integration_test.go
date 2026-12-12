@@ -2140,6 +2140,51 @@ func TestMSNP21MultipartyLegacyInterop(t *testing.T) {
 	expectNFYFromContaining(t, alice, groupAddress, "/circle/roster(IM)/user(1:bob@example.com)")
 }
 
+func TestMultipartyBridgeMembershipAndDirectRoutingBoundaries(t *testing.T) {
+	cfg, store := startTestServer(t)
+	server := New(cfg, store)
+	groupID := randomUUID()
+	if created, limited := server.hub.createMultiparty(groupID, "alice@example.com"); !created || limited {
+		t.Fatalf("multiparty creation created=%v limited=%v", created, limited)
+	}
+	if _, ok := server.hub.joinMultipartyLegacyMember(groupID, "bob@example.com"); ok {
+		t.Fatal("uninvited legacy user joined a multiparty group")
+	}
+	if _, ok := server.hub.joinMultipartyLegacyMember(groupID, "alice@example.com"); !ok {
+		t.Fatal("multiparty creator could not accept their initial membership")
+	}
+	if !server.hub.inviteMultipartyMembers(groupID, "alice@example.com", []string{"bob@example.com"}) {
+		t.Fatal("multiparty invitation failed")
+	}
+	if _, ok := server.hub.joinMultipartyLegacyMember(groupID, "bob@example.com"); !ok {
+		t.Fatal("invited legacy user could not accept multiparty membership")
+	}
+	if removed, _ := server.hub.removeMultipartyMember(groupID, "bob@example.com"); !removed {
+		t.Fatal("multiparty member was not removed")
+	}
+	if _, ok := server.hub.joinMultipartyLegacyMember(groupID, "bob@example.com"); ok {
+		t.Fatal("removed legacy user rejoined without a new invitation")
+	}
+
+	alice := &User{Email: "alice@example.com", DisplayName: "Alice"}
+	groupChat := server.hub.ensureMultipartyBridgeChat(groupID)
+	groupChat.joinBridge(server, alice)
+	if _, err := server.hub.createInvite(groupChat, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if direct := server.hub.findBridgeChat("alice@example.com", "bob@example.com"); direct != nil {
+		t.Fatalf("direct bridge routing reused multiparty chat %d", direct.id)
+	}
+	directChat := server.hub.createBridgeChat()
+	directChat.joinBridge(server, alice)
+	if _, err := server.hub.createInvite(directChat, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if direct := server.hub.findBridgeChat("alice@example.com", "bob@example.com"); direct != directChat {
+		t.Fatalf("direct bridge routing did not select the direct chat: %#v", direct)
+	}
+}
+
 func expectMultipartyNFY(t *testing.T, client *testClient) *msnp.Message {
 	t.Helper()
 	for i := 0; i < 12; i++ {

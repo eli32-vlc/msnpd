@@ -179,9 +179,7 @@ func (h *hub) joinMultipartyLegacyMember(groupID, email string) (newlyAccepted b
 		group.activated = true
 		return true, true
 	default:
-		group.members[email] = multipartyStateAccepted
-		group.activated = true
-		return true, true
+		return false, false
 	}
 }
 
@@ -369,7 +367,19 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 	if groupID == "" || !c.setMultipartyGroupID(groupID) {
 		return c.multipartyGroupID()
 	}
+	if _, ok := s.hub.joinMultipartyLegacyMember(groupID, actorEmail); !ok {
+		return ""
+	}
+	invitees := make([]string, 0, len(existing))
 	for _, email := range existing {
+		if email != NormalizeEmail(actorEmail) {
+			invitees = append(invitees, email)
+		}
+	}
+	if len(invitees) != 0 && !s.hub.inviteMultipartyMembers(groupID, actorEmail, invitees) {
+		return ""
+	}
+	for _, email := range invitees {
 		s.hub.joinMultipartyLegacyMember(groupID, email)
 	}
 	for _, email := range existing {

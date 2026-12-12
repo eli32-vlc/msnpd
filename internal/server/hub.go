@@ -1045,6 +1045,9 @@ func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
 	var selected *chat
 	selectedScore := 0
 	for _, c := range chats {
+		if c.multipartyGroupID() != "" {
+			continue
+		}
 		score := c.bridgeChatMatch(senderEmail, recipientEmail)
 		if score > selectedScore || (score == selectedScore && score > 0 && selected != nil && c.id < selected.id) {
 			selected = c
