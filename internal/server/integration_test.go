@@ -3557,9 +3557,6 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.AddContact("erin@example.com", "FL", "alice@example.com", "Alice"); err != nil {
-		t.Fatal(err)
-	}
 	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
 	if err != nil {
 		t.Fatal(err)
