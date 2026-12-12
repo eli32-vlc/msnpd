@@ -101,6 +101,18 @@ func (c *testClient) expectClosed() {
 	}
 }
 
+func (c *testClient) expectEventuallyClosed() {
+	c.t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c.conn.SetReadDeadline(deadline)
+		if _, err := msnp.ReadMessage(c.r); err != nil {
+			return
+		}
+	}
+	c.t.Fatal("connection stayed open")
+}
+
 func sendMSNP21UserPUT(t *testing.T, client *testClient, email, endpoint, trid, body string) {
 	t.Helper()
 	payload := []byte("Routing: 1.0\r\nTo: 1:" + email + "\r\nFrom: 1:" + email + ";epid=" + endpoint + "\r\n\r\nReliability: 1.0\r\nFlags: ACK\r\nStream: 1\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n" + body)
@@ -2267,6 +2279,16 @@ func TestLegacyOnlyGroupMigratesWhenInvitingFirstModernMember(t *testing.T) {
 	if !strings.Contains(string(sdg.Payload), "To: "+groupAddress+"\r\n") || !strings.HasSuffix(string(sdg.Payload), legacyBody) {
 		t.Fatalf("first modern member did not receive migrated group traffic %q", sdg.Payload)
 	}
+
+	carolTokens, carolSecret := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
+	carolEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	carolModern := loginMSNPSSO(t, cfg, "MSNP21", "carol@example.com", carolTokens[tokenDomainMessengerClear], carolSecret, carolEndpoint)
+	defer carolModern.conn.Close()
+	sendMSNP21UserPUT(t, carolModern, "carol@example.com", carolEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+	leaveURI := "/circle/roster(IM)/user(1:carol@example.com)"
+	carolModern.sendPayload("DEL", []string{"6"}, msnp21PublicationPayload(groupAddress, "carol@example.com", carolEndpoint, leaveURI, "application/circles+xml", ""))
+	carolModern.expect("DEL")
+	carolSB.expectEventuallyClosed()
 }
 
 func TestOutstandingLegacyInviteJoinsMigratedMultiparty(t *testing.T) {

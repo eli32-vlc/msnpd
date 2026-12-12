@@ -480,8 +480,39 @@ func (s *Server) completeMultipartyLegacyJoin(groupID, email string) {
 	}
 }
 
-func (s *Server) leaveMultipartyLegacyMember(groupID, email string) {
+func (s *Server) removeMultipartyMembership(groupID, email string) (bool, []string) {
 	removed, closedInvitees := s.hub.removeMultipartyMember(groupID, email)
+	if removed {
+		s.removeMultipartyLegacySessions(groupID, email)
+	}
+	return removed, closedInvitees
+}
+
+func (s *Server) removeMultipartyLegacySessions(groupID, email string) {
+	email = NormalizeEmail(email)
+	for _, c := range s.hub.chatsCopy() {
+		if c.multipartyGroupID() != groupID {
+			continue
+		}
+		c.mu.Lock()
+		sessions := make([]*switchboardSession, 0)
+		for participant := range c.participants {
+			if !participant.bridge && strings.EqualFold(participant.user.Email, email) {
+				sessions = append(sessions, participant)
+			}
+		}
+		c.mu.Unlock()
+		for _, session := range sessions {
+			c.leave(session)
+			if session.conn != nil {
+				session.conn.close()
+			}
+		}
+	}
+}
+
+func (s *Server) leaveMultipartyLegacyMember(groupID, email string) {
+	removed, closedInvitees := s.removeMultipartyMembership(groupID, email)
 	if !removed {
 		return
 	}
@@ -696,7 +727,7 @@ func (n *notificationSession) handleMultipartyDEL(trid string, payload []byte) {
 		n.send("201", trid)
 		return
 	}
-	removed, closedInvitees := n.server.hub.removeMultipartyMember(groupID, n.user.Email)
+	removed, closedInvitees := n.server.removeMultipartyMembership(groupID, n.user.Email)
 	if !removed {
 		n.send("201", trid)
 		return
