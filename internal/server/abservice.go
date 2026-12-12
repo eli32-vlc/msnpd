@@ -351,8 +351,8 @@ func parseSOAPDateTime(value string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func (s *Server) addressBookSyncScope(deltasOnly bool, lastChange string) (addressBookSyncScope, error) {
-	watermarkMS, err := s.store.addressBookMaxSyncTime()
+func (s *Server) addressBookSyncScope(ownerEmail string, deltasOnly bool, lastChange string) (addressBookSyncScope, error) {
+	watermarkMS, err := s.store.addressBookMaxSyncTime(ownerEmail)
 	if err != nil {
 		return addressBookSyncScope{}, err
 	}
@@ -449,7 +449,7 @@ func groupGUIDs(groups []Group, groupIDs []int) []string {
 }
 
 func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, error) {
-	scope, err := s.addressBookSyncScope(info.deltasOnly, info.lastChange)
+	scope, err := s.addressBookSyncScope(user.Email, info.deltasOnly, info.lastChange)
 	if err != nil {
 		return "", err
 	}
@@ -502,7 +502,7 @@ func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, erro
 }
 
 func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (string, error) {
-	scope, err := s.addressBookSyncScope(info.filterDeltasOnly, info.filterLastChanged)
+	scope, err := s.addressBookSyncScope(user.Email, info.filterDeltasOnly, info.filterLastChanged)
 	if err != nil {
 		return "", err
 	}
@@ -697,7 +697,7 @@ func renderABMeContact(out *strings.Builder, user *User, now string) {
 }
 
 func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string, error) {
-	scope, err := s.addressBookSyncScope(info.deltasOnly, info.lastChange)
+	scope, err := s.addressBookSyncScope(user.Email, info.deltasOnly, info.lastChange)
 	if err != nil {
 		return "", err
 	}

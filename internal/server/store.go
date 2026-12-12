@@ -149,7 +149,7 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	maxSync, err := s.addressBookMaxSyncTime()
+	maxSync, err := s.globalAddressBookMaxSyncTime()
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -158,7 +158,7 @@ func OpenStore(path string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) addressBookMaxSyncTime() (int64, error) {
+func (s *Store) globalAddressBookMaxSyncTime() (int64, error) {
 	var maxSync int64
 	err := s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
 		SELECT updated_at AS value FROM contacts
@@ -169,6 +169,25 @@ func (s *Store) addressBookMaxSyncTime() (int64, error) {
 		UNION ALL SELECT updated_at FROM user_group_tombstones
 		UNION ALL SELECT updated_at FROM circle_memberships
 	)`).Scan(&maxSync)
+	return maxSync, err
+}
+
+func (s *Store) addressBookMaxSyncTime(ownerEmail string) (int64, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	var maxSync int64
+	err = s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
+		SELECT updated_at AS value FROM contacts WHERE user_id = ?
+		UNION ALL SELECT forward_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT allow_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT block_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT forward_changed_at FROM contacts WHERE contact_email = ?
+		UNION ALL SELECT updated_at FROM user_groups WHERE user_id = ?
+		UNION ALL SELECT updated_at FROM user_group_tombstones WHERE user_id = ?
+		UNION ALL SELECT m.updated_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
+	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
 	return maxSync, err
 }
 

@@ -3449,6 +3449,14 @@ func TestAddressBookDeltaSync(t *testing.T) {
 	}
 	baseline = soapSectionLastChange(t, unchanged, "Ab")
 
+	if _, err := store.AddContact("bob@example.com", "FL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	unchanged = readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	if nextBaseline := soapSectionLastChange(t, unchanged, "Ab"); nextBaseline != baseline {
+		t.Fatalf("unrelated account activity advanced Alice cursor from %q to %q", baseline, nextBaseline)
+	}
+
 	if _, err := store.AddContact("alice@example.com", "FL", "carol@example.com", "Carol"); err != nil {
 		t.Fatal(err)
 	}
