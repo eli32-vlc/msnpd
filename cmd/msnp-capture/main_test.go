@@ -3,9 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -48,6 +47,7 @@ func TestCaptureRoundTripperLogsHTTPBodies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {
@@ -112,7 +112,7 @@ func TestServeHTTPCaptureUsesExistingListener(t *testing.T) {
 
 func writeTestCertificate(t *testing.T) (certPath, keyPath string, pool *x509.CertPool) {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,11 +131,7 @@ func writeTestCertificate(t *testing.T) (certPath, keyPath string, pool *x509.Ce
 		t.Fatal(err)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
 	dir := t.TempDir()
 	certPath = filepath.Join(dir, "cert.pem")
 	keyPath = filepath.Join(dir, "key.pem")
@@ -177,6 +173,24 @@ func TestServeHTTPCaptureTLS(t *testing.T) {
 		cancel()
 		t.Fatalf("TLS capture proxy request failed: %v", err)
 	}
+
+	legacyConn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:      pool,
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS10,
+		CipherSuites: []uint16{tls.TLS_RSA_WITH_AES_128_CBC_SHA},
+	})
+	if err != nil {
+		cancel()
+		t.Fatalf("legacy TLS 1.0 RSA handshake failed: %v", err)
+	}
+	if legacyConn.ConnectionState().Version != tls.VersionTLS10 {
+		legacyConn.Close()
+		cancel()
+		t.Fatalf("unexpected legacy TLS version %x", legacyConn.ConnectionState().Version)
+	}
+	legacyConn.Close()
+
 	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil {

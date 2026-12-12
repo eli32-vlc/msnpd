@@ -32,6 +32,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/nexus-mock", s.handlePassportNexus)
 	mux.HandleFunc("/rdr/pprdr.asp", s.handlePassportNexus)
 	mux.HandleFunc("/login", s.handlePassportLogin)
+	mux.HandleFunc("/login2.srf", s.handlePassportLogin)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
 	mux.HandleFunc("/ppsecure/sha1auth.srf", s.handleSHA1Auth)
 	mux.HandleFunc("/signup", s.handleSignup)
@@ -135,7 +136,9 @@ func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Authentication-Info", passportAuthPrefix+"da-status=success,from-PP='"+token+"'")
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("Authentication-Info", passportAuthPrefix+"da-status=success,from-PP='t="+token+"&p=',tname=MSPAuth,tname=MSPProf,tname=MSPSec,ru=http://messenger.msn.com")
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -347,7 +350,8 @@ func xmlEscape(value string) string {
 }
 
 func passportAuthFailed(w http.ResponseWriter) {
-	w.Header().Set("WWW-Authenticate", passportAuthPrefix+"da-status=failed")
+	w.Header().Set("Content-Type", "text/html")
+	w.Header().Set("WWW-Authenticate", passportAuthPrefix+"da-status=failed,srealm=Passport.NET,ts=-1,prompt")
 	w.WriteHeader(http.StatusUnauthorized)
 }
 

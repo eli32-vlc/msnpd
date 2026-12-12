@@ -306,9 +306,9 @@ func accountProfileURL(base string) string {
 }
 
 func passportNexusURLs(base, loginHost string, signupEnabled bool) string {
-	values := "DALogin=" + loginHost + "/login,"
+	values := "DARealm=Passport.Net,DALogin=" + loginHost + "/login2.srf,"
 	if signupEnabled {
 		values += "DAReg=" + signupURL(base) + ","
 	}
-	return values + "Properties=" + accountProfileURL(base) + ",ConfigVersion=1"
+	return values + "Properties=" + accountProfileURL(base) + ",ConfigVersion=15"
 }

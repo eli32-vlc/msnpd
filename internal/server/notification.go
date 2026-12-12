@@ -165,7 +165,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 
 	case "CVR", "CVQ":
 		n.xfrCount = xfrCountFromCVRArgs(args[1:])
-		latest, minimum, downloadURL, infoURL := clientVersionInfo(n.dialect)
+		latest, minimum, downloadURL, infoURL := clientVersionInfoForCVR(n.dialect, args)
 		n.send(command, trid, latest, latest, minimum, downloadURL, infoURL)
 
 	case "USR":
@@ -654,7 +654,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			if n.dialect >= 13 {
 				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
 			}
-			n.send("USR", trid, "TWN", "S", "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1")
+			n.send("USR", trid, "TWN", "S", tweenerChallenge())
 			return true
 		}
 		if authType == "SSO" {
@@ -846,6 +846,32 @@ func (n *notificationSession) sendProfile() {
 		time.Now().Unix(), memberHigh, memberLow, mspAuth, clientIP, clientPort, abchMigrated, mpopEnabled(n.dialect, n.server.mpopEnabledForUser(n.user.Email)), nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
+}
+
+func tweenerChallenge() string {
+	return fmt.Sprintf("ct=%d,rver=5.5.4177.0,wp=FS_40SEC_0_COMPACT,lc=1033,id=507,ru=http://messenger.msn.com,tw=0,kpp=1,kv=4,ver=2.1.6000.1,rn=1lgjBfIL,tpf=b0735e3a873dfb5e75054465196398e0", time.Now().Unix())
+}
+
+func clientVersionInfoForCVR(dialect int, args []string) (latest, minimum, downloadURL, infoURL string) {
+	for _, index := range []int{5, 7} {
+		if len(args) > index && strings.EqualFold(args[index], "MSGSTRST") {
+			latest, _, _, infoURL := clientVersionInfo(dialect)
+			path := "3.6"
+			platform := "Win98me"
+			if dialect < 5 {
+				path = "2.1"
+				platform = "Win98"
+			} else if dialect < 6 {
+				path = "3.0"
+			}
+			return latest, "1.0.0000", "http://download.microsoft.com/download/msnmessenger/patch/" + path + "/" + platform + "/EN-US/msgstrst.dll", infoURL
+		}
+	}
+	latest, minimum, downloadURL, infoURL = clientVersionInfo(dialect)
+	if len(args) > 6 && args[6] != "" {
+		return args[6], args[6], downloadURL, infoURL
+	}
+	return latest, minimum, downloadURL, infoURL
 }
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {

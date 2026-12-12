@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -264,6 +265,55 @@ func (t *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
+func legacyCompatibleCipherSuites() []uint16 {
+	seen := make(map[uint16]bool)
+	var suites []uint16
+	for _, suite := range tls.CipherSuites() {
+		if !seen[suite.ID] {
+			seen[suite.ID] = true
+			suites = append(suites, suite.ID)
+		}
+	}
+	for _, suite := range tls.InsecureCipherSuites() {
+		if strings.Contains(suite.Name, "RC4") || seen[suite.ID] {
+			continue
+		}
+		seen[suite.ID] = true
+		suites = append(suites, suite.ID)
+	}
+	return suites
+}
+
+func preserveLegacyResponseHeaderCase(headers http.Header) {
+	legacy := map[string]string{
+		"Passporturls":        "PassportURLs",
+		"Www-Authenticate":    "WWW-Authenticate",
+		"Authentication-Info": "Authentication-Info",
+	}
+	for canonical, original := range legacy {
+		values, ok := headers[canonical]
+		if !ok {
+			continue
+		}
+		delete(headers, canonical)
+		headers[original] = values
+	}
+}
+
+type legacyCaseResponseWriter struct {
+	http.ResponseWriter
+}
+
+func (w legacyCaseResponseWriter) WriteHeader(statusCode int) {
+	preserveLegacyResponseHeaderCase(w.Header())
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w legacyCaseResponseWriter) Write(data []byte) (int, error) {
+	preserveLegacyResponseHeaderCase(w.Header())
+	return w.ResponseWriter.Write(data)
+}
+
 func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string, log *logger, outPath, tlsCert, tlsKey string) error {
 	if !strings.Contains(upstreamAddr, "://") {
 		upstreamAddr = "http://" + upstreamAddr
@@ -278,8 +328,20 @@ func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string,
 		originalDirector(req)
 		req.Host = target.Host
 	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		preserveLegacyResponseHeaderCase(resp.Header)
+		return nil
+	}
 	proxy.Transport = &captureRoundTripper{base: http.DefaultTransport, log: log}
-	server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.ServeHTTP(legacyCaseResponseWriter{ResponseWriter: w}, r)
+	}), ReadHeaderTimeout: 10 * time.Second}
+	if tlsCert != "" {
+		server.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS10,
+			CipherSuites: legacyCompatibleCipherSuites(),
+		}
+	}
 	go func() {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

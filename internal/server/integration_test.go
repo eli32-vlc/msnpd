@@ -258,6 +258,44 @@ func TestMSNP2CTPLogin(t *testing.T) {
 	legacy.expect("911")
 }
 
+func TestDispatchMSNP2CTPAndDirectXFRReferral(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP2", "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("INF", "2")
+	dispatch.expect("INF")
+	dispatch.send("USR", "3", "CTP", "I", "alice@example.com", "secret")
+	xfr := dispatch.expect("XFR")
+	if len(xfr.Args) != 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected CTP dispatch referral %#v", xfr.Args)
+	}
+
+	direct := dialTestClient(t, cfg.DispatchAddr)
+	direct.send("VER", "1", "MSNP2", "CVR0")
+	direct.expect("VER")
+	direct.send("XFR", "2", "NS")
+	xfr = direct.expect("XFR")
+	if len(xfr.Args) != 3 || xfr.Args[1] != "NS" {
+		t.Fatalf("unexpected direct dispatch referral %#v", xfr.Args)
+	}
+}
+
+func TestMSNP5MSGSTRSTUsesPatchDownload(t *testing.T) {
+	cfg, _ := startTestServer(t)
+	dispatch := dialTestClient(t, cfg.DispatchAddr)
+	dispatch.send("VER", "1", "MSNP5", "CVR0")
+	dispatch.expect("VER")
+	dispatch.send("CVR", "2", "0x0409", "winnt", "6.1", "i386", "MSGSTRST", "3.6.0026", "MSMSGS")
+	response := dispatch.expect("CVR")
+	if len(response.Args) != 6 || response.Args[3] != "1.0.0000" || !strings.Contains(response.Args[4], "/patch/3.0/Win98me/EN-US/msgstrst.dll") {
+		t.Fatalf("unexpected MSGSTRST CVR response %#v", response.Args)
+	}
+}
+
 func passportLoginToken(t *testing.T, cfg Config, email, password string) string {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/login", nil)
@@ -275,10 +313,15 @@ func passportLoginToken(t *testing.T, cfg Config, email, password string) string
 	}
 	info := resp.Header.Get("Authentication-Info")
 	prefix := "Passport1.4 da-status=success,from-PP='"
-	if !strings.HasPrefix(info, prefix) || !strings.HasSuffix(info, "'") {
+	if !strings.HasPrefix(info, prefix) {
 		t.Fatalf("unexpected Authentication-Info %q", info)
 	}
-	return strings.TrimSuffix(strings.TrimPrefix(info, prefix), "'")
+	ticket := strings.TrimPrefix(info, prefix)
+	end := strings.Index(ticket, "'")
+	if end < 0 {
+		t.Fatalf("unterminated Passport ticket %q", info)
+	}
+	return passportTicket(ticket[:end])
 }
 
 func loginMSNPTWN(t *testing.T, cfg Config, version, email, password string) *testClient {
@@ -1570,10 +1613,10 @@ func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret,
 	dispatch.expect("VER")
 	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSMSGS", "8.5.1302", "msmsgs", email)
 	cvr := dispatch.expect("CVR")
-	if version == "MSNP16" && (len(cvr.Args) != 6 || cvr.Args[1] != "8.5.1302" || cvr.Args[3] != "8.1.0178" || cvr.Args[5] != "http://get.live.com") {
+	if version == "MSNP16" && (len(cvr.Args) != 6 || cvr.Args[1] != "8.5.1302" || cvr.Args[2] != "8.5.1302" || cvr.Args[3] != "8.5.1302" || cvr.Args[5] != "http://get.live.com") {
 		t.Fatalf("unexpected MSNP16 CVR response %#v", cvr.Args)
 	}
-	if version == "MSNP18" && (len(cvr.Args) != 6 || cvr.Args[1] != "14.0.8089" || cvr.Args[3] != "14.0.8089" || cvr.Args[5] != "http://download.live.com/?sku=messenger") {
+	if version == "MSNP18" && (len(cvr.Args) != 6 || cvr.Args[1] != "8.5.1302" || cvr.Args[2] != "8.5.1302" || cvr.Args[3] != "8.5.1302" || cvr.Args[5] != "http://download.live.com/?sku=messenger") {
 		t.Fatalf("unexpected MSNP18 CVR response %#v", cvr.Args)
 	}
 	dispatch.send("USR", "3", "SSO", "I", email)
@@ -3501,7 +3544,7 @@ func TestMSNP13LoginPoliciesXFRAndProfile(t *testing.T) {
 	dispatch.expect("VER")
 	dispatch.send("CVR", "2", "0x0409", "winnt", "5.1", "i386", "MSNMSGR", "8.0.0787", "msmsgs")
 	cvr := dispatch.expect("CVR")
-	if len(cvr.Args) < 3 || cvr.Args[1] != "8.0.0812" {
+	if len(cvr.Args) < 3 || cvr.Args[1] != "8.0.0787" {
 		t.Fatalf("unexpected MSNP13 CVR %#v", cvr.Args)
 	}
 	dispatch.send("USR", "3", "TWN", "I", "alice@example.com")
