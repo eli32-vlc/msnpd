@@ -17,7 +17,7 @@ func TestCIDAndPUIDFormatsMatchEscargot(t *testing.T) {
 
 func TestRenderABContactIncludesTelephoneNumber(t *testing.T) {
 	var out strings.Builder
-	renderABContact(&out, "alice@example.com", Contact{Email: "tel:+15551234567", DisplayName: "Mobile"}, nil, "2026-01-01T00:00:00Z")
+	renderABContact(&out, "alice@example.com", Contact{Email: "tel:+15551234567", DisplayName: "Mobile", Forward: true}, nil)
 	text := out.String()
 	for _, want := range []string{
 		"<contactPhoneType>ContactPhoneMobile</contactPhoneType>",

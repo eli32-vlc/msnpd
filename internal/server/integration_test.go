@@ -3180,7 +3180,7 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 		"ABFindAllResponse",
 		"<name>Friends</name>",
 		"<contactId>" + userUUID("bob@example.com") + "</contactId>",
-		"<guid>" + groupUUID("alice@example.com", group.ID) + "</guid>",
+		"<guid>" + group.GUID + "</guid>",
 		"<contactType>Me</contactType>",
 		"<ownerEmail>alice@example.com</ownerEmail>",
 		"<Name>MSN.IM.BLP</Name><Value>1</Value>",
@@ -3209,6 +3209,15 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 	assertSOAPXMLWellFormed(t, deltaBody)
 	if !strings.Contains(string(deltaBody), "<errorcode xmlns=\"http://www.msn.com/webservices/AddressBook\">FullSyncRequired</errorcode>") {
 		t.Fatalf("delta request missing FullSyncRequired fault:\n%s", deltaBody)
+	}
+
+	ancient := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, `<abId>00000000-0000-0000-0000-000000000000</abId><deltasOnly>true</deltasOnly><lastChange>2000-01-01T00:00:00Z</lastChange>`))
+	if !strings.Contains(ancient, "FullSyncRequired") {
+		t.Fatalf("pre-migration delta missing FullSyncRequired fault:\n%s", ancient)
+	}
+	initial := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, `<abId>00000000-0000-0000-0000-000000000000</abId><deltasOnly>true</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`))
+	if strings.Contains(initial, "FullSyncRequired") || !strings.Contains(initial, "<contactType>Me</contactType>") {
+		t.Fatalf("initial delta did not fall back to full sync:\n%s", initial)
 	}
 
 	bad := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", "bad-token", `<abId>00000000-0000-0000-0000-000000000000</abId>`)
@@ -3361,6 +3370,236 @@ func TestFindMembershipReturnsPrivacyAndReverseLists(t *testing.T) {
 	}
 }
 
+func soapSectionLastChange(t *testing.T, text, section string) string {
+	t.Helper()
+	index := strings.Index(text, "<"+section+">")
+	if index < 0 {
+		t.Fatalf("SOAP response missing section %s:\n%s", section, text)
+	}
+	rest := text[index:]
+	start := strings.Index(rest, "<lastChange>")
+	if start < 0 {
+		start = strings.Index(rest, "<LastChange>")
+		if start < 0 {
+			t.Fatalf("SOAP section %s missing last change:\n%s", section, text)
+		}
+		start += len("<LastChange>")
+		end := strings.Index(rest[start:], "</LastChange>")
+		if end < 0 {
+			t.Fatalf("SOAP section %s has unterminated last change:\n%s", section, text)
+		}
+		return rest[start : start+end]
+	}
+	start += len("<lastChange>")
+	end := strings.Index(rest[start:], "</lastChange>")
+	if end < 0 {
+		t.Fatalf("SOAP section %s has unterminated last change:\n%s", section, text)
+	}
+	return rest[start : start+end]
+}
+
+func readSOAPText(t *testing.T, response *http.Response) string {
+	t.Helper()
+	defer response.Body.Close()
+	data, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSOAPXMLWellFormed(t, data)
+	return string(data)
+}
+
+func TestAddressBookDeltaSync(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	group, _, err := store.AddGroup("alice@example.com", "Friends")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pagedBody := `<abView>MessengerClient8</abView><extendedContent>AB AllGroups</extendedContent><filterOptions><DeltasOnly>false</DeltasOnly><LastChanged>0001-01-01T00:00:00</LastChanged></filterOptions>`
+	full := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, pagedBody))
+	if !strings.Contains(full, "<contactId>"+userUUID("bob@example.com")+"</contactId>") || !strings.Contains(full, "<name>Friends</name>") {
+		t.Fatalf("full paged sync missing baseline objects:\n%s", full)
+	}
+	baseline := soapSectionLastChange(t, full, "Ab")
+
+	deltaBody := `<abView>MessengerClient8</abView><extendedContent>AB AllGroups</extendedContent><filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + xmlEscape(baseline) + `</LastChanged></filterOptions>`
+	unchanged := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	if strings.Contains(unchanged, "<contactId>"+userUUID("bob@example.com")+"</contactId>") || strings.Contains(unchanged, "<name>Friends</name>") {
+		t.Fatalf("unchanged delta returned stale contact or group:\n%s", unchanged)
+	}
+	if !strings.Contains(unchanged, "<contactType>Me</contactType>") {
+		t.Fatalf("delta response missing Me contact:\n%s", unchanged)
+	}
+	baseline = soapSectionLastChange(t, unchanged, "Ab")
+
+	if _, err := store.AddContact("bob@example.com", "FL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	unchanged = readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	if nextBaseline := soapSectionLastChange(t, unchanged, "Ab"); nextBaseline != baseline {
+		t.Fatalf("unrelated account activity advanced Alice cursor from %q to %q", baseline, nextBaseline)
+	}
+
+	if _, err := store.AddContact("alice@example.com", "FL", "carol@example.com", "Carol"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveGroup("alice@example.com", group.ID); err != nil {
+		t.Fatal(err)
+	}
+	deltaBody = `<abView>MessengerClient8</abView><extendedContent>AB AllGroups</extendedContent><filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + xmlEscape(baseline) + `</LastChanged></filterOptions>`
+	changed := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	if !strings.Contains(changed, "<contactId>"+userUUID("carol@example.com")+"</contactId>") || strings.Contains(changed, "<contactId>"+userUUID("bob@example.com")+"</contactId>") {
+		t.Fatalf("delta did not select only the changed contact:\n%s", changed)
+	}
+	groupIndex := strings.Index(changed, "<groupId>"+group.GUID+"</groupId>")
+	deletedIndex := strings.Index(changed, "<fDeleted>true</fDeleted>")
+	if groupIndex < 0 || deletedIndex < groupIndex {
+		t.Fatalf("delta did not return deleted group tombstone:\n%s", changed)
+	}
+	baseline = soapSectionLastChange(t, changed, "Ab")
+
+	if _, err := store.RemoveContact("alice@example.com", "FL", "carol@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	deltaBody = `<abView>MessengerClient8</abView><extendedContent>AB AllGroups</extendedContent><filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + xmlEscape(baseline) + `</LastChanged></filterOptions>`
+	deletedContact := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	contactIndex := strings.Index(deletedContact, "<contactId>"+userUUID("carol@example.com")+"</contactId>")
+	contactDeletedIndex := strings.Index(deletedContact, "<fDeleted>true</fDeleted>")
+	if contactIndex < 0 || contactDeletedIndex < contactIndex {
+		t.Fatalf("delta did not return deleted contact tombstone:\n%s", deletedContact)
+	}
+	baseline = soapSectionLastChange(t, deletedContact, "Ab")
+
+	legacyBody := `<abId>00000000-0000-0000-0000-000000000000</abId><abView>Full</abView><deltasOnly>true</deltasOnly><lastChange>` + xmlEscape(baseline) + `</lastChange>`
+	legacy := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, legacyBody))
+	if strings.Contains(legacy, "<contactId>"+userUUID("carol@example.com")+"</contactId>") {
+		t.Fatalf("legacy delta returned contact already included in prior watermark:\n%s", legacy)
+	}
+}
+
+func TestAddressBookDeltaSyncCircleTombstone(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	circle, err := store.CreateCircle("bob@example.com", "Circle One", "Bob", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddCircleMember(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.InviteCircleMember(circle.ID, "bob@example.com", "alice@example.com", "join"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AcceptCircleInvite(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	circleContactID := "<contactId>" + circleGUID(circle.ID) + "</contactId>"
+	pagedBody := `<abView>MessengerClient8</abView><extendedContent>AB</extendedContent><filterOptions><DeltasOnly>false</DeltasOnly><LastChanged>0001-01-01T00:00:00</LastChanged></filterOptions>`
+	full := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, pagedBody))
+	if !strings.Contains(full, circleContactID) {
+		t.Fatalf("full sync missing active circle contact:\n%s", full)
+	}
+	baseline := soapSectionLastChange(t, full, "Ab")
+	if err := store.LeaveCircle(circle.ID, "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+
+	deltaBody := `<abView>MessengerClient8</abView><extendedContent>AB</extendedContent><filterOptions><DeltasOnly>true</DeltasOnly><LastChanged>` + xmlEscape(baseline) + `</LastChanged></filterOptions>`
+	delta := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", token, deltaBody))
+	contactIndex := strings.Index(delta, circleContactID)
+	deletedIndex := strings.Index(delta, "<fDeleted>true</fDeleted>")
+	if contactIndex < 0 || deletedIndex < contactIndex {
+		t.Fatalf("delta missing departed circle tombstone:\n%s", delta)
+	}
+}
+
+func TestFindMembershipDeltaSync(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("dave@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainContacts, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	membershipBody := `<serviceFilter><Types><ServiceType>Messenger</ServiceType></Types></serviceFilter><View>Full</View><deltasOnly>false</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`
+	full := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "FindMembership", token, membershipBody))
+	if !strings.Contains(full, "<MemberRole>Allow</MemberRole>") || !strings.Contains(full, "dave@example.com") {
+		t.Fatalf("full membership sync missing baseline members:\n%s", full)
+	}
+	baseline := soapSectionLastChange(t, full, "OwnerNamespace")
+
+	if _, err := store.RemoveContact("alice@example.com", "AL", "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveContact("dave@example.com", "FL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+
+	deltaBody := `<serviceFilter><Types><ServiceType>Messenger</ServiceType></Types></serviceFilter><View>Full</View><deltasOnly>true</deltasOnly><lastChange>` + xmlEscape(baseline) + `</lastChange>`
+	delta := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/SharingService.asmx", "FindMembership", token, deltaBody))
+	for _, want := range []string{
+		"<MemberRole>Allow</MemberRole>",
+		"<PassportName>bob@example.com</PassportName>",
+		"<PassportName>dave@example.com</PassportName>",
+		"<PassportName>carol@example.com</PassportName>",
+		"<MembershipIsComplete>false</MembershipIsComplete>",
+	} {
+		if !strings.Contains(delta, want) {
+			t.Fatalf("membership delta missing %q:\n%s", want, delta)
+		}
+	}
+	if !strings.Contains(delta, "<MemberRole>Reverse</MemberRole>") {
+		t.Fatalf("membership delta missing reverse role:\n%s", delta)
+	}
+}
+
 func TestSOAPContactAndGroupMutations(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
@@ -3412,7 +3651,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	if addedGroup.ID == 0 {
 		t.Fatalf("added group missing: %#v", groups)
 	}
-	groupGUID := groupUUID("alice@example.com", addedGroup.ID)
+	groupGUID := addedGroup.GUID
 	if addGroup.StatusCode != http.StatusOK || !strings.Contains(string(addGroupBody), "<guid>"+groupGUID+"</guid>") {
 		t.Fatalf("ABGroupAdd status %d response %s", addGroup.StatusCode, addGroupBody)
 	}

@@ -158,6 +158,7 @@ func (h *hub) sendCircleProps(circleID string, viewer *notificationSession) {
 func renderCirclePseudoContact(out *strings.Builder, userCircle UserCircle, now string) {
 	circle := userCircle.Circle
 	membership := userCircle.Membership
+	deleted := membership.State != circleStateAccepted && membership.State != circleStateWaitingResponse
 	guid := circleGUID(circle.ID)
 	upperGUID := strings.ToUpper(guid)
 	displayName := upperGUID
@@ -205,7 +206,7 @@ func renderCirclePseudoContact(out *strings.Builder, userCircle UserCircle, now 
 	out.WriteString(now)
 	out.WriteString(`</CreateDate><LastUpdated>`)
 	out.WriteString(now)
-	out.WriteString(`</LastUpdated><PropertiesChanged /></NetworkInfo></NetworkInfoList><IsAutoUpdateDisabled>false</IsAutoUpdateDisabled><IsShellContact>false</IsShellContact><TrustLevel>0</TrustLevel><PropertiesChanged /></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><CreateDate>`)
+	out.WriteString(`</LastUpdated><PropertiesChanged /></NetworkInfo></NetworkInfoList><IsAutoUpdateDisabled>false</IsAutoUpdateDisabled><IsShellContact>false</IsShellContact><TrustLevel>0</TrustLevel><PropertiesChanged /></contactInfo><propertiesChanged /><fDeleted>` + strconv.FormatBool(deleted) + `</fDeleted><CreateDate>`)
 	out.WriteString(now)
 	out.WriteString(`</CreateDate><lastChange>`)
 	out.WriteString(now)

@@ -10,7 +10,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -42,12 +44,16 @@ type User struct {
 }
 
 type Contact struct {
-	Email       string
-	DisplayName string
-	Forward     bool
-	Allow       bool
-	Block       bool
-	Reverse     bool
+	Email            string
+	DisplayName      string
+	Forward          bool
+	Allow            bool
+	Block            bool
+	Reverse          bool
+	UpdatedAt        int64
+	ForwardChangedAt int64
+	AllowChangedAt   int64
+	BlockChangedAt   int64
 }
 
 type OfflineMessage struct {
@@ -110,6 +116,7 @@ type CircleMembership struct {
 	InviterEmail  string
 	InviterName   string
 	InviteMessage string
+	UpdatedAt     int64
 }
 
 type UserCircle struct {
@@ -127,7 +134,8 @@ const (
 )
 
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	syncClock atomic.Int64
 }
 
 func OpenStore(path string) (*Store, error) {
@@ -141,7 +149,62 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	maxSync, err := s.globalAddressBookMaxSyncTime()
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	s.syncClock.Store(maxSync)
 	return s, nil
+}
+
+func (s *Store) globalAddressBookMaxSyncTime() (int64, error) {
+	var maxSync int64
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
+		SELECT updated_at AS value FROM contacts
+		UNION ALL SELECT forward_changed_at FROM contacts
+		UNION ALL SELECT allow_changed_at FROM contacts
+		UNION ALL SELECT block_changed_at FROM contacts
+		UNION ALL SELECT updated_at FROM user_groups
+		UNION ALL SELECT updated_at FROM user_group_tombstones
+		UNION ALL SELECT updated_at FROM circle_memberships
+	)`).Scan(&maxSync)
+	return maxSync, err
+}
+
+func (s *Store) addressBookMaxSyncTime(ownerEmail string) (int64, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	var maxSync int64
+	err = s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
+		SELECT updated_at AS value FROM contacts WHERE user_id = ?
+		UNION ALL SELECT forward_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT allow_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT block_changed_at FROM contacts WHERE user_id = ?
+		UNION ALL SELECT forward_changed_at FROM contacts WHERE contact_email = ?
+		UNION ALL SELECT updated_at FROM user_groups WHERE user_id = ?
+		UNION ALL SELECT updated_at FROM user_group_tombstones WHERE user_id = ?
+		UNION ALL SELECT m.updated_at FROM circle_memberships m JOIN users member ON member.id = m.user_id WHERE member.email = ?
+	)`, owner.ID, owner.ID, owner.ID, owner.ID, owner.Email, owner.ID, owner.ID, owner.Email).Scan(&maxSync)
+	return maxSync, err
+}
+
+func (s *Store) nextSyncTime() int64 {
+	for {
+		now := time.Now().UnixMilli()
+		last := s.syncClock.Load()
+		if now <= last {
+			if s.syncClock.CompareAndSwap(last, last+1) {
+				return last + 1
+			}
+			continue
+		}
+		if s.syncClock.CompareAndSwap(last, now) {
+			return now
+		}
+	}
 }
 
 func (s *Store) Close() error {
@@ -171,6 +234,10 @@ func (s *Store) migrate() error {
 			forward INTEGER NOT NULL DEFAULT 0,
 			allow INTEGER NOT NULL DEFAULT 0,
 			block INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			forward_changed_at INTEGER NOT NULL DEFAULT 0,
+			allow_changed_at INTEGER NOT NULL DEFAULT 0,
+			block_changed_at INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, contact_email)
 		)`,
 		`CREATE TABLE IF NOT EXISTS server_settings (
@@ -209,9 +276,20 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS user_groups (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			group_id INTEGER NOT NULL,
+			guid TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			deleted INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, group_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_group_tombstones (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			guid TEXT NOT NULL,
+			name TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, guid)
 		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
@@ -268,7 +346,10 @@ func (s *Store) migrate() error {
 	if err := s.ensureAuthTokenDomain(); err != nil {
 		return err
 	}
-	return s.ensureOfflineMessageSequence()
+	if err := s.ensureOfflineMessageSequence(); err != nil {
+		return err
+	}
+	return s.ensureAddressBookDeltaSchema()
 }
 
 func (s *Store) ensureAuthTokenBinarySecret() error {
@@ -360,6 +441,116 @@ func (s *Store) ensureOfflineMessageSequence() error {
 	return err
 }
 
+func (s *Store) ensureAddressBookDeltaSchema() error {
+	columns := []struct {
+		table      string
+		name       string
+		definition string
+	}{
+		{"contacts", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"contacts", "forward_changed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"contacts", "allow_changed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"contacts", "block_changed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"user_groups", "guid", "TEXT NOT NULL DEFAULT ''"},
+		{"user_groups", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"user_groups", "deleted", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	for _, column := range columns {
+		exists, err := s.tableHasColumn(column.table, column.name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.db.Exec(`ALTER TABLE ` + column.table + ` ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	now := time.Now().UnixMilli()
+	backfills := []string{
+		`UPDATE contacts SET updated_at = ? WHERE updated_at = 0`,
+		`UPDATE contacts SET forward_changed_at = ? WHERE forward_changed_at = 0`,
+		`UPDATE contacts SET allow_changed_at = ? WHERE allow_changed_at = 0`,
+		`UPDATE contacts SET block_changed_at = ? WHERE block_changed_at = 0`,
+		`UPDATE user_groups SET updated_at = ? WHERE updated_at = 0`,
+	}
+	for _, statement := range backfills {
+		if _, err := s.db.Exec(statement, now); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE circle_memberships SET updated_at = updated_at * 1000 WHERE updated_at > 0 AND updated_at < 100000000000`); err != nil {
+		return err
+	}
+	type groupGUIDBackfill struct {
+		ownerEmail string
+		groupID    int
+	}
+	guidRows, err := s.db.Query(`SELECT u.email, g.group_id FROM user_groups g JOIN users u ON u.id = g.user_id WHERE g.guid = ''`)
+	if err != nil {
+		return err
+	}
+	var guidBackfills []groupGUIDBackfill
+	for guidRows.Next() {
+		var backfill groupGUIDBackfill
+		if err := guidRows.Scan(&backfill.ownerEmail, &backfill.groupID); err != nil {
+			guidRows.Close()
+			return err
+		}
+		guidBackfills = append(guidBackfills, backfill)
+	}
+	if err := guidRows.Err(); err != nil {
+		guidRows.Close()
+		return err
+	}
+	guidRows.Close()
+	for _, backfill := range guidBackfills {
+		if _, err := s.db.Exec(`UPDATE user_groups SET guid = ? WHERE user_id IN (SELECT id FROM users WHERE email = ?) AND group_id = ?`, deterministicUUID("msnpd-group", NormalizeEmail(backfill.ownerEmail), strconv.Itoa(backfill.groupID)), NormalizeEmail(backfill.ownerEmail), backfill.groupID); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS user_groups_guid ON user_groups(guid)`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) SELECT user_id, guid, name, sort_order, updated_at FROM user_groups WHERE deleted = 1`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM user_groups WHERE deleted = 1`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES ('ab_delta_epoch', ?)`, strconv.FormatInt(now-1, 10))
+	return err
+}
+
+func (s *Store) tableHasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull, primaryKey int
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, rows.Err()
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Store) addressBookDeltaEpoch() (int64, error) {
+	var value string
+	if err := s.db.QueryRow(`SELECT value FROM server_settings WHERE key = 'ab_delta_epoch'`).Scan(&value); err != nil {
+		return 0, err
+	}
+	return strconv.ParseInt(value, 10, 64)
+}
+
 func NormalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
@@ -427,7 +618,7 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, 0, 'Other Contacts', 0)`, id); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, 0, ?, 'Other Contacts', 0, ?)`, id, randomUUID(), s.nextSyncTime()); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -752,7 +943,7 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 
 	if groupID != nil && *groupID != 0 {
 		var exists int
-		err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, *groupID).Scan(&exists)
+		err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ? AND deleted = 0`, owner.ID, *groupID).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrGroupNotFound
 		}
@@ -763,28 +954,27 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 
 	var forwardInt, allowInt, blockInt int
 	var existingDisplayName string
+	var updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt int64
 	err = tx.QueryRow(
-		`SELECT forward, allow, block, display_name FROM contacts WHERE user_id = ? AND contact_email = ?`,
+		`SELECT forward, allow, block, display_name, updated_at, forward_changed_at, allow_changed_at, block_changed_at FROM contacts WHERE user_id = ? AND contact_email = ?`,
 		owner.ID, targetEmail,
-	).Scan(&forwardInt, &allowInt, &blockInt, &existingDisplayName)
+	).Scan(&forwardInt, &allowInt, &blockInt, &existingDisplayName, &updatedAt, &forwardChangedAt, &allowChangedAt, &blockChangedAt)
+	existing := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if err == nil && requestedDisplayName == "" && existingDisplayName != "" {
+	if existing && requestedDisplayName == "" && existingDisplayName != "" {
 		displayName = existingDisplayName
 	}
 	forward, allow, block := forwardInt != 0, allowInt != 0, blockInt != 0
 
-	column := ""
 	switch upperList {
 	case "FL":
-		column = "forward"
 		if forward && (groupID == nil || *groupID == 0) {
 			return nil, ErrContactExists
 		}
 		forward = true
 	case "AL":
-		column = "allow"
 		if allow {
 			return nil, ErrContactExists
 		}
@@ -793,7 +983,6 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		}
 		allow = true
 	case "BL":
-		column = "block"
 		if block {
 			return nil, ErrContactExists
 		}
@@ -805,16 +994,32 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, errors.New("unsupported list")
 	}
 
-	updateClause := column + ` = excluded.` + column
-	if column == "forward" {
-		updateClause += `, display_name = excluded.display_name`
+	if existing && upperList != "FL" {
+		displayName = existingDisplayName
 	}
-	_, err = tx.Exec(
-		`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(user_id, contact_email) DO UPDATE SET `+updateClause,
-		owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block),
-	)
+	now := s.nextSyncTime()
+	if upperList == "FL" || (groupID != nil && *groupID != 0) {
+		updatedAt = now
+	}
+	switch upperList {
+	case "FL":
+		forwardChangedAt = now
+	case "AL":
+		allowChangedAt = now
+	case "BL":
+		blockChangedAt = now
+	}
+	if !existing {
+		_, err = tx.Exec(
+			`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block, updated_at, forward_changed_at, allow_changed_at, block_changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt,
+		)
+	} else {
+		_, err = tx.Exec(
+			`UPDATE contacts SET display_name = ?, forward = ?, allow = ?, block = ?, updated_at = ?, forward_changed_at = ?, allow_changed_at = ?, block_changed_at = ? WHERE user_id = ? AND contact_email = ?`,
+			displayName, boolInt(forward), boolInt(allow), boolInt(block), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt, owner.ID, targetEmail,
+		)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -874,10 +1079,16 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(
-		`UPDATE contacts SET `+column+` = 0 WHERE user_id = ? AND contact_email = ? AND `+column+` = 1`,
-		owner.ID, targetEmail,
-	)
+	now := s.nextSyncTime()
+	updateSQL := `UPDATE contacts SET ` + column + ` = 0, ` + column + `_changed_at = ?`
+	args := []any{now}
+	if upperList == "FL" {
+		updateSQL += `, updated_at = ?`
+		args = append(args, now)
+	}
+	updateSQL += ` WHERE user_id = ? AND contact_email = ? AND ` + column + ` = 1`
+	args = append(args, owner.ID, targetEmail)
+	res, err := tx.Exec(updateSQL, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -893,7 +1104,6 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 			return nil, err
 		}
 	}
-	_, _ = tx.Exec(`DELETE FROM contacts WHERE user_id = ? AND contact_email = ? AND forward = 0 AND allow = 0 AND block = 0`, owner.ID, targetEmail)
 	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList, upperList == "FL")
 	if err != nil {
 		return nil, err
@@ -934,10 +1144,12 @@ func boolInt(v bool) int {
 	return 0
 }
 
+const contactColumns = `contact_email, display_name, forward, allow, block, updated_at, forward_changed_at, allow_changed_at, block_changed_at`
+
 func scanContact(row interface{ Scan(...any) error }) (Contact, error) {
 	var c Contact
 	var forward, allow, block int
-	if err := row.Scan(&c.Email, &c.DisplayName, &forward, &allow, &block); err != nil {
+	if err := row.Scan(&c.Email, &c.DisplayName, &forward, &allow, &block, &c.UpdatedAt, &c.ForwardChangedAt, &c.AllowChangedAt, &c.BlockChangedAt); err != nil {
 		return c, err
 	}
 	c.Email = NormalizeEmail(c.Email)
@@ -966,7 +1178,7 @@ func (s *Store) Contacts(ownerEmail, list string) ([]Contact, error) {
 		return nil, errors.New("unsupported list")
 	}
 	rows, err := s.db.Query(
-		`SELECT c.contact_email, c.display_name, c.forward, c.allow, c.block
+		`SELECT `+contactColumns+`
 		 FROM contacts c WHERE c.user_id = ? AND `+where+` ORDER BY c.contact_email`,
 		owner.ID,
 	)
@@ -996,9 +1208,12 @@ type GroupRemoval struct {
 }
 
 type Group struct {
-	ID    int
-	Name  string
-	Order int
+	ID        int
+	GUID      string
+	Name      string
+	Order     int
+	UpdatedAt int64
+	Deleted   bool
 }
 
 func encodedWireLength(text string) int {
@@ -1020,7 +1235,7 @@ func validGroupName(name string, maxEncodedLength int) bool {
 
 func (s *Store) groupExists(userID int64, groupID int) (bool, error) {
 	var exists int
-	err := s.db.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ?`, userID, groupID).Scan(&exists)
+	err := s.db.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id = ? AND deleted = 0`, userID, groupID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1032,7 +1247,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT group_id, name, sort_order FROM user_groups WHERE user_id = ? ORDER BY group_id`, owner.ID)
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND deleted = 0 ORDER BY group_id`, owner.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1040,7 +1255,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	var groups []Group
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.Name, &group.Order); err != nil {
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)
@@ -1062,14 +1277,14 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 	}
 	defer tx.Rollback()
 	var count int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM user_groups WHERE user_id = ? AND group_id != 0`, owner.ID).Scan(&count); err != nil {
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM user_groups WHERE user_id = ? AND group_id != 0 AND deleted = 0`, owner.ID).Scan(&count); err != nil {
 		return nil, 0, err
 	}
 	if count >= 29 {
 		return nil, 0, ErrGroupLimit
 	}
 	var duplicate int
-	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND name = ?`, owner.ID, name).Scan(&duplicate)
+	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND name = ? AND deleted = 0`, owner.ID, name).Scan(&duplicate)
 	if err == nil {
 		return nil, 0, ErrGroupExists
 	}
@@ -1082,23 +1297,31 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 		return nil, 0, err
 	}
 	for rows.Next() {
-		var id int
-		if err := rows.Scan(&id); err != nil {
+		var groupID int
+		if err := rows.Scan(&groupID); err != nil {
 			rows.Close()
 			return nil, 0, err
 		}
-		used[id] = true
+		used[groupID] = true
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, 0, err
 	}
 	rows.Close()
-	id := 1
-	for used[id] {
-		id++
+	id := 0
+	for candidate := 1; candidate <= 29; candidate++ {
+		if !used[candidate] {
+			id = candidate
+			break
+		}
 	}
-	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order) VALUES (?, ?, ?, 0)`, owner.ID, id, name); err != nil {
+	if id == 0 {
+		return nil, 0, ErrGroupLimit
+	}
+	now := s.nextSyncTime()
+	guid := randomUUID()
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, 0, ?)`, owner.ID, id, guid, name, now); err != nil {
 		return nil, 0, err
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
@@ -1108,7 +1331,7 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err
 	}
-	return &Group{ID: id, Name: name}, revision, nil
+	return &Group{ID: id, GUID: guid, Name: name, UpdatedAt: now}, revision, nil
 }
 
 func (s *Store) RenameGroup(ownerEmail string, groupID int, name string) (int, error) {
@@ -1125,14 +1348,14 @@ func (s *Store) RenameGroup(ownerEmail string, groupID int, name string) (int, e
 	}
 	defer tx.Rollback()
 	var duplicate int
-	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id != ? AND name = ?`, owner.ID, groupID, name).Scan(&duplicate)
+	err = tx.QueryRow(`SELECT 1 FROM user_groups WHERE user_id = ? AND group_id != ? AND name = ? AND deleted = 0`, owner.ID, groupID, name).Scan(&duplicate)
 	if err == nil {
 		return 0, ErrGroupExists
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	res, err := tx.Exec(`UPDATE user_groups SET name = ? WHERE user_id = ? AND group_id = ?`, name, owner.ID, groupID)
+	res, err := tx.Exec(`UPDATE user_groups SET name = ?, updated_at = ? WHERE user_id = ? AND group_id = ? AND deleted = 0`, name, s.nextSyncTime(), owner.ID, groupID)
 	if err != nil {
 		return 0, err
 	}
@@ -1161,18 +1384,20 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 	if groupID == 0 {
 		return nil, ErrCannotRemoveOtherGroup
 	}
-	exists, err := s.groupExists(owner.ID, groupID)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, ErrGroupNotFound
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	var groupGUID, groupName string
+	var groupOrder int
+	err = tx.QueryRow(`SELECT guid, name, sort_order FROM user_groups WHERE user_id = ? AND group_id = ? AND deleted = 0`, owner.ID, groupID).Scan(&groupGUID, &groupName, &groupOrder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrGroupNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(`SELECT contact_email FROM contact_group_memberships WHERE user_id = ? AND group_id = ?`, owner.ID, groupID)
 	if err != nil {
 		return nil, err
@@ -1192,10 +1417,17 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 	}
 	rows.Close()
 	removal := &GroupRemoval{}
+	now := s.nextSyncTime()
 	for _, email := range emails {
 		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ? AND group_id = ?`, owner.ID, email, groupID); err != nil {
 			return nil, err
 		}
+		if _, err := tx.Exec(`UPDATE contacts SET updated_at = ? WHERE user_id = ? AND contact_email = ?`, now, owner.ID, email); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)`, owner.ID, groupGUID, groupName, groupOrder, now); err != nil {
+		return nil, err
 	}
 	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, groupID); err != nil {
 		return nil, err
@@ -1254,6 +1486,9 @@ func (s *Store) RemoveContactFromGroup(ownerEmail, targetEmail string, groupID i
 		}
 		if affected == 0 {
 			return 0, ErrContactNotInGroup
+		}
+		if _, err := tx.Exec(`UPDATE contacts SET updated_at = ? WHERE user_id = ? AND contact_email = ?`, s.nextSyncTime(), owner.ID, targetEmail); err != nil {
+			return 0, err
 		}
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
@@ -1553,7 +1788,7 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT contact_email, display_name, forward, allow, block FROM contacts WHERE user_id = ? ORDER BY contact_email`,
+		`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? ORDER BY contact_email`,
 		owner.ID,
 	)
 	if err != nil {
@@ -1583,6 +1818,7 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 			contact = Contact{Email: reverseContact.Email, DisplayName: reverseContact.DisplayName}
 		}
 		contact.Reverse = true
+		contact.ForwardChangedAt = reverseContact.ForwardChangedAt
 		combined[reverseContact.Email] = contact
 	}
 	emails := make([]string, 0, len(combined))
@@ -1592,14 +1828,18 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 	sort.Strings(emails)
 	contacts := make([]Contact, 0, len(emails))
 	for _, email := range emails {
-		contacts = append(contacts, combined[email])
+		contact := combined[email]
+		if !contact.Forward && !contact.Allow && !contact.Block && !contact.Reverse {
+			continue
+		}
+		contacts = append(contacts, contact)
 	}
 	return contacts, nil
 }
 
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 	rows, err := s.db.Query(
-		`SELECT u.email, u.display_name, c.forward, c.allow, c.block
+		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at, c.forward_changed_at, c.allow_changed_at, c.block_changed_at
 		 FROM contacts c JOIN users u ON u.id = c.user_id
 		 WHERE c.contact_email = ? AND c.forward = 1 ORDER BY u.email`,
 		NormalizeEmail(ownerEmail),
@@ -1616,6 +1856,98 @@ func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 		}
 		c.Reverse = true
 		contacts = append(contacts, c)
+	}
+	return contacts, rows.Err()
+}
+
+func (s *Store) AddressBookContacts(ownerEmail string, since int64, delta bool) ([]Contact, error) {
+	if !delta {
+		return s.Contacts(ownerEmail, "FL")
+	}
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? AND updated_at > ? ORDER BY contact_email`, owner.ID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var contacts []Contact
+	for rows.Next() {
+		contact, err := scanContact(rows)
+		if err != nil {
+			return nil, err
+		}
+		contacts = append(contacts, contact)
+	}
+	return contacts, rows.Err()
+}
+
+func (s *Store) GroupsChangedSince(ownerEmail string, since int64) ([]Group, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND updated_at > ?
+		UNION ALL
+		SELECT 0, guid, name, sort_order, updated_at, 1 FROM user_group_tombstones WHERE user_id = ? AND updated_at > ?
+		ORDER BY updated_at, guid`, owner.ID, since, owner.ID, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var groups []Group
+	for rows.Next() {
+		var group Group
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
+			return nil, err
+		}
+		groups = append(groups, group)
+	}
+	return groups, rows.Err()
+}
+
+func (s *Store) OwnMembershipChanges(ownerEmail string, since int64) ([]Contact, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? AND (allow_changed_at > ? OR block_changed_at > ?) ORDER BY contact_email`, owner.ID, since, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var contacts []Contact
+	for rows.Next() {
+		contact, err := scanContact(rows)
+		if err != nil {
+			return nil, err
+		}
+		contacts = append(contacts, contact)
+	}
+	return contacts, rows.Err()
+}
+
+func (s *Store) ReverseMembershipChanges(ownerEmail string, since int64) ([]Contact, error) {
+	rows, err := s.db.Query(
+		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at, c.forward_changed_at, c.allow_changed_at, c.block_changed_at
+		 FROM contacts c JOIN users u ON u.id = c.user_id
+		 WHERE c.contact_email = ? AND c.forward_changed_at > ? ORDER BY u.email`,
+		NormalizeEmail(ownerEmail), since,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var contacts []Contact
+	for rows.Next() {
+		contact, err := scanContact(rows)
+		if err != nil {
+			return nil, err
+		}
+		contact.Reverse = contact.Forward
+		contacts = append(contacts, contact)
 	}
 	return contacts, rows.Err()
 }
@@ -1674,7 +2006,7 @@ func (s *Store) CreateCircle(ownerEmail, name, ownerFriendly string, membershipA
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
-		id, owner.ID, circleRoleAdmin, circleStateAccepted, now.Unix(),
+		id, owner.ID, circleRoleAdmin, circleStateAccepted, s.nextSyncTime(),
 	); err != nil {
 		return nil, err
 	}
@@ -1706,14 +2038,14 @@ func (s *Store) Circle(id string) (*Circle, error) {
 
 func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, error) {
 	row := s.db.QueryRow(
-		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
 		 WHERE m.circle_id = ? AND u.email = ?`,
 		normalizeCircleID(circleID), NormalizeEmail(email),
 	)
 	membership := &CircleMembership{}
 	var blocking int
-	err := row.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage)
+	err := row.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrCircleMemberMissing
 	}
@@ -1726,7 +2058,7 @@ func (s *Store) CircleMembership(circleID, email string) (*CircleMembership, err
 
 func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 	rows, err := s.db.Query(
-		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		`SELECT m.circle_id, u.email, m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m JOIN users u ON u.id = m.user_id
 		 WHERE m.circle_id = ? ORDER BY u.email`,
 		normalizeCircleID(circleID),
@@ -1739,7 +2071,7 @@ func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 	for rows.Next() {
 		var membership CircleMembership
 		var blocking int
-		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage); err != nil {
+		if err := rows.Scan(&membership.CircleID, &membership.Email, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
 			return nil, err
 		}
 		membership.Blocking = blocking != 0
@@ -1751,7 +2083,7 @@ func (s *Store) CircleMembers(circleID string) ([]CircleMembership, error) {
 func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 	rows, err := s.db.Query(
 		`SELECT c.id, c.name, owner.email, c.owner_friendly, c.membership_access, c.psm, c.current_media, c.created_at,
-		        m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message
+		        m.role, m.state, m.blocking, m.inviter_email, m.inviter_name, m.invite_message, m.updated_at
 		 FROM circle_memberships m
 		 JOIN circles c ON c.id = m.circle_id
 		 JOIN users member ON member.id = m.user_id
@@ -1769,7 +2101,7 @@ func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 		var createdAt int64
 		var blocking int
 		membership := &userCircle.Membership
-		if err := rows.Scan(&userCircle.Circle.ID, &userCircle.Circle.Name, &userCircle.Circle.OwnerEmail, &userCircle.Circle.OwnerFriendly, &userCircle.Circle.MembershipAccess, &userCircle.Circle.PSM, &userCircle.Circle.CurrentMedia, &createdAt, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage); err != nil {
+		if err := rows.Scan(&userCircle.Circle.ID, &userCircle.Circle.Name, &userCircle.Circle.OwnerEmail, &userCircle.Circle.OwnerFriendly, &userCircle.Circle.MembershipAccess, &userCircle.Circle.PSM, &userCircle.Circle.CurrentMedia, &createdAt, &membership.Role, &membership.State, &blocking, &membership.InviterEmail, &membership.InviterName, &membership.InviteMessage, &membership.UpdatedAt); err != nil {
 			return nil, err
 		}
 		userCircle.Circle.CreatedAt = time.Unix(createdAt, 0)
@@ -1781,6 +2113,22 @@ func (s *Store) CirclesForUser(email string) ([]UserCircle, error) {
 	return out, rows.Err()
 }
 
+func (s *Store) execSyncWrite(write func(tx *sql.Tx, now int64) (sql.Result, error)) (sql.Result, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	result, err := write(tx, s.nextSyncTime())
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 func (s *Store) AddCircleMember(circleID, email string) error {
 	circleID = normalizeCircleID(circleID)
 	if _, err := s.Circle(circleID); err != nil {
@@ -1790,11 +2138,12 @@ func (s *Store) AddCircleMember(circleID, email string) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now().Unix()
-	result, err := s.db.Exec(
-		`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
-		circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`INSERT OR IGNORE INTO circle_memberships (circle_id, user_id, role, state, blocking, updated_at) VALUES (?, ?, ?, ?, 0, ?)`,
+			circleID, user.ID, circleRoleEmpty, circleStateEmpty, now,
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -1809,10 +2158,12 @@ func (s *Store) AddCircleMember(circleID, email string) error {
 }
 
 func (s *Store) ResetCircleMembership(circleID, email string) error {
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleEmpty, circleStateEmpty, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleEmpty, circleStateEmpty, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -1875,10 +2226,12 @@ func (s *Store) InviteCircleMember(circleID, inviterEmail, targetEmail, inviteMe
 	if err != nil {
 		return err
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = ?, inviter_name = ?, invite_message = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleStatePendingOutbound, circleStateWaitingResponse, inviterUser.Email, inviterUser.DisplayName, inviteMessage, time.Now().Unix(), circleID, NormalizeEmail(targetEmail),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, inviter_email = ?, inviter_name = ?, invite_message = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleStatePendingOutbound, circleStateWaitingResponse, inviterUser.Email, inviterUser.DisplayName, inviteMessage, now, circleID, NormalizeEmail(targetEmail),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -1908,10 +2261,12 @@ func (s *Store) finishCircleInvite(circleID, email string, state int) error {
 	if membership.Role != circleRoleStatePendingOutbound || membership.State != circleStateWaitingResponse {
 		return ErrCircleInviteInvalid
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleMember, state, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleMember, state, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -1926,10 +2281,12 @@ func (s *Store) finishCircleInvite(circleID, email string, state int) error {
 }
 
 func (s *Store) SetCircleMembershipBlocking(circleID, email string, blocking bool) error {
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		boolInt(blocking), time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET blocking = ?, updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			boolInt(blocking), now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -1999,10 +2356,12 @@ func (s *Store) LeaveCircle(circleID, email string) error {
 			return ErrCircleCantLeave
 		}
 	}
-	result, err := s.db.Exec(
-		`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
-		circleRoleMember, circleStateEmpty, time.Now().Unix(), normalizeCircleID(circleID), NormalizeEmail(email),
-	)
+	result, err := s.execSyncWrite(func(tx *sql.Tx, now int64) (sql.Result, error) {
+		return tx.Exec(
+			`UPDATE circle_memberships SET role = ?, state = ?, blocking = 0, inviter_email = '', inviter_name = '', invite_message = '', updated_at = ? WHERE circle_id = ? AND user_id IN (SELECT id FROM users WHERE email = ?)`,
+			circleRoleMember, circleStateEmpty, now, normalizeCircleID(circleID), NormalizeEmail(email),
+		)
+	})
 	if err != nil {
 		return err
 	}
@@ -2022,7 +2381,7 @@ func (s *Store) ContactFlags(ownerEmail, targetEmail string) (Contact, error) {
 		return Contact{}, err
 	}
 	row := s.db.QueryRow(
-		`SELECT contact_email, display_name, forward, allow, block FROM contacts WHERE user_id = ? AND contact_email = ?`,
+		`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? AND contact_email = ?`,
 		owner.ID, NormalizeEmail(targetEmail),
 	)
 	c, err := scanContact(row)
@@ -2072,7 +2431,7 @@ func (s *Store) RenameContact(ownerEmail, targetEmail, displayName string) (int,
 		return 0, err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE contacts SET display_name = ? WHERE user_id = ? AND contact_email = ?`, displayName, owner.ID, NormalizeEmail(targetEmail))
+	res, err := tx.Exec(`UPDATE contacts SET display_name = ?, updated_at = ? WHERE user_id = ? AND contact_email = ?`, displayName, s.nextSyncTime(), owner.ID, NormalizeEmail(targetEmail))
 	if err != nil {
 		return 0, err
 	}
