@@ -616,7 +616,6 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
 	if first {
 		n.sendMultipartyBootstrap()
-		n.server.hub.sendInitialPresence(n, trid)
 		n.sendInitialOIMMetadata()
 	}
 	n.server.hub.broadcastPresence(n.user.Email)

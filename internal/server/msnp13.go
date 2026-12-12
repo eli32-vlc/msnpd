@@ -50,12 +50,13 @@ type membershipServiceXML struct {
 }
 
 type membershipOperation struct {
-	email     string
-	bits      int
-	telephone bool
-	networkID int
-	circleID  string
-	service   bool
+	email       string
+	bits        int
+	telephone   bool
+	networkID   int
+	circleID    string
+	service     bool
+	serviceBits int
 }
 
 func parseMembershipPayload(payload []byte) ([]membershipOperation, string, error) {
@@ -76,10 +77,14 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 				return nil, "", errors.New("241")
 			}
 			serviceOnly := len(contact.Services) > 0
+			serviceBits := 0
 			if serviceOnly {
 				for _, service := range contact.Services {
 					if !validMembershipServiceName(service.Name) || service.Lists == 0 || service.Lists&^(mlForward|mlAllow|mlBlock) != 0 {
 						return nil, "", errors.New("241")
+					}
+					if service.Name == "IM" {
+						serviceBits |= service.Lists
 					}
 				}
 			}
@@ -102,7 +107,7 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 			if !ValidEmail(email) {
 				return nil, "", errors.New("241")
 			}
-			operations = append(operations, membershipOperation{email: email, bits: contact.Lists, networkID: networkID, service: serviceOnly})
+			operations = append(operations, membershipOperation{email: email, bits: contact.Lists, networkID: networkID, service: serviceOnly, serviceBits: serviceBits})
 		}
 	}
 	for _, contact := range document.Telephone.Contacts {
@@ -155,15 +160,20 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 				n.send("241", trid)
 				return
 			}
-			if strings.EqualFold(operation.email, n.user.Email) {
-				continue
+			if !strings.EqualFold(operation.email, n.user.Email) {
+				if _, err := n.server.store.ContactFlags(n.user.Email, operation.email); err != nil {
+					n.send("241", trid)
+					return
+				}
 			}
-			if _, err := n.server.store.ContactFlags(n.user.Email, operation.email); err != nil {
-				n.send("241", trid)
-				return
+			if operation.serviceBits != 0 {
+				n.updateServiceSubscription(operation.email, operation.serviceBits, command == "ADL")
 			}
 		}
 		n.send(command, trid, "OK")
+		if command == "ADL" && initial == "1" {
+			n.server.hub.sendInitialPresence(n, trid)
+		}
 		return
 	}
 	if hasCircleMembershipOperation(operations) {

@@ -63,6 +63,30 @@ type notificationSession struct {
 	endpointClientTypeSet  bool
 	endpointState          string
 	endpointStateSet       bool
+	serviceSubscriptions   map[string]int
+}
+
+func (n *notificationSession) updateServiceSubscription(email string, bits int, add bool) {
+	n.statusMu.Lock()
+	defer n.statusMu.Unlock()
+	if n.serviceSubscriptions == nil {
+		n.serviceSubscriptions = make(map[string]int)
+	}
+	email = NormalizeEmail(email)
+	if add {
+		n.serviceSubscriptions[email] |= bits
+	} else {
+		n.serviceSubscriptions[email] &^= bits
+	}
+	if n.serviceSubscriptions[email] == 0 {
+		delete(n.serviceSubscriptions, email)
+	}
+}
+
+func (n *notificationSession) serviceSubscribed(email string) bool {
+	n.statusMu.RLock()
+	defer n.statusMu.RUnlock()
+	return n.serviceSubscriptions[NormalizeEmail(email)]&mlForward != 0
 }
 
 func (n *notificationSession) setStatus(status string) {

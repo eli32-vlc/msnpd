@@ -1909,6 +1909,11 @@ func TestMSNP21LoginAndUserPresence(t *testing.T) {
 	defer bob.conn.Close()
 	bobInitialBody := `<user><s n="IM"><Status>NLN</Status><CurrentMedia></CurrentMedia></s><s n="PE"><FriendlyName>Bob</FriendlyName><PSM></PSM></s><sep n="IM"><Capabilities>1074249760:2281833472</Capabilities></sep><sep n="PE"><Capabilities>1073741824:0</Capabilities></sep><sep n="PD"><ClientType>1</ClientType><EpName>Bob PC</EpName><Idle>false</Idle><State>NLN</State></sep></user>`
 	sendMSNP21UserPUT(t, bob, "bob@example.com", "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}", "5", bobInitialBody)
+	bob.sendPayload("ADL", []string{"6"}, []byte(`<ml l="1"><d n="example.com"><c n="alice" t="1"><s l="3" n="IM"/></c></d></ml>`))
+	bobInitialADL := bob.expect("ADL")
+	if len(bobInitialADL.Args) != 2 || bobInitialADL.Args[1] != "OK" {
+		t.Fatalf("unexpected initial service ADL response %#v", bobInitialADL.Args)
+	}
 	aliceSecond := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceToken[tokenDomainMessengerClear], aliceSecret, "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
 	defer aliceSecond.conn.Close()
 

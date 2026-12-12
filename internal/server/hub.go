@@ -704,7 +704,9 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		if viewer.dialect >= 21 {
-			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			if viewer.serviceSubscribed(changedEmail) {
+				h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			}
 			continue
 		}
 		if allowed && visibleStatus(status) {
@@ -982,6 +984,9 @@ func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
 		return
 	}
 	for _, contact := range contacts {
+		if ns.dialect >= 21 && !ns.serviceSubscribed(contact.Email) {
+			continue
+		}
 		h.sendContactPresence(ns, trid, contact.Email)
 	}
 }
