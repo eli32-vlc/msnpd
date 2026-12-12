@@ -229,6 +229,10 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		viewer.sendPayload("SDG", []string{"0"}, payload)
 		delivered = true
 	}
+	if !delivered && targetEndpoint != "" {
+		n.send("217", trid)
+		return
+	}
 	if !delivered && !selfMessage && targetEndpoint == "" && len(recipientSessions) == 0 && strings.EqualFold(inner["message-type"], "Text") {
 		message, err := n.server.store.SaveOfflineMessage(n.user.Email, n.user.DisplayName, recipient.Email, string(body), randomUUID(), 1)
 		if err == nil {

@@ -1867,6 +1867,11 @@ func TestMSNP21P2PBridgeEndpointRouting(t *testing.T) {
 	if denied := alice.expect("201"); len(denied.Args) == 0 || denied.Args[0] != "23" {
 		t.Fatalf("unexpected malformed endpoint response %#v", denied.Args)
 	}
+	missingPayload := bytes.Replace(dataPayload, []byte(bobSecondEndpoint), []byte("{DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD}"), 1)
+	alice.sendPayload("SDG", []string{"24"}, missingPayload)
+	if offline := alice.expect("217"); len(offline.Args) == 0 || offline.Args[0] != "24" {
+		t.Fatalf("unexpected missing endpoint response %#v", offline.Args)
+	}
 }
 
 func TestMSNP17UsesMSNP16PresenceFraming(t *testing.T) {
