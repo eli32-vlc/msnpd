@@ -617,8 +617,10 @@ func passportTicket(text string) string {
 }
 
 func (n *notificationSession) completeLogin(trid string, user *User) bool {
+	if !markGatewayAuthenticated(n.conn) {
+		return false
+	}
 	n.user = user
-	markGatewayAuthenticated(n.conn)
 	n.pendingEmail = ""
 	if n.dialect >= 16 && n.machineGUID != "" {
 		closeSupersededNotifications(n.server.hub.registerMPOPNotification(n))

@@ -8,10 +8,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -65,9 +65,38 @@ type gatewayConn struct {
 	out    []byte
 	closed bool
 
-	credsMu       sync.RWMutex
-	creds         gatewayCredentials
-	authenticated atomic.Bool
+	credsMu sync.RWMutex
+	creds   gatewayCredentials
+
+	authMu        sync.Mutex
+	authenticated bool
+	evicted       bool
+}
+
+func (c *gatewayConn) markAuthenticated() bool {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.evicted {
+		return false
+	}
+	c.authenticated = true
+	return true
+}
+
+func (c *gatewayConn) evictionCandidate() bool {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return !c.authenticated && !c.evicted
+}
+
+func (c *gatewayConn) tryEvict() bool {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.authenticated || c.evicted {
+		return false
+	}
+	c.evicted = true
+	return true
 }
 
 func newGatewayConn() *gatewayConn {
@@ -247,14 +276,15 @@ type gatewayAddr string
 func (a gatewayAddr) Network() string { return "gateway" }
 func (a gatewayAddr) String() string  { return string(a) }
 
-func markGatewayAuthenticated(conn *wireConn) {
+func markGatewayAuthenticated(conn *wireConn) bool {
 	if conn == nil {
-		return
+		return true
 	}
 	gateway, ok := conn.conn.(*gatewayConn)
-	if ok {
-		gateway.authenticated.Store(true)
+	if !ok {
+		return true
 	}
+	return gateway.markAuthenticated()
 }
 
 func newGatewayManager() *gatewayManager {
@@ -283,14 +313,21 @@ func (m *gatewayManager) add(session *gatewaySession) bool {
 	var evicted *gatewaySession
 	if len(m.sessions) >= gatewayMaxSessions {
 		now := time.Now()
-		oldestIdle := time.Duration(-1)
+		type evictionCandidate struct {
+			session *gatewaySession
+			idle    time.Duration
+		}
+		candidates := make([]evictionCandidate, 0, len(m.sessions))
 		for _, candidate := range m.sessions {
-			if candidate.conn.authenticated.Load() {
-				continue
+			if candidate.conn.evictionCandidate() {
+				candidates = append(candidates, evictionCandidate{session: candidate, idle: candidate.idleDuration(now)})
 			}
-			if idle := candidate.idleDuration(now); idle > oldestIdle {
-				oldestIdle = idle
-				evicted = candidate
+		}
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].idle > candidates[j].idle })
+		for _, candidate := range candidates {
+			if candidate.session.conn.tryEvict() {
+				evicted = candidate.session
+				break
 			}
 		}
 		if evicted == nil {

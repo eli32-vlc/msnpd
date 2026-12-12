@@ -42,7 +42,9 @@ func TestGatewayCapacityEvictsUnauthenticatedSessions(t *testing.T) {
 		return &gatewaySession{id: id, serverType: "NS", conn: newGatewayConn(), lastActivity: time.Now()}
 	}
 	protected := newSession("000000000000000001")
-	protected.conn.authenticated.Store(true)
+	if !protected.conn.markAuthenticated() {
+		t.Fatal("failed to authenticate protected gateway session")
+	}
 	if !manager.add(protected) {
 		t.Fatal("failed to add protected gateway session")
 	}
@@ -81,5 +83,22 @@ func TestGatewayRequeuedOutputPrecedesNewOutput(t *testing.T) {
 	combined, _, _ := conn.waitOutput(0, make(chan struct{}))
 	if string(combined) != string(first)+string(second) {
 		t.Fatalf("requeued output order %q", combined)
+	}
+}
+
+func TestGatewayEvictionAndAuthenticationAreAtomic(t *testing.T) {
+	conn := newGatewayConn()
+	if !conn.tryEvict() {
+		t.Fatal("unauthenticated gateway session was not evictable")
+	}
+	if conn.markAuthenticated() {
+		t.Fatal("evicted gateway session became authenticated")
+	}
+	conn = newGatewayConn()
+	if !conn.markAuthenticated() {
+		t.Fatal("gateway session did not become authenticated")
+	}
+	if conn.tryEvict() {
+		t.Fatal("authenticated gateway session was evicted")
 	}
 }
