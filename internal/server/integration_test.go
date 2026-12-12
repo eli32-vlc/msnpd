@@ -6046,6 +6046,25 @@ func TestModernCompanionServices(t *testing.T) {
 		}
 	}
 
+	soap12Post := func(path, body string) (string, http.Header) {
+		t.Helper()
+		body = strings.Replace(body, `xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"`, `xmlns:soap="http://www.w3.org/2003/05/soap-envelope"`, 1)
+		request, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Content-Type", "application/soap+xml")
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return readResponseText(t, response), response.Header
+	}
+	directory12Text, directory12Headers := soap12Post("/profile/profile.asmx", getBody)
+	if !strings.HasPrefix(directory12Headers.Get("Content-Type"), "application/soap+xml") || !strings.Contains(directory12Text, `xmlns:soap="http://www.w3.org/2003/05/soap-envelope"`) || !strings.Contains(directory12Text, `<GetResponse xmlns="http://profile.live.com/">`) {
+		t.Fatalf("unexpected SOAP 1.2 Directory response headers %v body:\n%s", directory12Headers, directory12Text)
+	}
+
 	aliceCID := deterministicCID("alice@example.com")
 	getManyBody := directorySOAP("GetMany", `<ViewName>WLX.DC.CoreProfile</ViewName><Ids><ProfileId><Ns1>Cid</Ns1><V1>`+aliceCID+`</V1></ProfileId><ProfileId><Ns1>Cid</Ns1><V1>`+bobCID+`</V1></ProfileId></Ids>`)
 	manyResponse := postXML("/profile/profile.asmx", getManyBody)
@@ -6068,6 +6087,11 @@ func TestModernCompanionServices(t *testing.T) {
 	assertSOAPXMLWellFormed(t, []byte(whatsUpText))
 	if !strings.Contains(whatsUpText, `<GetContactsRecentActivityResponse xmlns="http://www.msn.com/webservices/AddressBook"><GetContactsRecentActivityResult><Activities/><Templates/><FeedUrl>`) || !strings.Contains(whatsUpText, `/whatsnew/feed.xml`) {
 		t.Fatalf("unexpected WhatsUp response:\n%s", whatsUpText)
+	}
+
+	whatsUp12Text, whatsUp12Headers := soap12Post("/whatsnew/whatsnewservice.asmx", whatsUpBody)
+	if !strings.HasPrefix(whatsUp12Headers.Get("Content-Type"), "application/soap+xml") || !strings.Contains(whatsUp12Text, `xmlns:soap="http://www.w3.org/2003/05/soap-envelope"`) || !strings.Contains(whatsUp12Text, `<GetContactsRecentActivityResponse xmlns="http://www.msn.com/webservices/AddressBook">`) {
+		t.Fatalf("unexpected SOAP 1.2 WhatsUp response headers %v body:\n%s", whatsUp12Headers, whatsUp12Text)
 	}
 	feedResponse, err := http.Get("http://" + cfg.HTTPAuthAddr + "/whatsnew/feed.xml")
 	if err != nil {

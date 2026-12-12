@@ -16,12 +16,30 @@ func writeSOAPText(w http.ResponseWriter, contentType, body string) {
 	_, _ = io.WriteString(w, body)
 }
 
-func soapEnvelopeWithHeader(header, body string) string {
-	return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header>` + header + `</soap:Header><soap:Body>` + body + `</soap:Body></soap:Envelope>`
+func requestUsesSOAP12(r *http.Request) bool {
+	return strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/soap+xml")
 }
 
-func soapEnvelope(body string) string {
-	return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body>` + body + `</soap:Body></soap:Envelope>`
+func soapResponseContentType(soap12 bool) string {
+	if soap12 {
+		return "application/soap+xml; charset=utf-8"
+	}
+	return "text/xml; charset=utf-8"
+}
+
+func soapEnvelopeNamespace(soap12 bool) string {
+	if soap12 {
+		return "http://www.w3.org/2003/05/soap-envelope"
+	}
+	return "http://schemas.xmlsoap.org/soap/envelope/"
+}
+
+func soapEnvelopeWithHeader(soap12 bool, header, body string) string {
+	return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="` + soapEnvelopeNamespace(soap12) + `" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Header>` + header + `</soap:Header><soap:Body>` + body + `</soap:Body></soap:Envelope>`
+}
+
+func soapEnvelope(soap12 bool, body string) string {
+	return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="` + soapEnvelopeNamespace(soap12) + `" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body>` + body + `</soap:Body></soap:Envelope>`
 }
 
 func (s *Server) authenticateSOAPTicket(body []byte, domain string) (*User, soapRequestInfo, error) {
@@ -152,6 +170,7 @@ func (s *Server) handleDirectoryService(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	soap12 := requestUsesSOAP12(r)
 	user, info, err := s.authenticateSOAPTicket(body, tokenDomainDirectory)
 	if err != nil {
 		w.WriteHeader(http.StatusForbidden)
@@ -218,10 +237,10 @@ func (s *Server) handleDirectoryService(w http.ResponseWriter, r *http.Request) 
 	}
 	action := info.action
 	if action == "Set" {
-		writeSOAPText(w, "text/xml; charset=utf-8", soapEnvelope(`<SetResponse xmlns="`+directoryServiceNamespace+`">`+result.String()+`</SetResponse>`))
+		writeSOAPText(w, soapResponseContentType(soap12), soapEnvelope(soap12, `<SetResponse xmlns="`+directoryServiceNamespace+`">`+result.String()+`</SetResponse>`))
 		return
 	}
-	writeSOAPText(w, "text/xml; charset=utf-8", soapEnvelope(`<`+action+`Response xmlns="`+directoryServiceNamespace+`"><`+action+`Result>`+result.String()+`</`+action+`Result></`+action+`Response>`))
+	writeSOAPText(w, soapResponseContentType(soap12), soapEnvelope(soap12, `<`+action+`Response xmlns="`+directoryServiceNamespace+`"><`+action+`Result>`+result.String()+`</`+action+`Result></`+action+`Response>`))
 }
 
 func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
@@ -229,6 +248,7 @@ func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	soap12 := requestUsesSOAP12(r)
 	_, info, err := s.authenticateSOAPTicket(body, tokenDomainWhatsUp)
 	if err != nil {
 		w.WriteHeader(http.StatusForbidden)
@@ -245,7 +265,7 @@ func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
 		response = `<` + info.action + `Response xmlns="http://www.msn.com/webservices/AddressBook"><` + info.action + `Result>` + result + `</` + info.action + `Result></` + info.action + `Response>`
 	}
 	header := `<WNServiceHeader xmlns="http://www.msn.com/webservices/AddressBook"><Version>15.01.1408.0000</Version><CacheKeyChanged>false</CacheKeyChanged><PreferredHostName>` + xmlEscape(s.cfg.PublicHost) + `</PreferredHostName></WNServiceHeader>`
-	writeSOAPText(w, "text/xml; charset=utf-8", soapEnvelopeWithHeader(header, response))
+	writeSOAPText(w, soapResponseContentType(soap12), soapEnvelopeWithHeader(soap12, header, response))
 }
 
 func (s *Server) handleWhatsUpFeed(w http.ResponseWriter, r *http.Request) {
