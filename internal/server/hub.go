@@ -1026,6 +1026,9 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 		c.invitedRealUsers = make(map[string]time.Time)
 	}
 	c.invitedRealUsers[NormalizeEmail(email)] = time.Now()
+	if c.realParticipantsLocked() == 0 {
+		c.emptySince = time.Now()
+	}
 	c.mu.Unlock()
 	return token, nil
 }

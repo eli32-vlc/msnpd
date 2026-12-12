@@ -266,3 +266,15 @@ func TestBridgeJoinOnlyDrainsJoiningRecipient(t *testing.T) {
 		t.Fatalf("joining recipient did not receive queued message %q", carolConn.buf.String())
 	}
 }
+
+func TestBridgeInvitationRefreshesEmptyChatLifetime(t *testing.T) {
+	h := newHub(nil)
+	c := h.createBridgeChat()
+	c.emptySince = time.Now().Add(-switchboardTokenTTL)
+	if _, err := h.createInvite(c, "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(c.emptySince) >= switchboardTokenTTL {
+		t.Fatalf("invitation did not refresh empty chat lifetime: %s", c.emptySince)
+	}
+}
