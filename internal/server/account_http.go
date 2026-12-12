@@ -141,10 +141,6 @@ func (s *Server) handleAccountProfile(w http.ResponseWriter, r *http.Request) {
 		}
 		email := NormalizeEmail(r.PostForm.Get("email"))
 		newPassword := r.PostForm.Get("new_password")
-		if _, err := s.store.AuthenticatePassword(email, r.PostForm.Get("current_password")); err != nil {
-			writeAccountPage(w, http.StatusUnauthorized, "Messenger account settings", accountProfileForm("The email address or current password is incorrect.", email, true))
-			return
-		}
 		if newPassword != r.PostForm.Get("confirm") {
 			writeAccountPage(w, http.StatusBadRequest, "Messenger account settings", accountProfileForm("The new passwords do not match.", email, true))
 			return
@@ -153,7 +149,11 @@ func (s *Server) handleAccountProfile(w http.ResponseWriter, r *http.Request) {
 			writeAccountPage(w, http.StatusBadRequest, "Messenger account settings", accountProfileForm("Passwords must be 6 to 128 characters.", email, true))
 			return
 		}
-		if err := s.store.UpdatePassword(email, newPassword); err != nil {
+		if err := s.store.UpdatePasswordWithCurrent(email, r.PostForm.Get("current_password"), newPassword); err != nil {
+			if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrUserNotFound) {
+				writeAccountPage(w, http.StatusUnauthorized, "Messenger account settings", accountProfileForm("The email address or current password is incorrect.", email, true))
+				return
+			}
 			writeAccountPage(w, http.StatusInternalServerError, "Messenger account settings", accountProfileForm("The password could not be changed.", email, true))
 			return
 		}

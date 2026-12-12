@@ -20,6 +20,7 @@ import (
 
 var (
 	ErrUserExists             = errors.New("user already exists")
+	ErrInvalidCredentials     = errors.New("invalid credentials")
 	ErrUserNotFound           = errors.New("user not found")
 	ErrContactExists          = errors.New("contact already in list")
 	ErrContactMissing         = errors.New("contact not in list")
@@ -723,6 +724,39 @@ func (s *Store) UpdatePassword(email, password string) error {
 	return tx.Commit()
 }
 
+func (s *Store) UpdatePasswordWithCurrent(email, currentPassword, newPassword string) error {
+	email = NormalizeEmail(email)
+	newSalt, err := randomSalt()
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var userID int64
+	var salt, storedHash string
+	err = tx.QueryRow(`SELECT id, salt, md5_hash FROM users WHERE email = ?`, email).Scan(&userID, &salt, &storedHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrUserNotFound
+	}
+	if err != nil {
+		return err
+	}
+	provided := strings.ToLower(LegacyMD5(salt, currentPassword))
+	if len(provided) != len(storedHash) || subtle.ConstantTimeCompare([]byte(provided), []byte(strings.ToLower(storedHash))) != 1 {
+		return ErrInvalidCredentials
+	}
+	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, newSalt, LegacyMD5(newSalt, newPassword), userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 	var u User
 	if err := row.Scan(&u.ID, &u.Email, &u.DisplayName, &u.Salt, &u.MD5Hash, &u.Revision, &u.GTC, &u.BLP); err != nil {
@@ -750,7 +784,7 @@ func (s *Store) Authenticate(email, md5Hash string) (*User, error) {
 	}
 	provided := strings.ToLower(md5Hash)
 	if len(provided) != len(u.MD5Hash) || subtle.ConstantTimeCompare([]byte(provided), []byte(strings.ToLower(u.MD5Hash))) != 1 {
-		return nil, errors.New("invalid credentials")
+		return nil, ErrInvalidCredentials
 	}
 	return u, nil
 }
