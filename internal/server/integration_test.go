@@ -2254,6 +2254,89 @@ func TestLegacyOnlyGroupMigratesWhenInvitingFirstModernMember(t *testing.T) {
 	}
 }
 
+func TestOutstandingLegacyInviteJoinsMigratedMultiparty(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+		{"dave@example.com", "Dave"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, email := range []string{"alice@example.com", "carol@example.com", "dave@example.com"} {
+		if _, err := store.AddContact("bob@example.com", "AL", email, email); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	alice := loginMSNPTWN(t, cfg, "MSNP12", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("CHG", "1", "NLN", "1073741824")
+	alice.expect("CHG")
+	carol := loginMSNPTWN(t, cfg, "MSNP12", "carol@example.com", "secret")
+	defer carol.conn.Close()
+	carol.send("CHG", "1", "NLN", "1073741824")
+	carol.expect("CHG")
+	dave := loginMSNPTWN(t, cfg, "MSNP12", "dave@example.com", "secret")
+	defer dave.conn.Close()
+	dave.send("CHG", "1", "NLN", "1073741824")
+	dave.expect("CHG")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	bob := loginMSNPSSO(t, cfg, "MSNP21", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	sendMSNP21UserPUT(t, bob, "bob@example.com", bobEndpoint, "2", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+
+	alice.send("XFR", "2", "SB")
+	xfr := alice.expect("XFR")
+	aliceSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer aliceSB.conn.Close()
+	aliceSB.send("USR", "1", "alice@example.com", xfr.Args[4])
+	aliceSB.expect("USR")
+	aliceSB.send("CAL", "2", "carol@example.com")
+	aliceSB.expect("CAL")
+	carolRNG := carol.expect("RNG")
+	carolSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer carolSB.conn.Close()
+	carolSB.send("ANS", "1", "carol@example.com", carolRNG.Args[3], carolRNG.Args[0])
+	carolSB.expect("ANS")
+	aliceSB.expect("JOI")
+
+	aliceSB.send("CAL", "3", "dave@example.com")
+	aliceSB.expect("CAL")
+	daveRNG := dave.expect("RNG")
+
+	aliceSB.send("CAL", "4", "bob@example.com")
+	aliceSB.expect("CAL")
+	invite := expectMultipartyNFY(t, bob)
+	groupAddress := msnp21GroupAddress(t, invite.Payload)
+	joinMSNP21Multiparty(t, bob, "bob@example.com", bobEndpoint, groupAddress, "5")
+
+	daveSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer daveSB.conn.Close()
+	daveSB.send("ANS", "1", "dave@example.com", daveRNG.Args[3], daveRNG.Args[0])
+	daveSB.expect("ANS")
+	expectNFYFromContaining(t, bob, groupAddress, `<id>1:dave@example.com</id>`)
+
+	legacyBody := "outstanding legacy invite hello"
+	daveSB.sendPayload("MSG", []string{"2", "A"}, []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"+legacyBody))
+	daveSB.expect("ACK")
+	sdg := bob.expect("SDG")
+	if !strings.Contains(string(sdg.Payload), "To: "+groupAddress+"\r\n") || !strings.HasSuffix(string(sdg.Payload), legacyBody) {
+		t.Fatalf("modern member did not receive outstanding invitee traffic %q", sdg.Payload)
+	}
+
+	modernBody := "modern hello outstanding invitee"
+	bob.sendPayload("SDG", []string{"6"}, msnp21GroupSDGPayload(groupAddress, "bob@example.com", bobEndpoint, modernBody))
+	legacy := daveSB.expect("MSG")
+	if len(legacy.Args) < 2 || legacy.Args[0] != "bob@example.com" || !strings.Contains(string(legacy.Payload), modernBody) {
+		t.Fatalf("outstanding invitee did not receive modern traffic %#v %q", legacy.Args, legacy.Payload)
+	}
+}
+
 func expectMultipartyNFY(t *testing.T, client *testClient) *msnp.Message {
 	t.Helper()
 	for i := 0; i < 12; i++ {

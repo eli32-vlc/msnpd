@@ -1102,6 +1102,22 @@ func (h *hub) peekToken(token, email string) (*chat, error) {
 	return entry.chat, nil
 }
 
+func (h *hub) outstandingInviteEmails(c *chat) []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	seen := make(map[string]bool)
+	emails := make([]string, 0)
+	for _, entry := range h.tokens {
+		if entry.chat != c || seen[entry.email] {
+			continue
+		}
+		seen[entry.email] = true
+		emails = append(emails, entry.email)
+	}
+	sort.Strings(emails)
+	return emails
+}
+
 func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
 	email := NormalizeEmail(user.Email)
 	c.mu.Lock()

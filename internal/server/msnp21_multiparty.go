@@ -345,8 +345,12 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 	if !hasBridge && !inviteeHasModernEndpoint {
 		return ""
 	}
-	prospective := make(map[string]bool, len(existing)+1)
+	outstandingInvites := s.hub.outstandingInviteEmails(c)
+	prospective := make(map[string]bool, len(existing)+len(outstandingInvites)+1)
 	for _, email := range existing {
+		prospective[email] = true
+	}
+	for _, email := range outstandingInvites {
 		prospective[email] = true
 	}
 	prospective[NormalizeEmail(inviteeEmail)] = true
@@ -377,17 +381,29 @@ func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail
 	if _, ok := s.hub.joinMultipartyLegacyMember(groupID, actorEmail); !ok {
 		return ""
 	}
-	invitees := make([]string, 0, len(existing))
+	actorEmail = NormalizeEmail(actorEmail)
+	inviteeEmail = NormalizeEmail(inviteeEmail)
+	participants := make(map[string]bool, len(existing))
+	invitees := make([]string, 0, len(existing)+len(outstandingInvites))
 	for _, email := range existing {
-		if email != NormalizeEmail(actorEmail) {
+		participants[email] = true
+		if email != actorEmail {
 			invitees = append(invitees, email)
 		}
+	}
+	for _, email := range outstandingInvites {
+		if participants[email] || email == actorEmail || email == inviteeEmail {
+			continue
+		}
+		invitees = append(invitees, email)
 	}
 	if len(invitees) != 0 && !s.hub.inviteMultipartyMembers(groupID, actorEmail, invitees) {
 		return ""
 	}
 	for _, email := range invitees {
-		s.hub.joinMultipartyLegacyMember(groupID, email)
+		if participants[email] {
+			s.hub.joinMultipartyLegacyMember(groupID, email)
+		}
 	}
 	for _, email := range existing {
 		s.ensureMultipartyBridgeRepresentation(groupID, email)
