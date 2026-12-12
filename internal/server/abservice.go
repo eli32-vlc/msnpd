@@ -22,12 +22,15 @@ const zeroABID = "00000000-0000-0000-0000-000000000000"
 const authTokenLength = authTokenBytes * 2
 
 type soapRequestInfo struct {
-	action          string
-	actionXML       *xmlNode
-	ticketToken     string
-	abID            string
-	extendedContent string
-	deltasOnly      bool
+	action            string
+	actionXML         *xmlNode
+	ticketToken       string
+	abID              string
+	extendedContent   string
+	deltasOnly        bool
+	lastChange        string
+	filterDeltasOnly  bool
+	filterLastChanged string
 }
 
 type xmlNode struct {
@@ -153,6 +156,11 @@ func parseSOAPRequest(body []byte) (soapRequestInfo, error) {
 	info.extendedContent = xmlText(xmlFind(actionXML, "extendedContent"))
 	deltas := strings.ToLower(xmlText(xmlFind(actionXML, "deltasOnly")))
 	info.deltasOnly = deltas == "true" || deltas == "1"
+	info.lastChange = xmlText(xmlFind(actionXML, "lastChange"))
+	filterOptions := xmlChild(actionXML, "filterOptions")
+	filterDeltas := strings.ToLower(xmlText(xmlChild(filterOptions, "DeltasOnly")))
+	info.filterDeltasOnly = filterDeltas == "true" || filterDeltas == "1"
+	info.filterLastChanged = xmlText(xmlChild(filterOptions, "LastChanged"))
 	return info, nil
 }
 
@@ -204,15 +212,11 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if info.deltasOnly {
-		writeSOAPFullSyncFault(w, info.action)
-		return
-	}
 	var response string
 	if sharing {
 		switch info.action {
 		case "FindMembership":
-			response, err = s.renderFindMembership(user)
+			response, err = s.renderFindMembership(user, info)
 		case "CreateCircle":
 			response, err = s.handleCreateCircle(user, info)
 		case "AddMember":
@@ -230,7 +234,7 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 				writeSOAPFault(w, "Address book does not exist")
 				return
 			}
-			response, err = s.renderABFindAll(user)
+			response, err = s.renderABFindAll(user, info)
 		case "ABFindContactsPaged":
 			if circleID, ok := circleIDFromGUID(info.abID); ok {
 				response, err = s.renderCircleABFindContactsPaged(user, circleID, info.extendedContent)
@@ -239,7 +243,7 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 					writeSOAPFault(w, "Address book does not exist")
 					return
 				}
-				response, err = s.renderABFindContactsPaged(user, info.extendedContent)
+				response, err = s.renderABFindContactsPaged(user, info)
 			}
 		case "CreateContact":
 			response, err = s.handleCircleCreateContact(user, info)
@@ -269,7 +273,11 @@ func (s *Server) handleSOAPService(w http.ResponseWriter, r *http.Request, shari
 		}
 	}
 	if err != nil {
-		writeSOAPFault(w, mutationFaultMessage(err))
+		if errors.Is(err, errFullSyncRequired) {
+			writeSOAPFullSyncFault(w, info.action)
+		} else {
+			writeSOAPFault(w, mutationFaultMessage(err))
+		}
 		return
 	}
 	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
@@ -310,7 +318,62 @@ func finishSOAP(builder *strings.Builder) {
 }
 
 func soapNow() string {
-	return time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	return soapTimeFromMilli(time.Now().UnixMilli())
+}
+
+func soapTimeFromMilli(ms int64) string {
+	if ms <= 0 {
+		return "0001-01-01T00:00:00"
+	}
+	return time.UnixMilli(ms).UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+var errFullSyncRequired = errors.New("full sync required")
+
+type addressBookSyncScope struct {
+	delta       bool
+	sinceMS     int64
+	watermarkMS int64
+	watermark   string
+}
+
+func parseSOAPDateTime(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, false
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return parsed.UTC(), true
+	}
+	if parsed, err := time.Parse("2006-01-02T15:04:05", value); err == nil {
+		return parsed.UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func (s *Server) addressBookSyncScope(deltasOnly bool, lastChange string) (addressBookSyncScope, error) {
+	scope := addressBookSyncScope{watermarkMS: s.store.nextSyncTime()}
+	scope.watermark = soapTimeFromMilli(scope.watermarkMS)
+	if !deltasOnly {
+		return scope, nil
+	}
+	parsed, ok := parseSOAPDateTime(lastChange)
+	if !ok {
+		return scope, errFullSyncRequired
+	}
+	if parsed.Year() < 2 {
+		return scope, nil
+	}
+	scope.sinceMS = parsed.UnixMilli()
+	epoch, err := s.store.addressBookDeltaEpoch()
+	if err != nil {
+		return scope, err
+	}
+	if scope.sinceMS <= epoch {
+		return scope, errFullSyncRequired
+	}
+	scope.delta = true
+	return scope, nil
 }
 
 func deterministicUUID(parts ...string) string {
@@ -371,13 +434,21 @@ func groupUUID(ownerEmail string, groupID int) string {
 	return deterministicUUID("msnpd-group", NormalizeEmail(ownerEmail), strconv.Itoa(groupID))
 }
 
-func (s *Server) renderABFindAll(user *User) (string, error) {
-	now := soapNow()
-	contacts, err := s.store.Contacts(user.Email, "FL")
+func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, error) {
+	scope, err := s.addressBookSyncScope(info.deltasOnly, info.lastChange)
 	if err != nil {
 		return "", err
 	}
-	groups, err := s.store.Groups(user.Email)
+	contacts, err := s.store.AddressBookContacts(user.Email, scope.sinceMS, scope.delta)
+	if err != nil {
+		return "", err
+	}
+	var groups []Group
+	if scope.delta {
+		groups, err = s.store.GroupsChangedSince(user.Email, scope.sinceMS)
+	} else {
+		groups, err = s.store.Groups(user.Email)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -388,7 +459,7 @@ func (s *Server) renderABFindAll(user *User) (string, error) {
 		if group.ID == 0 {
 			continue
 		}
-		renderABGroup(&out, user.Email, group, now)
+		renderABGroup(&out, user.Email, group)
 	}
 	out.WriteString(`</groups><contacts>`)
 	for _, contact := range contacts {
@@ -396,32 +467,41 @@ func (s *Server) renderABFindAll(user *User) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, contactGroups, now)
+		renderABContact(&out, user.Email, contact, contactGroups)
 	}
-	renderABMeContact(&out, user, now)
+	renderABMeContact(&out, user, scope.watermark)
 	out.WriteString(`</contacts><ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
 	out.WriteString(deterministicCID(user.Email))
 	out.WriteString(`</OwnerCID><ownerEmail>`)
 	out.WriteString(xmlEscape(user.Email))
 	out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
-	out.WriteString(now)
+	out.WriteString(scope.watermark)
 	out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
-	out.WriteString(now)
+	out.WriteString(scope.watermark)
 	out.WriteString(`</createDate><propertiesChanged /></ab></ABFindAllResult></ABFindAllResponse>`)
 	finishSOAP(&out)
 	return out.String(), nil
 }
 
-func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (string, error) {
-	now := soapNow()
-	contacts, err := s.store.Contacts(user.Email, "FL")
+func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (string, error) {
+	scope, err := s.addressBookSyncScope(info.filterDeltasOnly, info.filterLastChanged)
 	if err != nil {
 		return "", err
 	}
-	groups, err := s.store.Groups(user.Email)
+	contacts, err := s.store.AddressBookContacts(user.Email, scope.sinceMS, scope.delta)
 	if err != nil {
 		return "", err
 	}
+	var groups []Group
+	if scope.delta {
+		groups, err = s.store.GroupsChangedSince(user.Email, scope.sinceMS)
+	} else {
+		groups, err = s.store.Groups(user.Email)
+	}
+	if err != nil {
+		return "", err
+	}
+	extendedContent := info.extendedContent
 	includeAll := extendedContent == ""
 	extendedItems := make(map[string]bool)
 	for _, item := range strings.Fields(extendedContent) {
@@ -444,7 +524,7 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 			if group.ID == 0 {
 				continue
 			}
-			renderABGroup(&out, user.Email, group, now)
+			renderABGroup(&out, user.Email, group)
 		}
 		out.WriteString(`</Groups>`)
 	}
@@ -454,14 +534,14 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, contactGroups, now)
+		renderABContact(&out, user.Email, contact, contactGroups)
 	}
 	for _, userCircle := range userCircles {
 		if userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse {
-			renderCirclePseudoContact(&out, userCircle, now)
+			renderCirclePseudoContact(&out, userCircle, scope.watermark)
 		}
 	}
-	renderABMeContact(&out, user, now)
+	renderABMeContact(&out, user, scope.watermark)
 	out.WriteString(`</Contacts>`)
 	if includeCircleResult {
 		ticket, err := s.signedCircleTicket(user.Email)
@@ -473,7 +553,7 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 			out.WriteString(`<Circles>`)
 			for _, userCircle := range userCircles {
 				if userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse {
-					renderCircleInverseInfo(&out, userCircle, now)
+					renderCircleInverseInfo(&out, userCircle, scope.watermark)
 				}
 			}
 			out.WriteString(`</Circles>`)
@@ -488,9 +568,9 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 		out.WriteString(`</OwnerCID><ownerEmail>`)
 		out.WriteString(xmlEscape(user.Email))
 		out.WriteString(`</ownerEmail><fDefault>true</fDefault><joinedNamespace>false</joinedNamespace><IsBot>false</IsBot><IsParentManaged>false</IsParentManaged><AccountTierLastChanged>0001-01-01T00:00:00</AccountTierLastChanged><ProfileVersion>0</ProfileVersion><SubscribeExternalPartner>false</SubscribeExternalPartner><NotifyExternalPartner>false</NotifyExternalPartner><AddressBookType>Individual</AddressBookType></abInfo><lastChange>`)
-		out.WriteString(now)
+		out.WriteString(scope.watermark)
 		out.WriteString(`</lastChange><DynamicItemLastChanged>0001-01-01T00:00:00</DynamicItemLastChanged><createDate>`)
-		out.WriteString(now)
+		out.WriteString(scope.watermark)
 		out.WriteString(`</createDate><propertiesChanged /></Ab>`)
 	}
 	out.WriteString(`</ABFindContactsPagedResult></ABFindContactsPagedResponse>`)
@@ -498,17 +578,19 @@ func (s *Server) renderABFindContactsPaged(user *User, extendedContent string) (
 	return out.String(), nil
 }
 
-func renderABGroup(out *strings.Builder, ownerEmail string, group Group, now string) {
+func renderABGroup(out *strings.Builder, ownerEmail string, group Group) {
 	out.WriteString(`<Group><groupId>`)
 	out.WriteString(groupUUID(ownerEmail, group.ID))
 	out.WriteString(`</groupId><groupInfo><annotations><Annotation><Name>MSN.IM.Display</Name><Value>1</Value></Annotation></annotations><groupType>c8529ce2-6ead-434d-881f-341e17db3ff8</groupType><name>`)
 	out.WriteString(xmlEscape(group.Name))
-	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
-	out.WriteString(now)
+	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged /><fDeleted>`)
+	out.WriteString(strconv.FormatBool(group.Deleted))
+	out.WriteString(`</fDeleted><lastChange>`)
+	out.WriteString(soapTimeFromMilli(group.UpdatedAt))
 	out.WriteString(`</lastChange></Group>`)
 }
 
-func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []int, now string) {
+func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []int) {
 	displayName := contact.DisplayName
 	if displayName == "" {
 		displayName = contact.Email
@@ -548,8 +630,10 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	out.WriteString(strconv.FormatBool(telephone))
 	out.WriteString(`</isMobileIMEnabled><isMessengerUser>`)
 	out.WriteString(strconv.FormatBool(true))
-	out.WriteString(`</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>false</fDeleted><lastChange>`)
-	out.WriteString(now)
+	out.WriteString(`</isMessengerUser><isFavorite>false</isFavorite><isSmtp>false</isSmtp><hasSpace>false</hasSpace><spotWatchState>NoDevice</spotWatchState><birthdate>0001-01-01T00:00:00</birthdate><primaryEmailType>ContactEmailPersonal</primaryEmailType><PrimaryLocation>ContactLocationPersonal</PrimaryLocation><PrimaryPhone>ContactPhonePersonal</PrimaryPhone><IsPrivate>false</IsPrivate><Gender>Unspecified</Gender><TimeZone>None</TimeZone></contactInfo><propertiesChanged /><fDeleted>`)
+	out.WriteString(strconv.FormatBool(!contact.Forward))
+	out.WriteString(`</fDeleted><lastChange>`)
+	out.WriteString(soapTimeFromMilli(contact.UpdatedAt))
 	out.WriteString(`</lastChange></Contact>`)
 }
 
@@ -585,29 +669,49 @@ func renderABMeContact(out *strings.Builder, user *User, now string) {
 	out.WriteString(`</lastChange></Contact>`)
 }
 
-func (s *Server) renderFindMembership(user *User) (string, error) {
-	now := soapNow()
-	contacts, err := s.store.CombinedContacts(user.Email)
+func (s *Server) renderFindMembership(user *User, info soapRequestInfo) (string, error) {
+	scope, err := s.addressBookSyncScope(info.deltasOnly, info.lastChange)
 	if err != nil {
 		return "", err
+	}
+	var allowContacts, blockContacts, reverseContacts []Contact
+	if scope.delta {
+		ownChanges, err := s.store.OwnMembershipChanges(user.Email, scope.sinceMS)
+		if err != nil {
+			return "", err
+		}
+		allowContacts = filterMembershipContacts(ownChanges, func(c Contact) bool { return c.AllowChangedAt > scope.sinceMS })
+		blockContacts = filterMembershipContacts(ownChanges, func(c Contact) bool { return c.BlockChangedAt > scope.sinceMS })
+		reverseContacts, err = s.store.ReverseMembershipChanges(user.Email, scope.sinceMS)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		contacts, err := s.store.CombinedContacts(user.Email)
+		if err != nil {
+			return "", err
+		}
+		allowContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Allow })
+		blockContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Block })
+		reverseContacts = filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse })
 	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<FindMembershipResponse xmlns="http://www.msn.com/webservices/AddressBook"><FindMembershipResult><Services><Service><Memberships>`)
-	renderMembershipRole(&out, "Allow", filterMembershipContacts(contacts, func(c Contact) bool { return c.Allow }), now)
-	renderMembershipRole(&out, "Block", filterMembershipContacts(contacts, func(c Contact) bool { return c.Block }), now)
-	renderMembershipRole(&out, "Reverse", filterMembershipContacts(contacts, func(c Contact) bool { return c.Reverse }), now)
-	renderMembershipRole(&out, "Pending", nil, now)
+	renderMembershipRole(&out, "Allow", allowContacts, !scope.delta)
+	renderMembershipRole(&out, "Block", blockContacts, !scope.delta)
+	renderMembershipRole(&out, "Reverse", reverseContacts, !scope.delta)
+	renderMembershipRole(&out, "Pending", nil, !scope.delta)
 	out.WriteString(`</Memberships><Info><Handle><Id>1</Id><Type>Messenger</Type><ForeignId /></Handle><InverseRequired>false</InverseRequired><AuthorizationCriteria>Everyone</AuthorizationCriteria><IsBot>false</IsBot></Info><Changes /><LastChange>`)
-	out.WriteString(now)
+	out.WriteString(scope.watermark)
 	out.WriteString(`</LastChange><Deleted>false</Deleted></Service></Services><OwnerNamespace><Info><Handle><Id>00000000-0000-0000-0000-000000000000</Id><IsPassportNameHidden>false</IsPassportNameHidden><CID>0</CID></Handle><CreatorPuid>0</CreatorPuid><CreatorCID>`)
 	out.WriteString(deterministicCID(user.Email))
 	out.WriteString(`</CreatorCID><CreatorPassportName>`)
 	out.WriteString(xmlEscape(user.Email))
 	out.WriteString(`</CreatorPassportName><CircleAttributes><IsPresenceEnabled>false</IsPresenceEnabled><Domain>WindowsLive</Domain></CircleAttributes><MessengerApplicationServiceCreated>false</MessengerApplicationServiceCreated></Info><Changes /><CreateDate>`)
-	out.WriteString(now)
+	out.WriteString(scope.watermark)
 	out.WriteString(`</CreateDate><LastChange>`)
-	out.WriteString(now)
+	out.WriteString(scope.watermark)
 	out.WriteString(`</LastChange></OwnerNamespace></FindMembershipResult></FindMembershipResponse>`)
 	finishSOAP(&out)
 	return out.String(), nil
@@ -624,18 +728,34 @@ func filterMembershipContacts(contacts []Contact, include func(Contact) bool) []
 	return out
 }
 
-func renderMembershipRole(out *strings.Builder, role string, contacts []Contact, now string) {
+func renderMembershipRole(out *strings.Builder, role string, contacts []Contact, complete bool) {
 	out.WriteString(`<Membership><MemberRole>`)
 	out.WriteString(role)
 	out.WriteString(`</MemberRole><Members>`)
 	for _, contact := range contacts {
-		renderMembershipMember(out, role, contact, now)
+		renderMembershipMember(out, role, contact)
 	}
-	out.WriteString(`</Members><MembershipIsComplete>true</MembershipIsComplete></Membership>`)
+	out.WriteString(`</Members><MembershipIsComplete>`)
+	out.WriteString(strconv.FormatBool(complete))
+	out.WriteString(`</MembershipIsComplete></Membership>`)
 }
 
-func renderMembershipMember(out *strings.Builder, role string, contact Contact, now string) {
+func membershipRoleState(role string, contact Contact) (bool, int64) {
+	switch role {
+	case "Allow":
+		return !contact.Allow, contact.AllowChangedAt
+	case "Block":
+		return !contact.Block, contact.BlockChangedAt
+	case "Reverse":
+		return !contact.Reverse, contact.ForwardChangedAt
+	default:
+		return false, 0
+	}
+}
+
+func renderMembershipMember(out *strings.Builder, role string, contact Contact) {
 	telephone := ValidTelephoneAddress(contact.Email)
+	deleted, lastChanged := membershipRoleState(role, contact)
 	if telephone {
 		out.WriteString(`<Member xsi:type="PhoneMember">`)
 	} else {
@@ -651,10 +771,12 @@ func renderMembershipMember(out *strings.Builder, role string, contact Contact, 
 	} else {
 		out.WriteString(`Passport`)
 	}
-	out.WriteString(`</Type><State>Accepted</State><Deleted>false</Deleted><LastChanged>`)
-	out.WriteString(now)
+	out.WriteString(`</Type><State>Accepted</State><Deleted>`)
+	out.WriteString(strconv.FormatBool(deleted))
+	out.WriteString(`</Deleted><LastChanged>`)
+	out.WriteString(soapTimeFromMilli(lastChanged))
 	out.WriteString(`</LastChanged><JoinedDate>`)
-	out.WriteString(now)
+	out.WriteString(soapTimeFromMilli(lastChanged))
 	out.WriteString(`</JoinedDate><ExpirationDate>0001-01-01T00:00:00</ExpirationDate><Changes />`)
 	if telephone {
 		out.WriteString(`<PhoneNumber>`)
