@@ -120,6 +120,16 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	lc := net.ListenConfig{}
+	if *mode == "http" {
+		ln, err := lc.Listen(ctx, "tcp", *listenAddr)
+		if err != nil {
+			return err
+		}
+		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath)
+	}
+	if *mode != "msnp" {
+		return fmt.Errorf("unsupported mode %q", *mode)
+	}
 	ln, err := lc.Listen(ctx, "tcp", *listenAddr)
 	if err != nil {
 		return err
@@ -129,12 +139,6 @@ func run() error {
 		<-ctx.Done()
 		ln.Close()
 	}()
-	if *mode == "http" {
-		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath)
-	}
-	if *mode != "msnp" {
-		return fmt.Errorf("unsupported mode %q", *mode)
-	}
 	fmt.Printf("capturing %s -> %s into %s\n", *listenAddr, *upstreamAddr, *outPath)
 
 	for {
@@ -266,7 +270,9 @@ func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string,
 	server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
-		_ = server.Shutdown(context.Background())
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
 	}()
 	fmt.Printf("capturing HTTP %s -> %s into %s\n", ln.Addr().String(), target.String(), outPath)
 	err = server.Serve(ln)
