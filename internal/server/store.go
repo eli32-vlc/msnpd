@@ -974,7 +974,7 @@ func (s *Store) SaveUserTile(email, mimeType string, staticData, smallData []byt
 	if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_profiles (user_id, display_name_modified, personal_status_modified, profile_modified, created_at) VALUES (?, ?, ?, ?, ?)`, u.ID, now, now, now, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO user_tiles (user_id, cid, mime_type, static_data, small_data, dynamic_mime_type, dynamic_data, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET mime_type = excluded.mime_type, static_data = excluded.static_data, small_data = excluded.small_data, dynamic_mime_type = excluded.dynamic_mime_type, dynamic_data = excluded.dynamic_data, updated_at = excluded.updated_at`, u.ID, deterministicCID(email), mimeType, staticData, smallData, dynamicMimeType, dynamicData, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_tiles (user_id, cid, mime_type, static_data, small_data, dynamic_mime_type, dynamic_data, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET mime_type = excluded.mime_type, static_data = excluded.static_data, small_data = excluded.small_data, dynamic_mime_type = CASE WHEN length(excluded.dynamic_data) > 0 THEN excluded.dynamic_mime_type ELSE user_tiles.dynamic_mime_type END, dynamic_data = CASE WHEN length(excluded.dynamic_data) > 0 THEN excluded.dynamic_data ELSE user_tiles.dynamic_data END, updated_at = excluded.updated_at`, u.ID, deterministicCID(email), mimeType, staticData, smallData, dynamicMimeType, dynamicData, now); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE storage_profiles SET profile_modified = ? WHERE user_id = ?`, now, u.ID); err != nil {

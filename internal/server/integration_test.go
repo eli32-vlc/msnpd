@@ -5543,6 +5543,19 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 		t.Fatalf("UpdateDocument failed %s", updatedDocument)
 	}
 
+	dynamicResponse, err = http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + cid + "/dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dynamicData, err = io.ReadAll(dynamicResponse.Body)
+	dynamicResponse.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dynamicResponse.StatusCode != http.StatusOK || base64.StdEncoding.EncodeToString(dynamicData) != testUserTileDynamicBase64 {
+		t.Fatalf("static update lost dynamic tile status %d bytes %d", dynamicResponse.StatusCode, len(dynamicData))
+	}
+
 	response = schematizedStoreRequest(t, cfg, "CreateProfile", token, `<profile><ExpressionProfile><PersonalStatus>created status</PersonalStatus><RoleDefinitionName>ExpressionProfileDefault</RoleDefinitionName></ExpressionProfile></profile>`, "")
 	createdProfile := readResponseText(t, response)
 	if !strings.Contains(createdProfile, "<CreateProfileResult>"+storageCID+"!118</CreateProfileResult>") {
