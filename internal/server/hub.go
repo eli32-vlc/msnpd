@@ -39,7 +39,8 @@ type chatToken struct {
 }
 
 type chat struct {
-	id uint64
+	id           uint64
+	multipartyID string
 
 	bridgeMu         sync.Mutex
 	mu               sync.Mutex
@@ -984,6 +985,31 @@ func (h *hub) createBridgeChat() *chat {
 	return c
 }
 
+func (h *hub) findMultipartyBridgeChat(groupID string) *chat {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, c := range h.chats {
+		if c.multipartyID == groupID {
+			return c
+		}
+	}
+	return nil
+}
+
+func (h *hub) ensureMultipartyBridgeChat(groupID string) *chat {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, c := range h.chats {
+		if c.multipartyID == groupID {
+			return c
+		}
+	}
+	id := h.nextChatID.Add(1)
+	c := &chat{id: id, multipartyID: groupID, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	h.chats[id] = c
+	return c
+}
+
 func (h *hub) chatsCopy() []*chat {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -1241,7 +1267,6 @@ func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName s
 
 func (c *chat) completeJoin(ss *switchboardSession) {
 	c.bridgeMu.Lock()
-	defer c.bridgeMu.Unlock()
 	c.mu.Lock()
 	if ss.joining {
 		ss.joining = false
@@ -1253,6 +1278,10 @@ func (c *chat) completeJoin(ss *switchboardSession) {
 	c.mu.Unlock()
 	for _, message := range messages {
 		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
+	}
+	c.bridgeMu.Unlock()
+	if c.multipartyID != "" && !ss.bridge {
+		ss.server.completeMultipartyLegacyJoin(c.multipartyID, ss.user.Email)
 	}
 }
 
@@ -1305,10 +1334,13 @@ func (c *chat) leave(ss *switchboardSession) {
 		}
 	}
 	lastPop := true
+	lastRealPop := true
 	for participant := range c.participants {
 		if strings.EqualFold(participant.user.Email, ss.user.Email) {
 			lastPop = false
-			break
+			if !participant.bridge {
+				lastRealPop = false
+			}
 		}
 	}
 	c.noteEmptyLocked()
@@ -1328,6 +1360,9 @@ func (c *chat) leave(ss *switchboardSession) {
 		if lastPop {
 			participant.send("BYE", ss.user.Email)
 		}
+	}
+	if c.multipartyID != "" && !ss.bridge && lastRealPop {
+		ss.server.leaveMultipartyLegacyMember(c.multipartyID, ss.user.Email)
 	}
 }
 

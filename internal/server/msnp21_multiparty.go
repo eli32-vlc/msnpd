@@ -163,6 +163,28 @@ func (h *hub) joinMultipartyMember(groupID, email string) (newlyAccepted bool, o
 	}
 }
 
+func (h *hub) joinMultipartyLegacyMember(groupID, email string) (newlyAccepted bool, ok bool) {
+	email = NormalizeEmail(email)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	group := h.multiparties[groupID]
+	if group == nil {
+		return false, false
+	}
+	switch group.members[email] {
+	case multipartyStateAccepted:
+		return false, true
+	case multipartyStatePending:
+		group.members[email] = multipartyStateAccepted
+		group.activated = true
+		return true, true
+	default:
+		group.members[email] = multipartyStateAccepted
+		group.activated = true
+		return true, true
+	}
+}
+
 func (h *hub) inviteMultipartyMembers(groupID, actorEmail string, emails []string) bool {
 	actorEmail = NormalizeEmail(actorEmail)
 	h.mu.Lock()
@@ -310,8 +332,68 @@ func (n *notificationSession) sendMultipartyRoster(groupID string, snapshot mult
 	n.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(groupID), "/circle", "Partial", "application/circles+xml", []byte(multipartyRosterListXML(users))))
 }
 
+func (s *Server) ensureMultipartyBridgeRepresentation(groupID, email string) {
+	email = NormalizeEmail(email)
+	modernOnline := false
+	for _, session := range s.hub.notificationSessions(email) {
+		if session.dialect >= 21 {
+			modernOnline = true
+			break
+		}
+	}
+	if !modernOnline {
+		return
+	}
+	user, err := s.store.GetUser(email)
+	if err != nil {
+		return
+	}
+	s.hub.ensureMultipartyBridgeChat(groupID).joinBridge(s, user)
+}
+
+func (s *Server) ensureMultipartyBridgeRepresentations(groupID, memberEmail string) {
+	snapshot, ok := s.hub.multipartySnapshot(groupID, memberEmail)
+	if !ok {
+		return
+	}
+	for _, member := range snapshot.members {
+		s.ensureMultipartyBridgeRepresentation(groupID, member)
+	}
+}
+
+func (s *Server) removeMultipartyBridgeRepresentation(groupID, email string) {
+	c := s.hub.findMultipartyBridgeChat(groupID)
+	if c == nil {
+		return
+	}
+	if participant := c.bridgeParticipant(email); participant != nil {
+		c.leave(participant)
+	}
+}
+
+func (s *Server) completeMultipartyLegacyJoin(groupID, email string) {
+	newlyAccepted, ok := s.hub.joinMultipartyLegacyMember(groupID, email)
+	if !ok {
+		return
+	}
+	s.ensureMultipartyBridgeRepresentations(groupID, email)
+	if newlyAccepted {
+		s.hub.broadcastMultipartyUserJoined(groupID, email)
+	}
+}
+
+func (s *Server) leaveMultipartyLegacyMember(groupID, email string) {
+	removed, closedInvitees := s.hub.removeMultipartyMember(groupID, email)
+	if !removed {
+		return
+	}
+	s.hub.broadcastMultipartyUserLeft(groupID, email, s.hub.notificationSessions(email))
+	s.hub.broadcastMultipartyGroupClosed(groupID, closedInvitees)
+}
+
 func (n *notificationSession) sendMultipartyBootstrap() {
 	for _, snapshot := range n.server.hub.multipartySnapshotsForUser(n.user.Email) {
+		n.server.ensureMultipartyBridgeRepresentation(snapshot.groupID, n.user.Email)
 		to := "1:" + NormalizeEmail(n.user.Email) + ";epid=" + n.machineGUID
 		n.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(snapshot.groupID), "/circle", "Full", "application/circles+xml", nil))
 		n.sendMultipartyRoster(snapshot.groupID, snapshot)
@@ -385,10 +467,17 @@ func (n *notificationSession) handleMultipartyJoin(trid, groupID string, body []
 	if snapshot, ok := n.server.hub.multipartySnapshot(groupID, n.user.Email); ok {
 		n.sendMultipartyRoster(groupID, snapshot)
 	}
+	n.server.ensureMultipartyBridgeRepresentation(groupID, n.user.Email)
 	if newlyAccepted {
 		n.server.hub.bootstrapMultipartyEndpoints(groupID, n.user.Email, n)
 		n.server.hub.broadcastMultipartyUserJoined(groupID, n.user.Email)
 	}
+}
+
+func sendMultipartyInviteNotification(session *notificationSession, email, groupID string) {
+	body := []byte(multipartyRosterXML(email, "Pending"))
+	to := "1:" + NormalizeEmail(email) + ";epid=" + session.machineGUID
+	session.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(groupID), "/circle", "Partial", "application/circles+xml", body))
 }
 
 func (n *notificationSession) handleMultipartyInvite(trid, groupID string, body []byte) {
@@ -403,6 +492,8 @@ func (n *notificationSession) handleMultipartyInvite(trid, groupID string, body 
 		return
 	}
 	emails := make([]string, 0, len(users))
+	legacySessions := make(map[string][]*notificationSession)
+	modernEmails := make(map[string]bool)
 	seen := make(map[string]bool)
 	for _, user := range users {
 		if user.state != "" || seen[user.email] || user.email == NormalizeEmail(n.user.Email) {
@@ -420,17 +511,21 @@ func (n *notificationSession) handleMultipartyInvite(trid, groupID string, body 
 			n.send("201", trid)
 			return
 		}
-		online := false
+		modernOnline := false
 		for _, session := range n.server.hub.notificationSessions(recipient.Email) {
 			if session.dialect >= 21 {
-				online = true
-				break
+				modernOnline = true
+				continue
+			}
+			if session.chatEnabled.Load() {
+				legacySessions[NormalizeEmail(recipient.Email)] = append(legacySessions[NormalizeEmail(recipient.Email)], session)
 			}
 		}
-		if !online {
+		if !modernOnline && len(legacySessions[NormalizeEmail(recipient.Email)]) == 0 {
 			n.send("201", trid)
 			return
 		}
+		modernEmails[NormalizeEmail(recipient.Email)] = modernOnline
 		emails = append(emails, recipient.Email)
 	}
 	if !n.server.hub.inviteMultipartyMembers(groupID, n.user.Email, emails) {
@@ -439,13 +534,22 @@ func (n *notificationSession) handleMultipartyInvite(trid, groupID string, body 
 	}
 	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
 	for _, email := range emails {
-		body := []byte(multipartyRosterXML(email, "Pending"))
 		for _, session := range n.server.hub.notificationSessions(email) {
 			if session.dialect < 21 {
 				continue
 			}
-			to := "1:" + NormalizeEmail(email) + ";epid=" + session.machineGUID
-			session.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(groupID), "/circle", "Partial", "application/circles+xml", body))
+			sendMultipartyInviteNotification(session, email, groupID)
+		}
+		if sessions := legacySessions[NormalizeEmail(email)]; len(sessions) != 0 && !modernEmails[NormalizeEmail(email)] {
+			c := n.server.hub.ensureMultipartyBridgeChat(groupID)
+			n.server.ensureMultipartyBridgeRepresentations(groupID, n.user.Email)
+			for _, session := range sessions {
+				token, err := n.server.hub.createInvite(c, email)
+				if err != nil {
+					continue
+				}
+				n.server.sendBridgeRNG(session, c, token, n.user)
+			}
 		}
 	}
 }
@@ -498,6 +602,7 @@ func (n *notificationSession) handleMultipartyDEL(trid string, payload []byte) {
 		return
 	}
 	n.sendPayload("DEL", []string{trid, "OK"}, []byte{})
+	n.server.removeMultipartyBridgeRepresentation(groupID, n.user.Email)
 	n.server.hub.broadcastMultipartyUserLeft(groupID, n.user.Email, n.server.hub.notificationSessions(n.user.Email))
 	n.server.hub.broadcastMultipartyGroupClosed(groupID, closedInvitees)
 }
@@ -542,6 +647,39 @@ func (h *hub) broadcastMultipartyGroupClosed(groupID string, invitees []string) 
 	}
 }
 
+func (n *notificationSession) bridgeMultipartySDGToLegacy(groupID string, inner circleMIMEHeaders, body []byte) {
+	snapshot, ok := n.server.hub.multipartySnapshot(groupID, n.user.Email)
+	if !ok {
+		return
+	}
+	c := n.server.hub.ensureMultipartyBridgeChat(groupID)
+	n.server.ensureMultipartyBridgeRepresentations(groupID, n.user.Email)
+	for _, member := range snapshot.members {
+		if member == NormalizeEmail(n.user.Email) {
+			continue
+		}
+		hasModernEndpoint := false
+		legacyOnline := false
+		for _, session := range n.server.hub.notificationSessions(member) {
+			if session.dialect >= 21 {
+				hasModernEndpoint = true
+			} else if session.chatEnabled.Load() {
+				legacyOnline = true
+			}
+		}
+		if hasModernEndpoint || !legacyOnline {
+			continue
+		}
+		legacyPayloads, ok := msnp21SDGToLegacyPayloads(n.user.Email, member, inner, body)
+		if !ok {
+			continue
+		}
+		for _, legacyPayload := range legacyPayloads {
+			c.sendOrQueueBridgeMessage(n.user.Email, member, n.user.DisplayName, legacyPayload)
+		}
+	}
+}
+
 func (n *notificationSession) handleMultipartySDG(trid string, payload []byte) {
 	routing, _, inner, body, ok := splitCircleMIME(payload)
 	if !ok || inner["messaging"] == "" || inner["message-type"] == "" || !circleContentLength(inner, body) || !validMultipartySender(n, routing) {
@@ -564,4 +702,5 @@ func (n *notificationSession) handleMultipartySDG(trid string, payload []byte) {
 		}
 		session.sendPayload("SDG", []string{"0"}, payload)
 	}
+	n.bridgeMultipartySDGToLegacy(groupID, inner, body)
 }

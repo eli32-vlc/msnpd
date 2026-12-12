@@ -2030,6 +2030,101 @@ func TestMSNP21MultipartyConversations(t *testing.T) {
 	expectNFYFromContaining(t, alice, groupAddress, "/circle/roster(IM)/user(1:carol@example.com)")
 }
 
+func TestMSNP21MultipartyLegacyInterop(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("carol@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceTokens, aliceSecret := rstTokensAndSecret(t, cfg, "alice@example.com", "secret")
+	bobTokens, bobSecret := rstTokensAndSecret(t, cfg, "bob@example.com", "secret")
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	alice := loginMSNPSSO(t, cfg, "MSNP21", "alice@example.com", aliceTokens[tokenDomainMessengerClear], aliceSecret, aliceEndpoint)
+	defer alice.conn.Close()
+	sendMSNP21UserPUT(t, alice, "alice@example.com", aliceEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+	bob := loginMSNPSSO(t, cfg, "MSNP18", "bob@example.com", bobTokens[tokenDomainMessengerClear], bobSecret, bobEndpoint)
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "2788999228:48")
+	bob.expect("CHG")
+	carolTokens, carolSecret := rstTokensAndSecret(t, cfg, "carol@example.com", "secret")
+	carolEndpoint := "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}"
+	carol := loginMSNPSSO(t, cfg, "MSNP21", "carol@example.com", carolTokens[tokenDomainMessengerClear], carolSecret, carolEndpoint)
+	defer carol.conn.Close()
+	sendMSNP21UserPUT(t, carol, "carol@example.com", carolEndpoint, "5", `<user><s n="IM"><Status>NLN</Status></s></user>`)
+
+	create := msnp21PublicationPayload("10:00000000-0000-0000-0000-000000000000@live.com", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", "")
+	alice.sendPayload("PUT", []string{"20"}, create)
+	created := alice.expect("PUT")
+	groupAddress := msnp21GroupAddress(t, created.Payload)
+	joinMSNP21Multiparty(t, alice, "alice@example.com", aliceEndpoint, groupAddress, "21")
+
+	inviteBody := `<circle><roster><id>IM</id><user><id>1:bob@example.com</id></user></roster></circle>`
+	alice.sendPayload("PUT", []string{"22"}, msnp21PublicationPayload(groupAddress+";path=IM", "alice@example.com", aliceEndpoint, "/circle", "application/multiparty+xml", inviteBody))
+	alice.expect("PUT")
+	rng := bob.expect("RNG")
+	if len(rng.Args) < 6 || rng.Args[4] != "alice@example.com" {
+		t.Fatalf("unexpected multiparty bridge RNG %#v", rng.Args)
+	}
+
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer bobSB.conn.Close()
+	bobSB.send("ANS", "1", "bob@example.com;"+bobEndpoint, rng.Args[3], rng.Args[0])
+	iro := bobSB.expect("IRO")
+	if len(iro.Args) < 5 || iro.Args[3] != "alice@example.com" {
+		t.Fatalf("multiparty bridge roster omitted Alice %#v", iro.Args)
+	}
+	bobSB.expect("ANS")
+	expectNFYFromContaining(t, alice, groupAddress, `<id>1:bob@example.com</id>`)
+
+	groupMessageBody := "hello legacy group member"
+	alice.sendPayload("SDG", []string{"30"}, msnp21GroupSDGPayload(groupAddress, "alice@example.com", aliceEndpoint, groupMessageBody))
+	legacyMessage := bobSB.expect("MSG")
+	if len(legacyMessage.Args) < 2 || legacyMessage.Args[0] != "alice@example.com" || !strings.Contains(string(legacyMessage.Payload), groupMessageBody) {
+		t.Fatalf("unexpected multiparty-to-legacy message %#v %q", legacyMessage.Args, legacyMessage.Payload)
+	}
+
+	legacyBody := "hello modern group"
+	legacyPayload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nX-MMS-IM-Format: FN=Segoe%20UI; EF=; CO=0; CS=86; PF=22\r\n\r\n" + legacyBody)
+	bobSB.sendPayload("MSG", []string{"2", "A"}, legacyPayload)
+	bobSB.expect("ACK")
+	sdg := alice.expect("SDG")
+	sdgText := string(sdg.Payload)
+	if !strings.Contains(sdgText, "To: "+groupAddress+"\r\n") || !strings.Contains(sdgText, "From: 1:bob@example.com;epid="+msnp21ZeroEndpoint) || !strings.Contains(sdgText, "Message-Type: Text") || !strings.HasSuffix(sdgText, legacyBody) {
+		t.Fatalf("unexpected legacy-to-multiparty message %q", sdgText)
+	}
+
+	bobSB.send("CAL", "3", "carol@example.com")
+	bobSB.expect("CAL")
+	expectNFYFromContaining(t, carol, groupAddress, "<state>Pending</state>")
+	joinMSNP21Multiparty(t, carol, "carol@example.com", carolEndpoint, groupAddress, "5")
+	expectNFYFromContaining(t, alice, groupAddress, `<id>1:carol@example.com</id>`)
+	joi := bobSB.expect("JOI")
+	if len(joi.Args) < 2 || joi.Args[0] != "carol@example.com" {
+		t.Fatalf("legacy client did not see modern multiparty join %#v", joi.Args)
+	}
+	carolMessageBody := "hello from carol"
+	carol.sendPayload("SDG", []string{"6"}, msnp21GroupSDGPayload(groupAddress, "carol@example.com", carolEndpoint, carolMessageBody))
+	carolLegacy := bobSB.expect("MSG")
+	if len(carolLegacy.Args) < 2 || carolLegacy.Args[0] != "carol@example.com" || !strings.Contains(string(carolLegacy.Payload), carolMessageBody) {
+		t.Fatalf("unexpected second modern member legacy message %#v %q", carolLegacy.Args, carolLegacy.Payload)
+	}
+
+	bobSB.conn.Close()
+	expectNFYFromContaining(t, alice, groupAddress, "/circle/roster(IM)/user(1:bob@example.com)")
+}
+
 func msnp21P2PDataPayload(to, toEndpoint, from, fromEndpoint string, body []byte) []byte {
 	prefix := []byte("Routing: 1.0\r\nTo: 1:" + to + ";epid=" + toEndpoint + "\r\nFrom: 1:" + from + ";epid=" + fromEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nContent-Type: application/x-msnmsgrp2p\r\nContent-Transfer-Encoding: binary\r\nMessage-Type: Data\r\nBridging-Offsets: 0\r\nContent-Length: " + fmt.Sprint(len(body)) + "\r\n\r\n")
 	return append(prefix, body...)
@@ -4072,7 +4167,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("contact was not added forward: %#v %v", flags, err)
 	}
 
-	addGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupAdd", token, abID+`<groupInfo><GroupInfo><name>Friends</name></GroupInfo></groupInfo>`)
+	addGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupAdd", token, abID+`<groupInfo><GroupInfo><name>Friends</name><IsFavorite>true</IsFavorite></GroupInfo></groupInfo>`)
 	defer addGroup.Body.Close()
 	addGroupBody, err := io.ReadAll(addGroup.Body)
 	if err != nil {
@@ -4088,12 +4183,16 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 			addedGroup = group
 		}
 	}
-	if addedGroup.ID == 0 {
-		t.Fatalf("added group missing: %#v", groups)
+	if addedGroup.ID == 0 || !addedGroup.IsFavorite {
+		t.Fatalf("added favorite group missing: %#v", groups)
 	}
 	groupGUID := addedGroup.GUID
 	if addGroup.StatusCode != http.StatusOK || !strings.Contains(string(addGroupBody), "<guid>"+groupGUID+"</guid>") {
 		t.Fatalf("ABGroupAdd status %d response %s", addGroup.StatusCode, addGroupBody)
+	}
+	findGroups := readSOAPText(t, soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindAll", token, abID+`<deltasOnly>false</deltasOnly><lastChange>0001-01-01T00:00:00</lastChange>`))
+	if !strings.Contains(findGroups, "<IsFavorite>true</IsFavorite>") {
+		t.Fatalf("ABFindAll omitted favorite group flag:\n%s", findGroups)
 	}
 
 	groupContactAdd := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactAdd", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactInfo><passportName>carol@example.com</passportName><isMessengerUser>true</isMessengerUser><contactType>LivePending</contactType></contactInfo></Contact></contacts>`)
@@ -4149,7 +4248,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("privacy after self update: %#v %v", privacyUser, err)
 	}
 
-	updateGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupUpdate", token, abID+`<groups><Group><groupId>`+groupGUID+`</groupId><groupInfo><name>Close Friends</name></groupInfo><propertiesChanged>GroupName</propertiesChanged></Group></groups>`)
+	updateGroup := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupUpdate", token, abID+`<groups><Group><groupId>`+groupGUID+`</groupId><groupInfo><name>Close Friends</name><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged>GroupName</propertiesChanged></Group></groups>`)
 	defer updateGroup.Body.Close()
 	if updateGroup.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(updateGroup.Body)
@@ -4160,11 +4259,13 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("group after rename: %#v %v", groups, err)
 	}
 	renamed := false
+	stillFavorite := false
 	for _, group := range groups {
 		renamed = renamed || group.Name == "Close Friends"
+		stillFavorite = stillFavorite || group.IsFavorite
 	}
-	if !renamed {
-		t.Fatalf("group after rename: %#v", groups)
+	if !renamed || stillFavorite {
+		t.Fatalf("group after rename and favorite update: %#v", groups)
 	}
 
 	groupContactDelete := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABGroupContactDelete", token, abID+`<groupFilter><groupIds><guid>`+groupGUID+`</guid></groupIds></groupFilter><contacts><Contact><contactId>`+userUUID("bob@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("carol@example.com")+`</contactId></Contact><Contact><contactId>`+userUUID("dave@example.com")+`</contactId><contactInfo><quickName>Davey</quickName></contactInfo></Contact></contacts>`)

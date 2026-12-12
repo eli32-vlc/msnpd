@@ -362,6 +362,7 @@ func (s *Store) migrate() error {
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			deleted INTEGER NOT NULL DEFAULT 0,
+			is_favorite INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, group_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS user_group_tombstones (
@@ -431,6 +432,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureUserTileDynamicSchema(); err != nil {
+		return err
+	}
+	if err := s.ensureUserGroupFavoriteSchema(); err != nil {
 		return err
 	}
 	if err := s.ensureLegacyUserTileRelationships(); err != nil {
@@ -1643,12 +1647,43 @@ type GroupRemoval struct {
 }
 
 type Group struct {
-	ID        int
-	GUID      string
-	Name      string
-	Order     int
-	UpdatedAt int64
-	Deleted   bool
+	ID         int
+	GUID       string
+	Name       string
+	Order      int
+	UpdatedAt  int64
+	Deleted    bool
+	IsFavorite bool
+}
+
+func (s *Store) ensureUserGroupFavoriteSchema() error {
+	rows, err := s.db.Query(`PRAGMA table_info(user_groups)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasFavorite := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var primaryKey int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "is_favorite" {
+			hasFavorite = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasFavorite {
+		return nil
+	}
+	_, err = s.db.Exec(`ALTER TABLE user_groups ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0`)
+	return err
 }
 
 func encodedWireLength(text string) int {
@@ -1682,7 +1717,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND deleted = 0 ORDER BY group_id`, owner.ID)
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted, is_favorite FROM user_groups WHERE user_id = ? AND deleted = 0 ORDER BY group_id`, owner.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1690,7 +1725,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	var groups []Group
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted, &group.IsFavorite); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)
@@ -1699,6 +1734,10 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 }
 
 func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
+	return s.addGroup(ownerEmail, name, false)
+}
+
+func (s *Store) addGroup(ownerEmail, name string, favorite bool) (*Group, int, error) {
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
 		return nil, 0, err
@@ -1755,8 +1794,12 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 		return nil, 0, ErrGroupLimit
 	}
 	now := s.nextSyncTime()
+	favoriteValue := 0
+	if favorite {
+		favoriteValue = 1
+	}
 	guid := randomUUID()
-	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, 0, ?)`, owner.ID, id, guid, name, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at, is_favorite) VALUES (?, ?, ?, ?, 0, ?, ?)`, owner.ID, id, guid, name, now, favoriteValue); err != nil {
 		return nil, 0, err
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
@@ -1766,7 +1809,46 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err
 	}
-	return &Group{ID: id, GUID: guid, Name: name, UpdatedAt: now}, revision, nil
+	return &Group{ID: id, GUID: guid, Name: name, UpdatedAt: now, IsFavorite: favorite}, revision, nil
+}
+
+func (s *Store) AddGroupWithFavorite(ownerEmail, name string, favorite bool) (*Group, int, error) {
+	return s.addGroup(ownerEmail, name, favorite)
+}
+
+func (s *Store) SetGroupFavorite(ownerEmail string, groupID int, favorite bool) (int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	value := 0
+	if favorite {
+		value = 1
+	}
+	res, err := tx.Exec(`UPDATE user_groups SET is_favorite = ?, updated_at = ? WHERE user_id = ? AND group_id = ? AND deleted = 0`, value, s.nextSyncTime(), owner.ID, groupID)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrGroupNotFound
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
 }
 
 func (s *Store) RenameGroup(ownerEmail string, groupID int, name string) (int, error) {
@@ -2512,9 +2594,9 @@ func (s *Store) GroupsChangedSince(ownerEmail string, since int64) ([]Group, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND updated_at > ?
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted, is_favorite FROM user_groups WHERE user_id = ? AND updated_at > ?
 		UNION ALL
-		SELECT 0, guid, name, sort_order, updated_at, 1 FROM user_group_tombstones WHERE user_id = ? AND updated_at > ?
+		SELECT 0, guid, name, sort_order, updated_at, 1, 0 FROM user_group_tombstones WHERE user_id = ? AND updated_at > ?
 		ORDER BY updated_at, guid`, owner.ID, since, owner.ID, since)
 	if err != nil {
 		return nil, err
@@ -2523,7 +2605,7 @@ func (s *Store) GroupsChangedSince(ownerEmail string, since int64) ([]Group, err
 	var groups []Group
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted, &group.IsFavorite); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)

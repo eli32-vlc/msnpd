@@ -742,7 +742,7 @@ func renderABGroup(out *strings.Builder, ownerEmail string, group Group) {
 	out.WriteString(group.GUID)
 	out.WriteString(`</groupId><groupInfo><annotations><Annotation><Name>MSN.IM.Display</Name><Value>1</Value></Annotation></annotations><groupType>c8529ce2-6ead-434d-881f-341e17db3ff8</groupType><name>`)
 	out.WriteString(xmlEscape(group.Name))
-	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged /><fDeleted>`)
+	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>` + strconv.FormatBool(group.IsFavorite) + `</IsFavorite></groupInfo><propertiesChanged /><fDeleted>`)
 	out.WriteString(strconv.FormatBool(group.Deleted))
 	out.WriteString(`</fDeleted><lastChange>`)
 	out.WriteString(soapTimeFromMilli(group.UpdatedAt))

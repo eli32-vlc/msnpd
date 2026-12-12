@@ -597,7 +597,8 @@ func (s *Server) handleABGroupAdd(user *User, info soapRequestInfo) (string, err
 	if name == "" {
 		return "", errors.New("missing group name")
 	}
-	group, _, err := s.store.AddGroup(user.Email, name)
+	favorite := strings.EqualFold(xmlText(xmlPath(info.actionXML, "groupInfo", "GroupInfo", "IsFavorite")), "true")
+	group, _, err := s.store.AddGroupWithFavorite(user.Email, name, favorite)
 	if err != nil {
 		return "", err
 	}
@@ -612,7 +613,12 @@ func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, 
 		id   int
 		name string
 	}
+	type groupFavorite struct {
+		id       int
+		favorite bool
+	}
 	var renames []groupRename
+	var favorites []groupFavorite
 	groups := xmlPath(info.actionXML, "groups")
 	for _, groupXML := range xmlChildren(groups, "Group") {
 		groupID, err := s.groupIDForUUID(user, xmlText(xmlChild(groupXML, "groupId")))
@@ -629,9 +635,17 @@ func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, 
 			}
 			renames = append(renames, groupRename{id: groupID, name: name})
 		}
+		if favoriteNode := xmlPath(groupXML, "groupInfo", "IsFavorite"); favoriteNode != nil {
+			favorites = append(favorites, groupFavorite{id: groupID, favorite: strings.EqualFold(xmlText(favoriteNode), "true")})
+		}
 	}
 	for _, rename := range renames {
 		if _, err := s.store.RenameGroup(user.Email, rename.id, rename.name); err != nil {
+			return "", err
+		}
+	}
+	for _, favorite := range favorites {
+		if _, err := s.store.SetGroupFavorite(user.Email, favorite.id, favorite.favorite); err != nil {
 			return "", err
 		}
 	}
