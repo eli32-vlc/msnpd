@@ -4003,6 +4003,22 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("ABAdd status %d response %s", abAdd.StatusCode, abAddBody)
 	}
 
+	abFind := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFind", token, `<ownerPuid>0</ownerPuid>`)
+	defer abFind.Body.Close()
+	abFindBody, err := io.ReadAll(abFind.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if abFind.StatusCode != http.StatusOK || !strings.Contains(string(abFindBody), "<ABFindResult>") || !strings.Contains(string(abFindBody), "<ownerEmail>alice@example.com</ownerEmail>") {
+		t.Fatalf("ABFind status %d response %s", abFind.StatusCode, abFindBody)
+	}
+	abUpdate := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABUpdate", token, `<ab><abId>00000000-0000-0000-0000-000000000000</abId><abInfo><name>My Address Book</name><ownerPuid>0</ownerPuid><ownerEmail>alice@example.com</ownerEmail><fDefault>true</fDefault><IsBot>false</IsBot></abInfo><propertiesChanged>Name </propertiesChanged></ab>`)
+	defer abUpdate.Body.Close()
+	if abUpdate.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(abUpdate.Body)
+		t.Fatalf("ABUpdate status %d response %s", abUpdate.StatusCode, body)
+	}
+
 	if _, err := store.AddContact("alice@example.com", "AL", "dave@example.com", "Dave"); err != nil {
 		t.Fatal(err)
 	}
