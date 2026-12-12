@@ -160,8 +160,8 @@ func TestBridgeMessagesWaitForJoinCompletion(t *testing.T) {
 	recipient := &switchboardSession{conn: newWireConn(conn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
 	c.join(recipient)
 	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello")
-	if !c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload) {
-		t.Fatal("bridge message was not accepted")
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("bridge message status %v", status)
 	}
 	if conn.buf.Len() != 0 {
 		t.Fatalf("message arrived before join completion: %q", conn.buf.String())
@@ -169,5 +169,18 @@ func TestBridgeMessagesWaitForJoinCompletion(t *testing.T) {
 	c.completeJoin(recipient)
 	if !strings.Contains(conn.buf.String(), "hello") {
 		t.Fatalf("queued message missing after join completion: %q", conn.buf.String())
+	}
+}
+
+func TestBridgeQueueCapacityIsReported(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nhello")
+	for i := 0; i < bridgeQueuedMessageLimit; i++ {
+		if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendAccepted {
+			t.Fatalf("queued message %d status %v", i, status)
+		}
+	}
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendQueueFull {
+		t.Fatalf("queue overflow status %v", status)
 	}
 }

@@ -229,10 +229,15 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		viewer.sendPayload("SDG", []string{"0"}, payload)
 		delivered = true
 	}
-	bridged := false
+	bridgeStatus := bridgeSendUnavailable
 	if !selfMessage && (targetEndpoint == "" || targetEndpoint == msnp21ZeroEndpoint) {
-		bridged = n.bridgeMSNP21SDG(recipient, inner, body)
+		bridgeStatus = n.bridgeMSNP21SDG(recipient, inner, body)
 	}
+	if bridgeStatus == bridgeSendQueueFull {
+		n.send("801", trid)
+		return
+	}
+	bridged := bridgeStatus == bridgeSendAccepted
 	if !delivered && !bridged && targetEndpoint != "" {
 		n.send("217", trid)
 		return

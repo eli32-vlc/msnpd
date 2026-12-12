@@ -9,6 +9,14 @@ import (
 
 const bridgeQueuedMessageLimit = 32
 
+type bridgeSendStatus int
+
+const (
+	bridgeSendUnavailable bridgeSendStatus = iota
+	bridgeSendAccepted
+	bridgeSendQueueFull
+)
+
 type bridgeQueuedMessage struct {
 	senderEmail    string
 	recipientEmail string
@@ -146,10 +154,10 @@ func (s *Server) sendBridgeRNG(recipient *notificationSession, c *chat, token st
 	recipient.send("RNG", rngArgs...)
 }
 
-func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEHeaders, body []byte) bool {
+func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEHeaders, body []byte) bridgeSendStatus {
 	legacyPayload, ok := msnp21SDGToLegacyPayload(n.user.Email, inner, body)
 	if !ok {
-		return false
+		return bridgeSendUnavailable
 	}
 	legacySessions := make([]*notificationSession, 0)
 	for _, session := range n.server.hub.notificationSessions(recipient.Email) {
@@ -158,7 +166,7 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 		}
 	}
 	if len(legacySessions) == 0 {
-		return false
+		return bridgeSendUnavailable
 	}
 	c := n.server.hub.findBridgeChat(n.user.Email, recipient.Email)
 	if c == nil {
@@ -174,7 +182,7 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 			invited = true
 		}
 		if !invited {
-			return false
+			return bridgeSendUnavailable
 		}
 	}
 	return c.sendOrQueueBridgeMessage(n.user.Email, recipient.Email, n.user.DisplayName, legacyPayload)

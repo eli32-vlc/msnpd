@@ -1122,7 +1122,7 @@ func (c *chat) realParticipantsLocked() int {
 	return count
 }
 
-func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
+func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bridgeSendStatus {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
 	c.bridgeMu.Lock()
@@ -1136,14 +1136,19 @@ func (c *chat) sendOrQueueBridgeMessage(senderEmail, recipientEmail, displayName
 		recipients = append(recipients, participant)
 	}
 	if len(recipients) == 0 || c.joining > 0 || len(c.bridgeMessages) > 0 {
-		if len(c.bridgeMessages) < bridgeQueuedMessageLimit {
-			c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, recipientEmail: recipientEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
+		if len(c.bridgeMessages) >= bridgeQueuedMessageLimit {
+			c.mu.Unlock()
+			return bridgeSendQueueFull
 		}
+		c.bridgeMessages = append(c.bridgeMessages, bridgeQueuedMessage{senderEmail: senderEmail, recipientEmail: recipientEmail, displayName: displayName, payload: append([]byte(nil), payload...)})
 		c.mu.Unlock()
-		return true
+		return bridgeSendAccepted
 	}
 	c.mu.Unlock()
-	return c.broadcastBridgeMessage(senderEmail, recipientEmail, displayName, payload)
+	if c.broadcastBridgeMessage(senderEmail, recipientEmail, displayName, payload) {
+		return bridgeSendAccepted
+	}
+	return bridgeSendUnavailable
 }
 
 func (c *chat) broadcastBridgeMessage(senderEmail, recipientEmail, displayName string, payload []byte) bool {
