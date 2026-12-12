@@ -6400,8 +6400,44 @@ func TestModernCompanionServices(t *testing.T) {
 	whatsUpResponse := postXML("/whatsnew/whatsnewservice.asmx", whatsUpBody)
 	whatsUpText := readResponseText(t, whatsUpResponse)
 	assertSOAPXMLWellFormed(t, []byte(whatsUpText))
-	if !strings.Contains(whatsUpText, `<GetContactsRecentActivityResponse xmlns="http://www.msn.com/webservices/AddressBook"><GetContactsRecentActivityResult><Activities/><Templates/><FeedUrl>`) || !strings.Contains(whatsUpText, `/whatsnew/feed.xml`) {
-		t.Fatalf("unexpected WhatsUp response:\n%s", whatsUpText)
+	for _, want := range []string{
+		`<GetContactsRecentActivityResponse xmlns="http://www.msn.com/webservices/AddressBook"><GetContactsRecentActivityResult><Activities>`,
+		`<ObjectId>ExpressionProfile.PersonalStatus</ObjectId>`,
+		`<ObjectId>ExpressionProfile.Photo</ObjectId>`,
+		`<ApplicationId>6262816084389410</ApplicationId>`,
+		`<Name>publisher</Name><Id>` + bobCID + `</Id><NameHint>Bob</NameHint>`,
+		`<Name>status</Name><Value>Roaming Bob</Value>`,
+		`/whatsnew/feed.xml`,
+	} {
+		if !strings.Contains(whatsUpText, want) {
+			t.Fatalf("WhatsUp response missing %q:\n%s", want, whatsUpText)
+		}
+	}
+	statusIndex := strings.Index(whatsUpText, `<ObjectId>ExpressionProfile.PersonalStatus</ObjectId>`)
+	photoIndex := strings.Index(whatsUpText, `<ObjectId>ExpressionProfile.Photo</ObjectId>`)
+	if statusIndex < 0 || photoIndex < statusIndex {
+		t.Fatalf("WhatsUp activities were not ordered newest first:\n%s", whatsUpText)
+	}
+	oneActivityBody := strings.Replace(whatsUpBody, `<count>50</count>`, `<count>1</count>`, 1)
+	oneActivityText := readResponseText(t, postXML("/whatsnew/whatsnewservice.asmx", oneActivityBody))
+	if strings.Count(oneActivityText, `<ActivityDetails>`) != 1 {
+		t.Fatalf("WhatsUp count was not enforced:\n%s", oneActivityText)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "AL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "BL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	privateText := readResponseText(t, postXML("/whatsnew/whatsnewservice.asmx", whatsUpBody))
+	if strings.Contains(privateText, `<ActivityDetails>`) {
+		t.Fatalf("WhatsUp exposed activities blocked by contact privacy:\n%s", privateText)
+	}
+	if _, err := store.RemoveContact("bob@example.com", "BL", "alice@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
 	}
 
 	whatsUp12Text, whatsUp12Headers := soap12Post("/whatsnew/whatsnewservice.asmx", whatsUpBody)

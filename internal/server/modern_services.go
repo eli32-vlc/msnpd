@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -243,13 +244,113 @@ func (s *Server) handleDirectoryService(w http.ResponseWriter, r *http.Request) 
 	writeSOAPText(w, soapResponseContentType(soap12), soapEnvelope(soap12, `<`+action+`Response xmlns="`+directoryServiceNamespace+`"><`+action+`Result>`+result.String()+`</`+action+`Result></`+action+`Response>`))
 }
 
+const whatsUpProfileApplicationID = "6262816084389410"
+
+type whatsUpActivity struct {
+	owner       *User
+	objectID    string
+	publishDate time.Time
+	text        string
+}
+
+func (s *Server) whatsUpActivities(requester *User, count int) ([]whatsUpActivity, error) {
+	if count <= 0 || count > 200 {
+		count = 50
+	}
+	contacts, err := s.store.Contacts(requester.Email, "FL")
+	if err != nil {
+		return nil, err
+	}
+	activities := make([]whatsUpActivity, 0, len(contacts))
+	for _, contact := range contacts {
+		if contact.Deleted || ValidTelephoneAddress(contact.Email) {
+			continue
+		}
+		target, err := s.store.GetUser(contact.Email)
+		if err != nil {
+			continue
+		}
+		allowed, err := s.store.AllowsContact(target.Email, requester.Email)
+		if err != nil || !allowed {
+			continue
+		}
+		profile, err := s.store.EnsureStorageProfile(target.Email)
+		if err != nil {
+			return nil, err
+		}
+		if profile.PersonalStatus != "" {
+			activities = append(activities, whatsUpActivity{owner: target, objectID: "ExpressionProfile.PersonalStatus", publishDate: profile.PersonalStatusModified, text: profile.PersonalStatus})
+		}
+		tile, err := s.store.UserTile(target.Email)
+		if err != nil {
+			return nil, err
+		}
+		if tile != nil {
+			linked, err := s.store.HasStorageRelationship(target.Email, storageObjectID(target.Email, "118"), storageObjectID(target.Email, "205"))
+			if err != nil {
+				return nil, err
+			}
+			if linked {
+				activities = append(activities, whatsUpActivity{owner: target, objectID: "ExpressionProfile.Photo", publishDate: tile.UpdatedAt})
+			}
+		}
+	}
+	sort.SliceStable(activities, func(i, j int) bool {
+		if activities[i].publishDate.Equal(activities[j].publishDate) {
+			return activities[i].objectID < activities[j].objectID
+		}
+		return activities[i].publishDate.After(activities[j].publishDate)
+	})
+	if len(activities) > count {
+		activities = activities[:count]
+	}
+	return activities, nil
+}
+
+func renderWhatsUpPublisher(out *strings.Builder, owner *User) {
+	cid := deterministicCID(owner.Email)
+	out.WriteString(`<TemplateVariable xsi:type="PublisherIdTemplateVariable"><Name>publisher</Name><Id>`)
+	out.WriteString(cid)
+	out.WriteString(`</Id><NameHint>`)
+	out.WriteString(xmlEscape(owner.DisplayName))
+	out.WriteString(`</NameHint><LastNameHint></LastNameHint><IsFavorite>false</IsFavorite></TemplateVariable>`)
+}
+
+func renderWhatsUpActivities(activities []whatsUpActivity) string {
+	if len(activities) == 0 {
+		return `<Activities/>`
+	}
+	var out strings.Builder
+	out.WriteString(`<Activities>`)
+	for _, activity := range activities {
+		out.WriteString(`<ActivityDetails><OwnerCID>`)
+		out.WriteString(deterministicCID(activity.owner.Email))
+		out.WriteString(`</OwnerCID><ObjectId>`)
+		out.WriteString(xmlEscape(activity.objectID))
+		out.WriteString(`</ObjectId><ApplicationId>`)
+		out.WriteString(whatsUpProfileApplicationID)
+		out.WriteString(`</ApplicationId><ChangeType>1</ChangeType><PublishDate>`)
+		out.WriteString(storageTime(activity.publishDate))
+		out.WriteString(`</PublishDate><TemplateVariables>`)
+		renderWhatsUpPublisher(&out, activity.owner)
+		if activity.text != "" {
+			out.WriteString(`<TemplateVariable xsi:type="TextTemplateVariable"><Name>status</Name><Value>`)
+			out.WriteString(xmlEscape(activity.text))
+			out.WriteString(`</Value></TemplateVariable>`)
+		}
+		out.WriteString(`</TemplateVariables></ActivityDetails>`)
+	}
+	out.WriteString(`</Activities>`)
+	return out.String()
+}
+
 func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
 	body, ok := readSOAPBody(w, r)
 	if !ok {
 		return
 	}
 	soap12 := requestUsesSOAP12(r)
-	_, info, err := s.authenticateSOAPTicket(body, tokenDomainWhatsUp)
+	user, info, err := s.authenticateSOAPTicket(body, tokenDomainWhatsUp)
 	if err != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -258,8 +359,17 @@ func (s *Server) handleWhatsUpService(w http.ResponseWriter, r *http.Request) {
 		writeSOAPFault(w, "Unsupported SOAP action")
 		return
 	}
+	count, err := strconv.Atoi(xmlText(xmlChild(info.actionXML, "count")))
+	if err != nil {
+		count = 50
+	}
+	activities, err := s.whatsUpActivities(user, count)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	feedURL := s.msgrConfigBaseURL(r) + "/whatsnew/feed.xml"
-	result := `<Activities/><Templates/><FeedUrl>` + xmlEscape(feedURL) + `</FeedUrl>`
+	result := renderWhatsUpActivities(activities) + `<Templates/><FeedUrl>` + xmlEscape(feedURL) + `</FeedUrl>`
 	response := `<` + info.action + `Response xmlns="http://www.msn.com/webservices/AddressBook">` + result + `</` + info.action + `Response>`
 	if info.action == "GetContactsRecentActivity" {
 		response = `<` + info.action + `Response xmlns="http://www.msn.com/webservices/AddressBook"><` + info.action + `Result>` + result + `</` + info.action + `Result></` + info.action + `Response>`
