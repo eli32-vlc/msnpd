@@ -99,6 +99,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		s.user = user
 		s.machineGUID = machineGUID
 		s.chat = chat
+		markGatewayAuthenticated(s.conn)
 		chat.join(s)
 		s.send("USR", trid, "OK", user.Email, user.DisplayName)
 		chat.completeJoin(s)
@@ -136,6 +137,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		s.user = user
 		s.machineGUID = machineGUID
 		s.chat = chat
+		markGatewayAuthenticated(s.conn)
 		roster := chat.roster(s)
 		chat.join(s)
 		viewerDialect := s.server.hub.notificationDialectForEndpoint(user.Email, machineGUID)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
@@ -32,5 +33,35 @@ func TestGatewayCanceledWaitPreservesOutput(t *testing.T) {
 	}
 	if string(out) != string(message) {
 		t.Fatalf("canceled wait lost output %q", out)
+	}
+}
+
+func TestGatewayCapacityEvictsUnauthenticatedSessions(t *testing.T) {
+	manager := newGatewayManager()
+	newSession := func(id string) *gatewaySession {
+		return &gatewaySession{id: id, serverType: "NS", conn: newGatewayConn(), lastActivity: time.Now()}
+	}
+	protected := newSession("000000000000000001")
+	protected.conn.authenticated.Store(true)
+	if !manager.add(protected) {
+		t.Fatal("failed to add protected gateway session")
+	}
+	for i := 2; i <= gatewayMaxSessions; i++ {
+		if !manager.add(newSession(fmt.Sprintf("%018d", i))) {
+			t.Fatalf("failed to add gateway session %d", i)
+		}
+	}
+	extra := newSession(fmt.Sprintf("%018d", gatewayMaxSessions+1))
+	if !manager.add(extra) {
+		t.Fatal("unauthenticated session was not evicted for a new login connection")
+	}
+	if manager.get(protected.id) == nil {
+		t.Fatal("capacity eviction removed an authenticated gateway session")
+	}
+	if manager.get("000000000000000002") != nil {
+		t.Fatal("capacity eviction kept the oldest unauthenticated gateway session")
+	}
+	if manager.get(extra.id) == nil {
+		t.Fatal("capacity eviction did not retain the new gateway session")
 	}
 }

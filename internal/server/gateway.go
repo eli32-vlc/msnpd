@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -64,8 +65,9 @@ type gatewayConn struct {
 	out    []byte
 	closed bool
 
-	credsMu sync.RWMutex
-	creds   gatewayCredentials
+	credsMu       sync.RWMutex
+	creds         gatewayCredentials
+	authenticated atomic.Bool
 }
 
 func newGatewayConn() *gatewayConn {
@@ -245,6 +247,16 @@ type gatewayAddr string
 func (a gatewayAddr) Network() string { return "gateway" }
 func (a gatewayAddr) String() string  { return string(a) }
 
+func markGatewayAuthenticated(conn *wireConn) {
+	if conn == nil {
+		return
+	}
+	gateway, ok := conn.conn.(*gatewayConn)
+	if ok {
+		gateway.authenticated.Store(true)
+	}
+}
+
 func newGatewayManager() *gatewayManager {
 	return &gatewayManager{sessions: make(map[string]*gatewaySession)}
 }
@@ -264,14 +276,34 @@ func gatewaySessionBase(full string) string {
 
 func (m *gatewayManager) add(session *gatewaySession) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if _, exists := m.sessions[session.id]; exists {
+		m.mu.Unlock()
 		return false
 	}
+	var evicted *gatewaySession
 	if len(m.sessions) >= gatewayMaxSessions {
-		return false
+		now := time.Now()
+		oldestIdle := time.Duration(-1)
+		for _, candidate := range m.sessions {
+			if candidate.conn.authenticated.Load() {
+				continue
+			}
+			if idle := candidate.idleDuration(now); idle > oldestIdle {
+				oldestIdle = idle
+				evicted = candidate
+			}
+		}
+		if evicted == nil {
+			m.mu.Unlock()
+			return false
+		}
+		delete(m.sessions, evicted.id)
 	}
 	m.sessions[session.id] = session
+	m.mu.Unlock()
+	if evicted != nil {
+		_ = evicted.conn.Close()
+	}
 	return true
 }
 
