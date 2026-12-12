@@ -312,6 +312,9 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 	if strings.EqualFold(inner["message-type"], "Signal/P2P") {
 		signalNotificationType = "3"
 	} else if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") {
+		if !strings.EqualFold(recipient.Email, n.user.Email) {
+			return bridgeSendUnavailable
+		}
 		signalNotificationType = "6"
 	}
 	if signalNotificationType != "" {
