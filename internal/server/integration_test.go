@@ -823,6 +823,12 @@ func TestMSNP10SyncADCAndModernFormats(t *testing.T) {
 	if len(rem.Args) != 4 || rem.Args[1] != "FL" || rem.Args[2] != userUUID("bob@example.com") || rem.Args[3] != groupID {
 		t.Fatalf("unexpected MSNP10 REM args %#v", rem.Args)
 	}
+
+	alice.send("RMG", "10", groupID)
+	rmg := alice.expect("RMG")
+	if len(rmg.Args) != 2 || rmg.Args[1] != groupID {
+		t.Fatalf("unexpected MSNP10 RMG args %#v", rmg.Args)
+	}
 }
 
 func TestPendingMembershipLegacyLifecycle(t *testing.T) {

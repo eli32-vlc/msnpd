@@ -1265,6 +1265,7 @@ func (n *notificationSession) handleRenameGroup(trid string, groupID int, name s
 }
 
 func (n *notificationSession) handleRemoveGroup(trid string, groupID int) {
+	wireID := n.groupWireIDForID(groupID)
 	removal, err := n.server.store.RemoveGroup(n.user.Email, groupID)
 	if err != nil {
 		switch err {
@@ -1279,7 +1280,7 @@ func (n *notificationSession) handleRemoveGroup(trid string, groupID int) {
 	}
 	n.user.Revision = removal.Revision
 	if n.dialect >= 10 {
-		n.send("RMG", trid, n.groupWireIDForID(groupID))
+		n.send("RMG", trid, wireID)
 	} else {
 		n.send("RMG", trid, fmt.Sprint(removal.Revision), fmt.Sprint(groupID))
 	}
