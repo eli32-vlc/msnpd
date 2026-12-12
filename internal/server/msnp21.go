@@ -145,7 +145,7 @@ func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
 	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].guid < endpoints[j].guid })
 	var out strings.Builder
 	for _, endpoint := range endpoints {
-		out.WriteString(`<sep n="IM" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
+		out.WriteString(`<sep n="IM" epid="` + msnp21ZeroEndpoint + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
 		if endpoint.snapshot.peCapabilities != "" || endpoint.snapshot.peVersionSet || endpoint.snapshot.peTypeSet {
 			peData := ""
 			if endpoint.snapshot.peVersionSet {

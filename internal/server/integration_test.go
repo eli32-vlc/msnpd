@@ -3703,6 +3703,19 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 	if err != nil || !flags.Forward || !flags.Allow {
 		t.Fatalf("ADL did not store list bits %#v: %v", flags, err)
 	}
+
+	servicePayload := []byte(`<ml><d n="example.com"><c n="alice" t="1"><s l="3" n="IM" /><s l="3" n="PE" /><s l="3" n="PD" /><s l="3" n="PF"/></c></d></ml>`)
+	alice.sendPayload("ADL", []string{"55"}, servicePayload)
+	service := alice.expect("ADL")
+	if len(service.Args) != 2 || service.Args[0] != "55" || service.Args[1] != "OK" {
+		t.Fatalf("unexpected service ADL response %#v", service.Args)
+	}
+	contactServicePayload := []byte(`<ml l="1"><d n="example.com"><c n="bob" t="1"><s l="3" n="IM" /><s l="3" n="PE" /><s l="3" n="PF"/></c></d></ml>`)
+	alice.sendPayload("ADL", []string{"56"}, contactServicePayload)
+	contactService := alice.expect("ADL")
+	if len(contactService.Args) != 2 || contactService.Args[0] != "56" || contactService.Args[1] != "OK" {
+		t.Fatalf("unexpected contact service ADL response %#v", contactService.Args)
+	}
 	reverseADL := bob.expect("ADL")
 	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="16"`) {
 		t.Fatalf("unexpected pending ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)

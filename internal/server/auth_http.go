@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/xml"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -33,6 +35,9 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/rdr/pprdr.asp", s.handlePassportNexus)
 	mux.HandleFunc("/login", s.handlePassportLogin)
 	mux.HandleFunc("/login2.srf", s.handlePassportLogin)
+	mux.HandleFunc("/ppcrlcheck.srf", s.handlePassportConfigCheck)
+	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
+	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
 	mux.HandleFunc("/ppsecure/sha1auth.srf", s.handleSHA1Auth)
 	mux.HandleFunc("/signup", s.handleSignup)
@@ -121,6 +126,62 @@ func (s *Server) handlePassportNexus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header()["PassportURLs"] = []string{passportNexusURLs(base, loginHost, s.cfg.SignupEnabled)}
 	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleDeviceAddCredential(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+	if err != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		return
+	}
+	var request struct {
+		Membername string `xml:"Authentication>Membername"`
+	}
+	if err := xml.Unmarshal(body, &request); err != nil || request.Membername == "" {
+		w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<DeviceAddResponse><success>false</success><Error Code="dc0">invalid request</Error><ErrorSubcode>invalid-request</ErrorSubcode></DeviceAddResponse>`)
+		return
+	}
+	sum := sha256.Sum256([]byte("msnpd-device\x00" + request.Membername))
+	puid := fmt.Sprintf("0018%X", sum[:6])
+	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, `<DeviceAddResponse><success>true</success><puid>%s</puid><DeviceTpmKeyState>0</DeviceTpmKeyState></DeviceAddResponse>`, puid)
+}
+
+func (s *Server) handlePassportConfigCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache, no-store")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, "<Config>\r\n<DeviceID minversion=\"8.0.15114.0\"/>\r\n<MobileCfg minversion=\"8.0.15114.0\"/>\r\n</Config>\r\n")
+}
+
+func (s *Server) handleCertificateRevocationList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if s.cfg.HTTPAuthCRLFile == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := os.ReadFile(s.cfg.HTTPAuthCRLFile)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/pkix-crl")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handlePassportLogin(w http.ResponseWriter, r *http.Request) {
@@ -219,14 +280,10 @@ func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstToke
 		return rstTokenMaterial{}, err
 	}
 	binarySecret := base64.StdEncoding.EncodeToString(secretBytes)
-	cipherBytes := make([]byte, 384)
-	if _, err := rand.Read(cipherBytes); err != nil {
-		return rstTokenMaterial{}, err
-	}
 	material := rstTokenMaterial{
 		tokens:       make(map[string]string),
 		binarySecret: binarySecret,
-		cipherValue:  base64.StdEncoding.EncodeToString(cipherBytes),
+		cipherValue:  rstLegacyCipherValue,
 	}
 	for _, domain := range domains {
 		if domain == "" || strings.EqualFold(domain, tokenDomainPassportTB) {
@@ -236,7 +293,7 @@ func (s *Server) createRSTTokenMaterial(email string, domains []string) (rstToke
 		if strings.EqualFold(domain, tokenDomainMessengerClear) {
 			storedBinarySecret = binarySecret
 		}
-		token, err := s.store.CreateAuthTokenWithSecret(email, 24*time.Hour, domain, storedBinarySecret)
+		token, err := s.store.CreateCompactAuthTokenWithSecret(email, 24*time.Hour, domain, storedBinarySecret)
 		if err != nil {
 			return rstTokenMaterial{}, err
 		}
@@ -345,7 +402,7 @@ func renderRSTResponse(user *User, material rstTokenMaterial, domains []string, 
 		compactIndex++
 	}
 	puid := puidFromUUID(userUUID(user.Email))
-	cid := deterministicCID(user.Email)
+	cid := puid
 	return fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Header><psf:pp xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault"><psf:serverVersion>1</psf:serverVersion><psf:PUID>%s</psf:PUID><psf:configVersion>16.000.26889.00</psf:configVersion><psf:uiVersion>3.100.2179.0</psf:uiVersion><psf:mobileConfigVersion>16.000.26208.0</psf:mobileConfigVersion><psf:authstate>0x48803</psf:authstate><psf:reqstatus>0x0</psf:reqstatus><psf:serverInfo Path="Live1" RollingUpgradeState="ExclusiveNew" LocVersion="0" ServerTime="%s">msnpd</psf:serverInfo><psf:cookies/><psf:credProperties><psf:credProperty Name="CID">%s</psf:credProperty><psf:credProperty Name="AuthMembername">%s</psf:credProperty><psf:credProperty Name="Country">US</psf:credProperty><psf:credProperty Name="Language">1033</psf:credProperty></psf:credProperties><psf:response/></psf:pp></S:Header><S:Body><wst:RequestSecurityTokenResponseCollection xmlns:wst="http://schemas.xmlsoap.org/ws/2004/04/trust" xmlns:wsse="http://schemas.xmlsoap.org/ws/2003/06/secext" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wsp="http://schemas.xmlsoap.org/ws/2002/12/policy"><wst:RequestSecurityTokenResponse><wst:TokenType>urn:passport:legacy</wst:TokenType><wsp:AppliesTo xmlns:wsa="http://schemas.xmlsoap.org/ws/2004/03/addressing"><wsa:EndpointReference><wsa:Address>http://Passport.NET/tb</wsa:Address></wsa:EndpointReference></wsp:AppliesTo><wst:LifeTime><wsu:Created>%s</wsu:Created><wsu:Expires>%s</wsu:Expires></wst:LifeTime><wst:RequestedSecurityToken><EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#" Id="BinaryDAToken0" Type="http://www.w3.org/2001/04/xmlenc#Element"><EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"></EncryptionMethod><CipherData><CipherValue>%s</CipherValue></CipherData></EncryptedData></wst:RequestedSecurityToken><wst:RequestedTokenReference><wsse:KeyIdentifier ValueType="urn:passport"></wsse:KeyIdentifier><wsse:Reference URI="#BinaryDAToken0"></wsse:Reference></wst:RequestedTokenReference><wst:RequestedProofToken><wst:BinarySecret>%s</wst:BinarySecret></wst:RequestedProofToken></wst:RequestSecurityTokenResponse>%s</wst:RequestSecurityTokenResponseCollection></S:Body></S:Envelope>`, puid, xmlEscape(created), xmlEscape(cid), xmlEscape(user.Email), xmlEscape(created), xmlEscape(expires), xmlEscape(material.cipherValue), xmlEscape(material.binarySecret), tokenResponses.String())
 }

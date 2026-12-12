@@ -38,9 +38,15 @@ type membershipDomain struct {
 }
 
 type membershipContactXML struct {
-	Name      string `xml:"n,attr"`
-	Lists     int    `xml:"l,attr"`
-	NetworkID string `xml:"t,attr"`
+	Name      string                 `xml:"n,attr"`
+	Lists     int                    `xml:"l,attr"`
+	NetworkID string                 `xml:"t,attr"`
+	Services  []membershipServiceXML `xml:"s"`
+}
+
+type membershipServiceXML struct {
+	Name  string `xml:"n,attr"`
+	Lists int    `xml:"l,attr"`
 }
 
 type membershipOperation struct {
@@ -49,6 +55,7 @@ type membershipOperation struct {
 	telephone bool
 	networkID int
 	circleID  string
+	service   bool
 }
 
 func parseMembershipPayload(payload []byte) ([]membershipOperation, string, error) {
@@ -62,11 +69,19 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 			return nil, "", errors.New("241")
 		}
 		for _, contact := range domain.Contacts {
-			if contact.Name == "" || contact.Lists == 0 {
+			if contact.Name == "" || (contact.Lists == 0 && len(contact.Services) == 0) {
 				return nil, "", errors.New("241")
 			}
 			if contact.Lists&(mlReverse|mlPending) != 0 || contact.Lists&^(mlForward|mlAllow|mlBlock|mlReverse|mlPending) != 0 {
 				return nil, "", errors.New("241")
+			}
+			serviceOnly := len(contact.Services) > 0
+			if serviceOnly {
+				for _, service := range contact.Services {
+					if !validMembershipServiceName(service.Name) || service.Lists == 0 || service.Lists&^(mlForward|mlAllow|mlBlock) != 0 {
+						return nil, "", errors.New("241")
+					}
+				}
 			}
 			networkID, err := strconv.Atoi(contact.NetworkID)
 			if err != nil || !validMSNP13NetworkID(networkID) {
@@ -87,7 +102,7 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 			if !ValidEmail(email) {
 				return nil, "", errors.New("241")
 			}
-			operations = append(operations, membershipOperation{email: email, bits: contact.Lists, networkID: networkID})
+			operations = append(operations, membershipOperation{email: email, bits: contact.Lists, networkID: networkID, service: serviceOnly})
 		}
 	}
 	for _, contact := range document.Telephone.Contacts {
@@ -104,6 +119,15 @@ func parseMembershipPayload(payload []byte) ([]membershipOperation, string, erro
 		operations = append(operations, membershipOperation{email: email, bits: contact.Lists, telephone: true})
 	}
 	return operations, document.Initial, nil
+}
+
+func validMembershipServiceName(name string) bool {
+	switch name {
+	case "IM", "PE", "PD", "PF":
+		return true
+	default:
+		return false
+	}
 }
 
 func validMSNP13NetworkID(networkID int) bool {
@@ -123,6 +147,23 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 			return
 		}
 		n.send(err.Error(), trid)
+		return
+	}
+	if allServiceMembershipOperations(operations) {
+		for _, operation := range operations {
+			if n.user == nil {
+				n.send("241", trid)
+				return
+			}
+			if strings.EqualFold(operation.email, n.user.Email) {
+				continue
+			}
+			if _, err := n.server.store.ContactFlags(n.user.Email, operation.email); err != nil {
+				n.send("241", trid)
+				return
+			}
+		}
+		n.send(command, trid, "OK")
 		return
 	}
 	if hasCircleMembershipOperation(operations) {
@@ -152,6 +193,18 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 		return
 	}
 	n.send(command, trid, "OK")
+}
+
+func allServiceMembershipOperations(operations []membershipOperation) bool {
+	if len(operations) == 0 {
+		return false
+	}
+	for _, operation := range operations {
+		if !operation.service {
+			return false
+		}
+	}
+	return true
 }
 
 func hasCircleMembershipOperation(operations []membershipOperation) bool {

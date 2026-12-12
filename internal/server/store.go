@@ -969,6 +969,14 @@ func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
 }
 
 func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {
+	return s.createAuthTokenWithSecretLength(email, lifetime, domain, binarySecret, authTokenLength)
+}
+
+func (s *Store) CreateCompactAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {
+	return s.createAuthTokenWithSecretLength(email, lifetime, domain, binarySecret, compactAuthTokenLength)
+}
+
+func (s *Store) createAuthTokenWithSecretLength(email string, lifetime time.Duration, domain, binarySecret string, tokenLength int) (string, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
 		return "", err
@@ -976,6 +984,9 @@ func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, 
 	token, err := randomToken()
 	if err != nil {
 		return "", err
+	}
+	if tokenLength < len(token) {
+		token = token[:tokenLength]
 	}
 	_, err = s.db.Exec(
 		`INSERT INTO auth_tokens (token, user_id, expires_at, binary_secret, domain) VALUES (?, ?, ?, NULLIF(?, ''), ?)`,
@@ -2907,6 +2918,17 @@ func (s *Store) LegacySaltProbe(email string) (string, error) {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(NormalizeEmail(email)))
 	return hex.EncodeToString(mac.Sum(nil))[:15], nil
+}
+
+func (s *Store) ServerSettingValue(key string) (string, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM server_settings WHERE key = ?`, key).Scan(&value)
+	return value, err
+}
+
+func (s *Store) SetServerSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO server_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
 }
 
 func (s *Store) serverSetting(key string, randomBytes int) (string, error) {

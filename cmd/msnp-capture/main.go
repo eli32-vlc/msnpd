@@ -73,6 +73,19 @@ func (l *logger) write(direction string, frame capture.Frame, connID uint64, cli
 	return nil
 }
 
+func (l *logger) writeClose(direction string, connID uint64, clientAddr string) error {
+	e := event{
+		Time:       time.Now().UTC().Format(time.RFC3339Nano),
+		ConnID:     connID,
+		ClientAddr: clientAddr,
+		Direction:  direction,
+		Line:       "CLOSE",
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.enc.Encode(e)
+}
+
 func (l *logger) writeRaw(direction, line string, headers map[string]string, payload []byte) error {
 	e := event{
 		Time:          time.Now().UTC().Format(time.RFC3339Nano),
@@ -198,8 +211,8 @@ func relay(dst, src net.Conn, direction string, log *logger, done chan<- struct{
 			}
 		}
 		if readErr != nil {
-			if readErr != io.EOF {
-				return
+			if readErr == io.EOF {
+				_ = log.writeClose(direction, connID, clientAddr)
 			}
 			return
 		}
@@ -339,6 +352,7 @@ func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string,
 	if tlsCert != "" {
 		server.TLSConfig = &tls.Config{
 			MinVersion:   tls.VersionTLS10,
+			MaxVersion:   tls.VersionTLS12,
 			CipherSuites: legacyCompatibleCipherSuites(),
 		}
 	}

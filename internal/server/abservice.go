@@ -20,6 +20,7 @@ import (
 const zeroABID = "00000000-0000-0000-0000-000000000000"
 
 const authTokenLength = authTokenBytes * 2
+const compactAuthTokenLength = 20
 
 type soapRequestInfo struct {
 	action                string

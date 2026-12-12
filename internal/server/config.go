@@ -22,6 +22,7 @@ type Config struct {
 	HTTPAuthPublicURL      string `yaml:"http_auth_public_url,omitempty"`
 	HTTPAuthTLSCert        string `yaml:"http_auth_tls_cert"`
 	HTTPAuthTLSKey         string `yaml:"http_auth_tls_key"`
+	HTTPAuthCRLFile        string `yaml:"http_auth_crl_file,omitempty"`
 	DatabasePath           string `yaml:"database_path"`
 	SignupEnabled          bool   `yaml:"signup_enabled"`
 	MPOPEndpointLimit      int    `yaml:"mpop_endpoint_limit"`
