@@ -199,3 +199,25 @@ func TestBridgeSignoutDoesNotRemoveRemainingLegacyParticipant(t *testing.T) {
 		t.Fatalf("remaining legacy participant received account-wide BYE %q", conn.buf.String())
 	}
 }
+
+func TestBridgedDirectMessageOnlyReachesNamedRecipient(t *testing.T) {
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	bobConn := &memoryConn{}
+	bob := &switchboardSession{conn: newWireConn(bobConn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
+	carolConn := &memoryConn{}
+	carol := &switchboardSession{conn: newWireConn(carolConn), user: &User{Email: "carol@example.com", DisplayName: "Carol"}, chat: c}
+	c.join(bob)
+	c.completeJoin(bob)
+	c.join(carol)
+	c.completeJoin(carol)
+	payload := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nprivate")
+	if status := c.sendOrQueueBridgeMessage("alice@example.com", "bob@example.com", "Alice", payload); status != bridgeSendAccepted {
+		t.Fatalf("bridge message status %v", status)
+	}
+	if !strings.Contains(bobConn.buf.String(), "private") {
+		t.Fatalf("named recipient missing message %q", bobConn.buf.String())
+	}
+	if carolConn.buf.Len() != 0 {
+		t.Fatalf("group participant received direct message %q", carolConn.buf.String())
+	}
+}
