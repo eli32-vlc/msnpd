@@ -4406,6 +4406,16 @@ func TestABFindContactsPagedIssuesCircleTicketForSHA(t *testing.T) {
 			t.Fatalf("ABFindContactsPaged response missing %q:\n%s", want, text)
 		}
 	}
+	meContact := ""
+	for _, contactXML := range strings.Split(text, "<Contact>")[1:] {
+		if strings.Contains(contactXML, "<contactType>Me</contactType>") {
+			meContact = contactXML
+			break
+		}
+	}
+	if meContact == "" || strings.Count(meContact, "<IsPassportNameHidden>") != 1 || strings.Count(meContact, "<IsNotMobileVisible>") != 1 {
+		t.Fatalf("ABFindContactsPaged Me contact has malformed duplicate identity fields:\n%s", text)
+	}
 	filtered := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABFindContactsPaged", contactsToken, `<abView>MessengerClient8</abView><extendedContent>CircleResult</extendedContent>`)
 	defer filtered.Body.Close()
 	filteredData, err := io.ReadAll(filtered.Body)
