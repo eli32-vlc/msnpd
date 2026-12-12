@@ -61,7 +61,14 @@ func (s *Server) allowSignup(ip string, now time.Time) bool {
 	s.signupMu.Lock()
 	defer s.signupMu.Unlock()
 	if len(s.signupAttempts) >= signupAttemptMapLimit {
-		s.signupAttempts = make(map[string]signupAttempt)
+		for address, attempt := range s.signupAttempts {
+			if now.After(attempt.reset) {
+				delete(s.signupAttempts, address)
+			}
+		}
+		if len(s.signupAttempts) >= signupAttemptMapLimit {
+			return false
+		}
 	}
 	attempt := s.signupAttempts[ip]
 	if now.After(attempt.reset) {
