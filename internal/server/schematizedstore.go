@@ -237,6 +237,7 @@ func (s *Server) renderStorageCreateProfile(ns string, user *User, cid string, a
 		if err := s.store.UpdateStorageProfile(user.Email, nil, &personalStatus); err != nil {
 			return "", err
 		}
+		s.syncStorageProfilePresence(user.Email, nil, &personalStatus)
 	} else if _, err := s.store.EnsureStorageProfile(user.Email); err != nil {
 		return "", err
 	}

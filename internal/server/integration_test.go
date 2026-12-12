@@ -4750,6 +4750,41 @@ func TestSchematizedStoreProfileAndUserTiles(t *testing.T) {
 	assertWellFormedXML(t, []byte(versions))
 }
 
+func TestSchematizedStoreCreateProfileSyncsPresence(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	token := storageToken(t, cfg, "alice@example.com", "secret")
+
+	bob := loginMSNPTWN(t, cfg, "MSNP11", "bob@example.com", "secret")
+	defer bob.conn.Close()
+	bob.send("CHG", "4", "NLN", "0")
+	bob.expect("CHG")
+	alice := loginMSNPTWN(t, cfg, "MSNP11", "alice@example.com", "secret")
+	defer alice.conn.Close()
+	alice.send("CHG", "4", "NLN", "0")
+	alice.expect("CHG")
+
+	response := schematizedStoreRequest(t, cfg, "CreateProfile", token, `<profile><ExpressionProfile><PersonalStatus>created roaming status</PersonalStatus></ExpressionProfile></profile>`, "")
+	created := readResponseText(t, response)
+	if !strings.Contains(created, "<CreateProfileResponse") {
+		t.Fatalf("CreateProfile failed %s", created)
+	}
+	ubx := bob.expect("UBX")
+	if !strings.Contains(string(ubx.Payload), "<PSM>created roaming status</PSM>") {
+		t.Fatalf("CreateProfile did not publish roaming status %q", ubx.Payload)
+	}
+}
+
 func TestSchematizedStoreAuthenticationBoundaries(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
