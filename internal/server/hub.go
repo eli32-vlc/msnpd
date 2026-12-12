@@ -1250,7 +1250,7 @@ func (c *chat) leave(ss *switchboardSession) {
 		if participantDialect >= 16 && ss.machineGUID != "" {
 			participant.send("BYE", endpointAddress(ss.user.Email, ss.machineGUID))
 		}
-		if ss.machineGUID == "" || lastPop {
+		if lastPop {
 			participant.send("BYE", ss.user.Email)
 		}
 	}

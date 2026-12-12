@@ -184,3 +184,18 @@ func TestBridgeQueueCapacityIsReported(t *testing.T) {
 		t.Fatalf("queue overflow status %v", status)
 	}
 }
+
+func TestBridgeSignoutDoesNotRemoveRemainingLegacyParticipant(t *testing.T) {
+	h := newHub(nil)
+	server := &Server{hub: h}
+	c := &chat{participants: make(map[*switchboardSession]struct{})}
+	conn := &memoryConn{}
+	legacy := &switchboardSession{server: server, conn: newWireConn(conn), user: &User{Email: "bob@example.com", DisplayName: "Bob"}, chat: c}
+	c.join(legacy)
+	bridge := c.joinBridge(server, &User{Email: "bob@example.com", DisplayName: "Bob"})
+	conn.buf.Reset()
+	c.leave(bridge)
+	if conn.buf.Len() != 0 {
+		t.Fatalf("remaining legacy participant received account-wide BYE %q", conn.buf.String())
+	}
+}
