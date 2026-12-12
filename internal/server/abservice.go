@@ -434,8 +434,18 @@ func userUUID(email string) string {
 	return deterministicUUID("msnpd-user", NormalizeEmail(email))
 }
 
-func groupUUID(ownerEmail string, groupID int) string {
-	return deterministicUUID("msnpd-group", NormalizeEmail(ownerEmail), strconv.Itoa(groupID))
+func groupGUIDs(groups []Group, groupIDs []int) []string {
+	byID := make(map[int]string, len(groups))
+	for _, group := range groups {
+		byID[group.ID] = group.GUID
+	}
+	out := make([]string, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if guid := byID[groupID]; guid != "" {
+			out = append(out, guid)
+		}
+	}
+	return out
 }
 
 func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, error) {
@@ -456,11 +466,15 @@ func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, erro
 	if err != nil {
 		return "", err
 	}
+	allGroups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return "", err
+	}
 	var out strings.Builder
 	writeSOAPHeader(&out, s.cfg.PublicHost)
 	out.WriteString(`<ABFindAllResponse xmlns="http://www.msn.com/webservices/AddressBook"><ABFindAllResult><groups>`)
 	for _, group := range groups {
-		if group.ID == 0 {
+		if group.ID == 0 && !group.Deleted {
 			continue
 		}
 		renderABGroup(&out, user.Email, group)
@@ -471,7 +485,7 @@ func (s *Server) renderABFindAll(user *User, info soapRequestInfo) (string, erro
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, contactGroups)
+		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups))
 	}
 	renderABMeContact(&out, user, scope.watermark)
 	out.WriteString(`</contacts><ab><abId>` + zeroABID + `</abId><abInfo><ownerPuid>0</ownerPuid><OwnerCID>`)
@@ -505,6 +519,10 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 	if err != nil {
 		return "", err
 	}
+	allGroups, err := s.store.Groups(user.Email)
+	if err != nil {
+		return "", err
+	}
 	extendedContent := info.extendedContent
 	includeAll := extendedContent == ""
 	extendedItems := make(map[string]bool)
@@ -525,7 +543,7 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 	if includeGroups {
 		out.WriteString(`<Groups>`)
 		for _, group := range groups {
-			if group.ID == 0 {
+			if group.ID == 0 && !group.Deleted {
 				continue
 			}
 			renderABGroup(&out, user.Email, group)
@@ -538,7 +556,7 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 		if err != nil {
 			return "", err
 		}
-		renderABContact(&out, user.Email, contact, contactGroups)
+		renderABContact(&out, user.Email, contact, groupGUIDs(allGroups, contactGroups))
 	}
 	for _, userCircle := range userCircles {
 		active := userCircle.Membership.State == circleStateAccepted || userCircle.Membership.State == circleStateWaitingResponse
@@ -589,7 +607,7 @@ func (s *Server) renderABFindContactsPaged(user *User, info soapRequestInfo) (st
 
 func renderABGroup(out *strings.Builder, ownerEmail string, group Group) {
 	out.WriteString(`<Group><groupId>`)
-	out.WriteString(groupUUID(ownerEmail, group.ID))
+	out.WriteString(group.GUID)
 	out.WriteString(`</groupId><groupInfo><annotations><Annotation><Name>MSN.IM.Display</Name><Value>1</Value></Annotation></annotations><groupType>c8529ce2-6ead-434d-881f-341e17db3ff8</groupType><name>`)
 	out.WriteString(xmlEscape(group.Name))
 	out.WriteString(`</name><IsNotMobileVisible>false</IsNotMobileVisible><IsPrivate>false</IsPrivate><IsFavorite>false</IsFavorite></groupInfo><propertiesChanged /><fDeleted>`)
@@ -599,7 +617,7 @@ func renderABGroup(out *strings.Builder, ownerEmail string, group Group) {
 	out.WriteString(`</lastChange></Group>`)
 }
 
-func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []int) {
+func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, contactGroups []string) {
 	displayName := contact.DisplayName
 	if displayName == "" {
 		displayName = contact.Email
@@ -626,9 +644,9 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	out.WriteString(`</displayName><puid>0</puid>`)
 	if len(contactGroups) > 0 {
 		out.WriteString(`<groupIds>`)
-		for _, groupID := range contactGroups {
+		for _, guid := range contactGroups {
 			out.WriteString(`<guid>`)
-			out.WriteString(groupUUID(ownerEmail, groupID))
+			out.WriteString(guid)
 			out.WriteString(`</guid>`)
 		}
 		out.WriteString(`</groupIds>`)

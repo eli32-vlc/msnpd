@@ -504,3 +504,43 @@ func TestCombinedContactsOmitsEmptyTombstones(t *testing.T) {
 		t.Fatalf("reverse-only contact missing or incorrectly revived: %#v", contacts)
 	}
 }
+
+func TestGroupIDsReuseLegacySlotsWithoutReusingGUIDs(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := store.AddGroup("alice@example.com", "First")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID != 1 {
+		t.Fatalf("first group ID %d", first.ID)
+	}
+	if _, err := store.RemoveGroup("alice@example.com", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := store.AddGroup("alice@example.com", "Second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("replacement group reused numeric ID %d, want %d", second.ID, first.ID)
+	}
+	if second.GUID == "" || second.GUID == first.GUID {
+		t.Fatalf("replacement group did not receive a distinct GUID: first %q second %q", first.GUID, second.GUID)
+	}
+	changed, err := store.GroupsChangedSince("alice@example.com", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tombstone *Group
+	for i := range changed {
+		if changed[i].GUID == first.GUID {
+			tombstone = &changed[i]
+		}
+	}
+	if tombstone == nil || !tombstone.Deleted {
+		t.Fatalf("deleted group tombstone missing after numeric ID reuse: %#v", changed)
+	}
+}

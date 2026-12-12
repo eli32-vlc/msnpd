@@ -166,6 +166,7 @@ func (s *Store) addressBookMaxSyncTime() (int64, error) {
 		UNION ALL SELECT allow_changed_at FROM contacts
 		UNION ALL SELECT block_changed_at FROM contacts
 		UNION ALL SELECT updated_at FROM user_groups
+		UNION ALL SELECT updated_at FROM user_group_tombstones
 		UNION ALL SELECT updated_at FROM circle_memberships
 	)`).Scan(&maxSync)
 	return maxSync, err
@@ -256,11 +257,20 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS user_groups (
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			group_id INTEGER NOT NULL,
+			guid TEXT NOT NULL DEFAULT '',
 			name TEXT NOT NULL,
 			sort_order INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			deleted INTEGER NOT NULL DEFAULT 0,
 			PRIMARY KEY (user_id, group_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS user_group_tombstones (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			guid TEXT NOT NULL,
+			name TEXT NOT NULL,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (user_id, guid)
 		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
@@ -422,6 +432,7 @@ func (s *Store) ensureAddressBookDeltaSchema() error {
 		{"contacts", "forward_changed_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"contacts", "allow_changed_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"contacts", "block_changed_at", "INTEGER NOT NULL DEFAULT 0"},
+		{"user_groups", "guid", "TEXT NOT NULL DEFAULT ''"},
 		{"user_groups", "updated_at", "INTEGER NOT NULL DEFAULT 0"},
 		{"user_groups", "deleted", "INTEGER NOT NULL DEFAULT 0"},
 	}
@@ -452,7 +463,43 @@ func (s *Store) ensureAddressBookDeltaSchema() error {
 	if _, err := s.db.Exec(`UPDATE circle_memberships SET updated_at = updated_at * 1000 WHERE updated_at > 0 AND updated_at < 100000000000`); err != nil {
 		return err
 	}
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES ('ab_delta_epoch', ?)`, strconv.FormatInt(now, 10))
+	type groupGUIDBackfill struct {
+		ownerEmail string
+		groupID    int
+	}
+	guidRows, err := s.db.Query(`SELECT u.email, g.group_id FROM user_groups g JOIN users u ON u.id = g.user_id WHERE g.guid = ''`)
+	if err != nil {
+		return err
+	}
+	var guidBackfills []groupGUIDBackfill
+	for guidRows.Next() {
+		var backfill groupGUIDBackfill
+		if err := guidRows.Scan(&backfill.ownerEmail, &backfill.groupID); err != nil {
+			guidRows.Close()
+			return err
+		}
+		guidBackfills = append(guidBackfills, backfill)
+	}
+	if err := guidRows.Err(); err != nil {
+		guidRows.Close()
+		return err
+	}
+	guidRows.Close()
+	for _, backfill := range guidBackfills {
+		if _, err := s.db.Exec(`UPDATE user_groups SET guid = ? WHERE user_id IN (SELECT id FROM users WHERE email = ?) AND group_id = ?`, deterministicUUID("msnpd-group", NormalizeEmail(backfill.ownerEmail), strconv.Itoa(backfill.groupID)), NormalizeEmail(backfill.ownerEmail), backfill.groupID); err != nil {
+			return err
+		}
+	}
+	if _, err := s.db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS user_groups_guid ON user_groups(guid)`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) SELECT user_id, guid, name, sort_order, updated_at FROM user_groups WHERE deleted = 1`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`DELETE FROM user_groups WHERE deleted = 1`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO server_settings (key, value) VALUES ('ab_delta_epoch', ?)`, strconv.FormatInt(now, 10))
 	return err
 }
 
@@ -552,7 +599,7 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order, updated_at) VALUES (?, 0, 'Other Contacts', 0, ?)`, id, s.nextSyncTime()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, 0, ?, 'Other Contacts', 0, ?)`, id, randomUUID(), s.nextSyncTime()); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -1143,6 +1190,7 @@ type GroupRemoval struct {
 
 type Group struct {
 	ID        int
+	GUID      string
 	Name      string
 	Order     int
 	UpdatedAt int64
@@ -1180,7 +1228,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT group_id, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND deleted = 0 ORDER BY group_id`, owner.ID)
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND deleted = 0 ORDER BY group_id`, owner.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -1188,7 +1236,7 @@ func (s *Store) Groups(ownerEmail string) ([]Group, error) {
 	var groups []Group
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)
@@ -1224,12 +1272,37 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, err
 	}
-	var id int
-	if err := tx.QueryRow(`SELECT COALESCE(MAX(group_id), 0) + 1 FROM user_groups WHERE user_id = ?`, owner.ID).Scan(&id); err != nil {
+	used := make(map[int]bool)
+	rows, err := tx.Query(`SELECT group_id FROM user_groups WHERE user_id = ?`, owner.ID)
+	if err != nil {
 		return nil, 0, err
 	}
+	for rows.Next() {
+		var groupID int
+		if err := rows.Scan(&groupID); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		used[groupID] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, err
+	}
+	rows.Close()
+	id := 0
+	for candidate := 1; candidate <= 29; candidate++ {
+		if !used[candidate] {
+			id = candidate
+			break
+		}
+	}
+	if id == 0 {
+		return nil, 0, ErrGroupLimit
+	}
 	now := s.nextSyncTime()
-	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, name, sort_order, updated_at) VALUES (?, ?, ?, 0, ?)`, owner.ID, id, name, now); err != nil {
+	guid := randomUUID()
+	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, 0, ?)`, owner.ID, id, guid, name, now); err != nil {
 		return nil, 0, err
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
@@ -1239,7 +1312,7 @@ func (s *Store) AddGroup(ownerEmail, name string) (*Group, int, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err
 	}
-	return &Group{ID: id, Name: name, UpdatedAt: now}, revision, nil
+	return &Group{ID: id, GUID: guid, Name: name, UpdatedAt: now}, revision, nil
 }
 
 func (s *Store) RenameGroup(ownerEmail string, groupID int, name string) (int, error) {
@@ -1292,18 +1365,20 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 	if groupID == 0 {
 		return nil, ErrCannotRemoveOtherGroup
 	}
-	exists, err := s.groupExists(owner.ID, groupID)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		return nil, ErrGroupNotFound
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	var groupGUID, groupName string
+	var groupOrder int
+	err = tx.QueryRow(`SELECT guid, name, sort_order FROM user_groups WHERE user_id = ? AND group_id = ? AND deleted = 0`, owner.ID, groupID).Scan(&groupGUID, &groupName, &groupOrder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrGroupNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
 	rows, err := tx.Query(`SELECT contact_email FROM contact_group_memberships WHERE user_id = ? AND group_id = ?`, owner.ID, groupID)
 	if err != nil {
 		return nil, err
@@ -1332,7 +1407,10 @@ func (s *Store) RemoveGroup(ownerEmail string, groupID int) (*GroupRemoval, erro
 			return nil, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE user_groups SET deleted = 1, updated_at = ? WHERE user_id = ? AND group_id = ?`, now, owner.ID, groupID); err != nil {
+	if _, err := tx.Exec(`INSERT INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)`, owner.ID, groupGUID, groupName, groupOrder, now); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id = ?`, owner.ID, groupID); err != nil {
 		return nil, err
 	}
 	revision, err := s.bumpRevision(tx, owner.ID)
@@ -1792,7 +1870,10 @@ func (s *Store) GroupsChangedSince(ownerEmail string, since int64) ([]Group, err
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT group_id, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND updated_at > ? ORDER BY group_id`, owner.ID, since)
+	rows, err := s.db.Query(`SELECT group_id, guid, name, sort_order, updated_at, deleted FROM user_groups WHERE user_id = ? AND updated_at > ?
+		UNION ALL
+		SELECT 0, guid, name, sort_order, updated_at, 1 FROM user_group_tombstones WHERE user_id = ? AND updated_at > ?
+		ORDER BY updated_at, guid`, owner.ID, since, owner.ID, since)
 	if err != nil {
 		return nil, err
 	}
@@ -1800,7 +1881,7 @@ func (s *Store) GroupsChangedSince(ownerEmail string, since int64) ([]Group, err
 	var groups []Group
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
+		if err := rows.Scan(&group.ID, &group.GUID, &group.Name, &group.Order, &group.UpdatedAt, &group.Deleted); err != nil {
 			return nil, err
 		}
 		groups = append(groups, group)

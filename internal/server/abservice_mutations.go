@@ -62,7 +62,7 @@ func (s *Server) groupIDForUUID(user *User, uuidValue string) (int, error) {
 		if group.ID == 0 {
 			continue
 		}
-		if strings.EqualFold(groupUUID(user.Email, group.ID), uuidValue) {
+		if strings.EqualFold(group.GUID, uuidValue) {
 			return group.ID, nil
 		}
 	}
@@ -324,7 +324,7 @@ func (s *Server) handleABGroupAdd(user *User, info soapRequestInfo) (string, err
 	if err != nil {
 		return "", err
 	}
-	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupAdd", `<guid>`+groupUUID(user.Email, group.ID)+`</guid>`), nil
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABGroupAdd", `<guid>`+group.GUID+`</guid>`), nil
 }
 
 func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, error) {

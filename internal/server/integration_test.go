@@ -3180,7 +3180,7 @@ func TestABFindAllReturnsContactsGroupsAndMe(t *testing.T) {
 		"ABFindAllResponse",
 		"<name>Friends</name>",
 		"<contactId>" + userUUID("bob@example.com") + "</contactId>",
-		"<guid>" + groupUUID("alice@example.com", group.ID) + "</guid>",
+		"<guid>" + group.GUID + "</guid>",
 		"<contactType>Me</contactType>",
 		"<ownerEmail>alice@example.com</ownerEmail>",
 		"<Name>MSN.IM.BLP</Name><Value>1</Value>",
@@ -3460,7 +3460,7 @@ func TestAddressBookDeltaSync(t *testing.T) {
 	if !strings.Contains(changed, "<contactId>"+userUUID("carol@example.com")+"</contactId>") || strings.Contains(changed, "<contactId>"+userUUID("bob@example.com")+"</contactId>") {
 		t.Fatalf("delta did not select only the changed contact:\n%s", changed)
 	}
-	groupIndex := strings.Index(changed, "<groupId>"+groupUUID("alice@example.com", group.ID)+"</groupId>")
+	groupIndex := strings.Index(changed, "<groupId>"+group.GUID+"</groupId>")
 	deletedIndex := strings.Index(changed, "<fDeleted>true</fDeleted>")
 	if groupIndex < 0 || deletedIndex < groupIndex {
 		t.Fatalf("delta did not return deleted group tombstone:\n%s", changed)
@@ -3643,7 +3643,7 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 	if addedGroup.ID == 0 {
 		t.Fatalf("added group missing: %#v", groups)
 	}
-	groupGUID := groupUUID("alice@example.com", addedGroup.ID)
+	groupGUID := addedGroup.GUID
 	if addGroup.StatusCode != http.StatusOK || !strings.Contains(string(addGroupBody), "<guid>"+groupGUID+"</guid>") {
 		t.Fatalf("ABGroupAdd status %d response %s", addGroup.StatusCode, addGroupBody)
 	}
