@@ -6317,8 +6317,14 @@ func TestMSNP21SwitchboardInterop(t *testing.T) {
 	bob.sendPayload("UUN", []string{"8", "alice@example.com", "10"}, turnPayload)
 	bob.expect("UUN")
 	turnSignal := alice.expect("SDG")
-	if !strings.Contains(string(turnSignal.Payload), "Message-Type: Signal/P2P") || !bytes.HasSuffix(turnSignal.Payload, turnPayload) {
+	if !strings.Contains(string(turnSignal.Payload), "Message-Type: Signal/Turn") || !bytes.HasSuffix(turnSignal.Payload, turnPayload) {
 		t.Fatalf("legacy TURN setup did not bridge %q", turnSignal.Payload)
+	}
+	reverseTurnSDG := []byte("Routing: 1.0\r\nTo: 1:bob@example.com\r\nFrom: 1:alice@example.com;epid=" + aliceEndpoint + "\r\nService-Channel: PE\r\nOptions: 0\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Signal/Turn\r\nContent-Length: " + fmt.Sprint(len(turnPayload)) + "\r\n\r\n" + string(turnPayload))
+	alice.sendPayload("SDG", []string{"65"}, reverseTurnSDG)
+	reverseTurnUBN := bob.expect("UBN")
+	if len(reverseTurnUBN.Args) != 2 || reverseTurnUBN.Args[1] != "10" || string(reverseTurnUBN.Payload) != string(turnPayload) {
+		t.Fatalf("MSNP21 TURN setup did not bridge %#v %q", reverseTurnUBN.Args, reverseTurnUBN.Payload)
 	}
 
 	bobSB.send("OUT")

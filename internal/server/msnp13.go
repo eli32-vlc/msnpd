@@ -524,10 +524,18 @@ func (n *notificationSession) handleUUN(trid, target, notificationType string, p
 		if session.dialect >= 21 {
 			messageType := ""
 			switch typeNumber {
-			case 3, 10:
+			case 3:
 				messageType = "Signal/P2P"
+			case 5:
+				messageType = "Signal/CloseIMWindow"
 			case 6:
 				messageType = "Signal/ForceAbchSync"
+			case 10:
+				messageType = "Signal/Turn"
+			case 11:
+				messageType = "Signal/AudioMeta"
+			case 12:
+				messageType = "Signal/AudioTunnel"
 			default:
 				continue
 			}

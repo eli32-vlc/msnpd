@@ -309,13 +309,22 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 		return bridgeSendUnavailable
 	}
 	signalNotificationType := ""
-	if strings.EqualFold(inner["message-type"], "Signal/P2P") {
+	switch {
+	case strings.EqualFold(inner["message-type"], "Signal/P2P"):
 		signalNotificationType = "3"
-	} else if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") {
+	case strings.EqualFold(inner["message-type"], "Signal/CloseIMWindow"):
+		signalNotificationType = "5"
+	case strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync"):
 		if !strings.EqualFold(recipient.Email, n.user.Email) {
 			return bridgeSendUnavailable
 		}
 		signalNotificationType = "6"
+	case strings.EqualFold(inner["message-type"], "Signal/Turn"):
+		signalNotificationType = "10"
+	case strings.EqualFold(inner["message-type"], "Signal/AudioMeta"):
+		signalNotificationType = "11"
+	case strings.EqualFold(inner["message-type"], "Signal/AudioTunnel"):
+		signalNotificationType = "12"
 	}
 	if signalNotificationType != "" {
 		delivered := false
