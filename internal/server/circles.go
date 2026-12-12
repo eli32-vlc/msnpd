@@ -438,7 +438,7 @@ func (s *Server) handleBreakConnection(user *User, info soapRequestInfo) (string
 		if !validSOAPABID(info) || !deleteContact {
 			return "", errors.New("invalid break connection")
 		}
-		email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+		email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), false)
 		if err != nil {
 			return "", err
 		}
@@ -496,7 +496,7 @@ func (s *Server) handleManageWLConnection(user *User, info soapRequestInfo) (str
 	circleSelfMode := strings.EqualFold(info.abID, zeroABID) || info.abID == ""
 	if relationshipType != "5" {
 		if circleSelfMode && relationshipType == "1" {
-			email, err := s.contactEmailForUUID(user, contactID, true)
+			email, err := s.contactEmailForUUID(user, contactID, false)
 			if err != nil {
 				return "", err
 			}

@@ -53,6 +53,8 @@ type Contact struct {
 	Reverse          bool
 	ReverseHidden    bool
 	Pending          bool
+	Deleted          bool
+	Owned            bool
 	UpdatedAt        int64
 	ForwardChangedAt int64
 	AllowChangedAt   int64
@@ -273,6 +275,7 @@ func (s *Store) migrate() error {
 			forward INTEGER NOT NULL DEFAULT 0,
 			allow INTEGER NOT NULL DEFAULT 0,
 			block INTEGER NOT NULL DEFAULT 0,
+			deleted INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			forward_changed_at INTEGER NOT NULL DEFAULT 0,
 			allow_changed_at INTEGER NOT NULL DEFAULT 0,
@@ -432,6 +435,9 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureUserTileDynamicSchema(); err != nil {
+		return err
+	}
+	if err := s.ensureContactDeletedSchema(); err != nil {
 		return err
 	}
 	if err := s.ensureUserGroupFavoriteSchema(); err != nil {
@@ -1255,6 +1261,10 @@ func (s *Store) AddContactToGroup(ownerEmail, targetEmail, displayName string, g
 	return s.addContact(ownerEmail, "FL", targetEmail, displayName, &groupID)
 }
 
+func (s *Store) CreateContactResource(ownerEmail, targetEmail, displayName string) (*ContactMutation, error) {
+	return s.addContact(ownerEmail, "RESOURCE", targetEmail, displayName, nil)
+}
+
 func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, groupID *int) (*ContactMutation, error) {
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
@@ -1298,13 +1308,13 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		}
 	}
 
-	var forwardInt, allowInt, blockInt int
+	var forwardInt, allowInt, blockInt, deletedInt int
 	var existingDisplayName string
 	var updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt int64
 	err = tx.QueryRow(
-		`SELECT forward, allow, block, display_name, updated_at, forward_changed_at, allow_changed_at, block_changed_at FROM contacts WHERE user_id = ? AND contact_email = ?`,
+		`SELECT forward, allow, block, deleted, display_name, updated_at, forward_changed_at, allow_changed_at, block_changed_at FROM contacts WHERE user_id = ? AND contact_email = ?`,
 		owner.ID, targetEmail,
-	).Scan(&forwardInt, &allowInt, &blockInt, &existingDisplayName, &updatedAt, &forwardChangedAt, &allowChangedAt, &blockChangedAt)
+	).Scan(&forwardInt, &allowInt, &blockInt, &deletedInt, &existingDisplayName, &updatedAt, &forwardChangedAt, &allowChangedAt, &blockChangedAt)
 	existing := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
@@ -1320,6 +1330,10 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 			return nil, ErrContactExists
 		}
 		forward = true
+	case "RESOURCE":
+		if existing && deletedInt == 0 {
+			return nil, ErrContactExists
+		}
 	case "AL":
 		if allow {
 			return nil, ErrContactExists
@@ -1340,12 +1354,19 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 		return nil, errors.New("unsupported list")
 	}
 
-	if existing && upperList != "FL" {
+	if existing && upperList != "FL" && upperList != "RESOURCE" {
 		displayName = existingDisplayName
 	}
 	now := s.nextSyncTime()
-	if upperList == "FL" || (groupID != nil && *groupID != 0) {
+	if upperList == "FL" || upperList == "RESOURCE" || (groupID != nil && *groupID != 0) {
 		updatedAt = now
+	}
+	deleted := deletedInt != 0
+	if !existing {
+		deleted = upperList == "AL" || upperList == "BL"
+	}
+	if upperList == "FL" || upperList == "RESOURCE" {
+		deleted = false
 	}
 	switch upperList {
 	case "FL":
@@ -1357,13 +1378,13 @@ func (s *Store) addContact(ownerEmail, list, targetEmail, displayName string, gr
 	}
 	if !existing {
 		_, err = tx.Exec(
-			`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block, updated_at, forward_changed_at, allow_changed_at, block_changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt,
+			`INSERT INTO contacts (user_id, contact_email, display_name, forward, allow, block, deleted, updated_at, forward_changed_at, allow_changed_at, block_changed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			owner.ID, targetEmail, displayName, boolInt(forward), boolInt(allow), boolInt(block), boolInt(deleted), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt,
 		)
 	} else {
 		_, err = tx.Exec(
-			`UPDATE contacts SET display_name = ?, forward = ?, allow = ?, block = ?, updated_at = ?, forward_changed_at = ?, allow_changed_at = ?, block_changed_at = ? WHERE user_id = ? AND contact_email = ?`,
-			displayName, boolInt(forward), boolInt(allow), boolInt(block), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt, owner.ID, targetEmail,
+			`UPDATE contacts SET display_name = ?, forward = ?, allow = ?, block = ?, deleted = ?, updated_at = ?, forward_changed_at = ?, allow_changed_at = ?, block_changed_at = ? WHERE user_id = ? AND contact_email = ?`,
+			displayName, boolInt(forward), boolInt(allow), boolInt(block), boolInt(deleted), updatedAt, forwardChangedAt, allowChangedAt, blockChangedAt, owner.ID, targetEmail,
 		)
 	}
 	if err != nil {
@@ -1472,12 +1493,6 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 				pendingReverse = affected != 0
 			}
 		}
-		if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`DELETE FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
-			return nil, err
-		}
 	}
 	mutation, err := s.bumpContactRevisions(tx, owner, target, upperList, upperList == "FL")
 	if err != nil {
@@ -1488,6 +1503,45 @@ func (s *Store) RemoveContact(ownerEmail, list, targetEmail string) (*ContactMut
 		return nil, err
 	}
 	return mutation, nil
+}
+
+func (s *Store) DeleteContactResource(ownerEmail, targetEmail string) (int, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return 0, err
+	}
+	targetEmail = NormalizeEmail(targetEmail)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	now := s.nextSyncTime()
+	res, err := tx.Exec(`UPDATE contacts SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`, now, owner.ID, targetEmail)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrContactMissing
+	}
+	if _, err := tx.Exec(`DELETE FROM contact_group_memberships WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM contact_profile_fragments WHERE user_id = ? AND contact_email = ?`, owner.ID, targetEmail); err != nil {
+		return 0, err
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return revision, nil
 }
 
 func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string, reverseChanged bool) (*ContactMutation, error) {
@@ -1520,18 +1574,20 @@ func boolInt(v bool) int {
 	return 0
 }
 
-const contactColumns = `contact_email, display_name, forward, allow, block, updated_at, forward_changed_at, allow_changed_at, block_changed_at`
+const contactColumns = `contact_email, display_name, forward, allow, block, deleted, updated_at, forward_changed_at, allow_changed_at, block_changed_at`
 
 func scanContact(row interface{ Scan(...any) error }) (Contact, error) {
 	var c Contact
-	var forward, allow, block int
-	if err := row.Scan(&c.Email, &c.DisplayName, &forward, &allow, &block, &c.UpdatedAt, &c.ForwardChangedAt, &c.AllowChangedAt, &c.BlockChangedAt); err != nil {
+	var forward, allow, block, deleted int
+	if err := row.Scan(&c.Email, &c.DisplayName, &forward, &allow, &block, &deleted, &c.UpdatedAt, &c.ForwardChangedAt, &c.AllowChangedAt, &c.BlockChangedAt); err != nil {
 		return c, err
 	}
 	c.Email = NormalizeEmail(c.Email)
 	c.Forward = forward != 0
 	c.Allow = allow != 0
 	c.Block = block != 0
+	c.Deleted = deleted != 0
+	c.Owned = true
 	return c, nil
 }
 
@@ -1654,6 +1710,39 @@ type Group struct {
 	UpdatedAt  int64
 	Deleted    bool
 	IsFavorite bool
+}
+
+func (s *Store) ensureContactDeletedSchema() error {
+	rows, err := s.db.Query(`PRAGMA table_info(contacts)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	hasDeleted := false
+	for rows.Next() {
+		var cid int
+		var name, columnType string
+		var notNull int
+		var defaultValue any
+		var primaryKey int
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return err
+		}
+		if name == "deleted" {
+			hasDeleted = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if hasDeleted {
+		return nil
+	}
+	if _, err := s.db.Exec(`ALTER TABLE contacts ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE contacts SET deleted = 1 WHERE forward = 0`)
+	return err
 }
 
 func (s *Store) ensureUserGroupFavoriteSchema() error {
@@ -2385,7 +2474,10 @@ func (s *Store) CombinedContacts(ownerEmail string) ([]Contact, error) {
 	for _, email := range emails {
 		contact := combined[email]
 		visibleReverse := contact.Reverse && !contact.ReverseHidden
-		if !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
+		if (!contact.Owned || contact.Deleted) && !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
+			continue
+		}
+		if contact.Owned && contact.Deleted && !contact.Forward && !contact.Allow && !contact.Block && !visibleReverse && !contact.Pending {
 			continue
 		}
 		contacts = append(contacts, contact)
@@ -2544,7 +2636,7 @@ func upsertPendingMembershipTx(tx *sql.Tx, pendingOwner *User, contactEmail stri
 
 func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 	rows, err := s.db.Query(
-		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at, c.forward_changed_at, c.allow_changed_at, c.block_changed_at
+		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.deleted, c.updated_at, c.forward_changed_at, c.allow_changed_at, c.block_changed_at
 		 FROM contacts c JOIN users u ON u.id = c.user_id
 		 WHERE c.contact_email = ? AND c.forward = 1 ORDER BY u.email`,
 		NormalizeEmail(ownerEmail),
@@ -2566,12 +2658,25 @@ func (s *Store) reverseContacts(ownerEmail string) ([]Contact, error) {
 }
 
 func (s *Store) AddressBookContacts(ownerEmail string, since int64, delta bool) ([]Contact, error) {
-	if !delta {
-		return s.Contacts(ownerEmail, "FL")
-	}
 	owner, err := s.GetUser(ownerEmail)
 	if err != nil {
 		return nil, err
+	}
+	if !delta {
+		rows, err := s.db.Query(`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? AND deleted = 0 ORDER BY contact_email`, owner.ID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var contacts []Contact
+		for rows.Next() {
+			contact, err := scanContact(rows)
+			if err != nil {
+				return nil, err
+			}
+			contacts = append(contacts, contact)
+		}
+		return contacts, rows.Err()
 	}
 	rows, err := s.db.Query(`SELECT `+contactColumns+` FROM contacts WHERE user_id = ? AND updated_at > ? ORDER BY contact_email`, owner.ID, since)
 	if err != nil {
@@ -2636,7 +2741,7 @@ func (s *Store) OwnMembershipChanges(ownerEmail string, since int64) ([]Contact,
 
 func (s *Store) ReverseMembershipChanges(ownerEmail string, since int64) ([]Contact, error) {
 	rows, err := s.db.Query(
-		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.updated_at,
+		`SELECT u.email, u.display_name, c.forward, c.allow, c.block, c.deleted, c.updated_at,
 			CASE WHEN p.deleted = 2 AND p.updated_at > c.forward_changed_at THEN p.updated_at ELSE c.forward_changed_at END,
 			c.allow_changed_at, c.block_changed_at
 		 FROM contacts c

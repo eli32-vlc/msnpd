@@ -1482,6 +1482,14 @@ func (n *notificationSession) handleRemove(trid, list, targetEmail string, group
 		}
 		return
 	}
+	if list == "FL" && groupID < 0 {
+		if deleteRevision, deleteErr := n.server.store.DeleteContactResource(n.user.Email, targetEmail); deleteErr == nil {
+			mutation.Revision = deleteRevision
+		} else if !errors.Is(deleteErr, ErrContactMissing) {
+			n.send("205", trid)
+			return
+		}
+	}
 	n.user.Revision = mutation.Revision
 	response := []string{trid, list}
 	if n.dialect < 10 {

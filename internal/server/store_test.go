@@ -472,7 +472,7 @@ func TestStoreCircleInvitations(t *testing.T) {
 	}
 }
 
-func TestCombinedContactsOmitsEmptyTombstones(t *testing.T) {
+func TestCombinedContactsDistinguishesConnectionRemovalFromResourceDeletion(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
 		t.Fatal(err)
@@ -490,8 +490,18 @@ func TestCombinedContactsOmitsEmptyTombstones(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(contacts) != 1 || contacts[0].Forward || contacts[0].Deleted {
+		t.Fatalf("connection removal did not keep an active independent contact: %#v", contacts)
+	}
+	if _, err := store.DeleteContactResource("alice@example.com", "bob@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	contacts, err = store.CombinedContacts("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(contacts) != 0 {
-		t.Fatalf("empty contact tombstone appeared in combined contacts: %#v", contacts)
+		t.Fatalf("deleted empty contact resource appeared in combined contacts: %#v", contacts)
 	}
 	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
 		t.Fatal(err)

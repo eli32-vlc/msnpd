@@ -27,6 +27,8 @@ type Server struct {
 	circleKeyMu sync.Mutex
 	circleKey   *rsa.PrivateKey
 
+	multipartyMigrationMu sync.Mutex
+
 	oimChallengeMu sync.Mutex
 	oimChallenges  map[string]oimLockKeyChallenge
 

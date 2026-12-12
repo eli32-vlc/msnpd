@@ -828,7 +828,7 @@ func renderABContact(out *strings.Builder, ownerEmail string, contact Contact, c
 	writeContactProfileFragment(out, fragments, "IsNotMobileVisible", `<IsNotMobileVisible>false</IsNotMobileVisible>`)
 	writeContactProfileFragment(out, fragments, "FileAs", "")
 	out.WriteString(`</contactInfo><propertiesChanged /><fDeleted>`)
-	out.WriteString(strconv.FormatBool(!contact.Forward))
+	out.WriteString(strconv.FormatBool(contact.Deleted))
 	out.WriteString(`</fDeleted><lastChange>`)
 	out.WriteString(soapTimeFromMilli(contact.UpdatedAt))
 	out.WriteString(`</lastChange></Contact>`)

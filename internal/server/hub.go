@@ -40,7 +40,7 @@ type chatToken struct {
 
 type chat struct {
 	id           uint64
-	multipartyID string
+	multipartyID atomic.Pointer[string]
 
 	bridgeMu         sync.Mutex
 	mu               sync.Mutex
@@ -52,6 +52,18 @@ type chat struct {
 	bridgeMessages   []bridgeQueuedMessage
 	joinedRealUsers  map[string]time.Time
 	invitedRealUsers map[string]time.Time
+}
+
+func (c *chat) multipartyGroupID() string {
+	groupID := c.multipartyID.Load()
+	if groupID == nil {
+		return ""
+	}
+	return *groupID
+}
+
+func (c *chat) setMultipartyGroupID(groupID string) bool {
+	return c.multipartyID.CompareAndSwap(nil, &groupID)
 }
 
 func newHub(store *Store) *hub {
@@ -989,7 +1001,7 @@ func (h *hub) findMultipartyBridgeChat(groupID string) *chat {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for _, c := range h.chats {
-		if c.multipartyID == groupID {
+		if c.multipartyGroupID() == groupID {
 			return c
 		}
 	}
@@ -1000,12 +1012,13 @@ func (h *hub) ensureMultipartyBridgeChat(groupID string) *chat {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, c := range h.chats {
-		if c.multipartyID == groupID {
+		if c.multipartyGroupID() == groupID {
 			return c
 		}
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, multipartyID: groupID, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c.setMultipartyGroupID(groupID)
 	h.chats[id] = c
 	return c
 }
@@ -1280,8 +1293,8 @@ func (c *chat) completeJoin(ss *switchboardSession) {
 		c.broadcastBridgeMessage(message.senderEmail, message.recipientEmail, message.displayName, message.payload)
 	}
 	c.bridgeMu.Unlock()
-	if c.multipartyID != "" && !ss.bridge {
-		ss.server.completeMultipartyLegacyJoin(c.multipartyID, ss.user.Email)
+	if c.multipartyGroupID() != "" && !ss.bridge {
+		ss.server.completeMultipartyLegacyJoin(c.multipartyGroupID(), ss.user.Email)
 	}
 }
 
@@ -1361,8 +1374,8 @@ func (c *chat) leave(ss *switchboardSession) {
 			participant.send("BYE", ss.user.Email)
 		}
 	}
-	if c.multipartyID != "" && !ss.bridge && lastRealPop {
-		ss.server.leaveMultipartyLegacyMember(c.multipartyID, ss.user.Email)
+	if c.multipartyGroupID() != "" && !ss.bridge && lastRealPop {
+		ss.server.leaveMultipartyLegacyMember(c.multipartyGroupID(), ss.user.Email)
 	}
 }
 
@@ -1408,6 +1421,24 @@ func (h *hub) expireSwitchboardState(now time.Time) {
 			}
 		}
 	}
+}
+
+func (c *chat) distinctUserEmails() (emails []string, hasBridge bool) {
+	seen := make(map[string]bool)
+	c.mu.Lock()
+	for participant := range c.participants {
+		email := NormalizeEmail(participant.user.Email)
+		if participant.bridge {
+			hasBridge = true
+		}
+		if !seen[email] {
+			seen[email] = true
+			emails = append(emails, email)
+		}
+	}
+	c.mu.Unlock()
+	sort.Strings(emails)
+	return emails, hasBridge
 }
 
 func (c *chat) roster(except *switchboardSession) []*switchboardSession {

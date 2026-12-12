@@ -332,6 +332,53 @@ func (n *notificationSession) sendMultipartyRoster(groupID string, snapshot mult
 	n.sendPayload("NFY", []string{"PUT"}, msnp21CircleNFYPayload(to, multipartyAddress(groupID), "/circle", "Partial", "application/circles+xml", []byte(multipartyRosterListXML(users))))
 }
 
+func (s *Server) migrateLegacyChatToMultiparty(c *chat, actorEmail, inviteeEmail string) string {
+	if groupID := c.multipartyGroupID(); groupID != "" {
+		return groupID
+	}
+	existing, hasBridge := c.distinctUserEmails()
+	if !hasBridge {
+		return ""
+	}
+	prospective := make(map[string]bool, len(existing)+1)
+	for _, email := range existing {
+		prospective[email] = true
+	}
+	prospective[NormalizeEmail(inviteeEmail)] = true
+	if len(prospective) < 3 {
+		return ""
+	}
+
+	s.multipartyMigrationMu.Lock()
+	defer s.multipartyMigrationMu.Unlock()
+	if groupID := c.multipartyGroupID(); groupID != "" {
+		return groupID
+	}
+	groupID := ""
+	for i := 0; i < 8; i++ {
+		candidate := randomUUID()
+		created, limited := s.hub.createMultiparty(candidate, actorEmail)
+		if created {
+			groupID = candidate
+			break
+		}
+		if limited {
+			return ""
+		}
+	}
+	if groupID == "" || !c.setMultipartyGroupID(groupID) {
+		return c.multipartyGroupID()
+	}
+	for _, email := range existing {
+		s.hub.joinMultipartyLegacyMember(groupID, email)
+	}
+	for _, email := range existing {
+		s.ensureMultipartyBridgeRepresentation(groupID, email)
+		s.hub.bootstrapMultipartyEndpoints(groupID, email, nil)
+	}
+	return groupID
+}
+
 func (s *Server) ensureMultipartyBridgeRepresentation(groupID, email string) {
 	email = NormalizeEmail(email)
 	modernOnline := false

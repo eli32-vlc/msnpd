@@ -368,6 +368,12 @@ func (n *notificationSession) applyMembershipOperation(trid string, operation me
 			return
 		}
 		if list == "FL" {
+			if _, err = n.server.store.DeleteContactResource(n.user.Email, operation.email); err != nil && !errors.Is(err, ErrContactMissing) {
+				failed = true
+				return
+			}
+		}
+		if list == "FL" {
 			reverseRevision = mutation.ReverseRevision
 			pendingReverse = mutation.PendingReverse
 		}
