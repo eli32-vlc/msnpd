@@ -399,6 +399,9 @@ func (s *Store) migrate() error {
 	if err := s.ensureUserTileDynamicSchema(); err != nil {
 		return err
 	}
+	if err := s.ensureLegacyUserTileRelationships(); err != nil {
+		return err
+	}
 	return s.ensureAddressBookDeltaSchema()
 }
 
@@ -512,6 +515,53 @@ func (s *Store) ensureUserTileDynamicSchema() error {
 		}
 	}
 	return nil
+}
+
+func (s *Store) ensureLegacyUserTileRelationships() error {
+	var migrated string
+	err := s.db.QueryRow(`SELECT value FROM server_settings WHERE key = 'legacy_tile_relationships_migrated'`).Scan(&migrated)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	rows, err := s.db.Query(`SELECT u.email, t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id`)
+	if err != nil {
+		return err
+	}
+	type tileRelationship struct {
+		email     string
+		updatedAt int64
+	}
+	var tiles []tileRelationship
+	for rows.Next() {
+		var tile tileRelationship
+		if err := rows.Scan(&tile.email, &tile.updatedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		tiles = append(tiles, tile)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, tile := range tiles {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO storage_relationships (user_id, source_id, target_id, relationship_name, created_at) SELECT id, ?, ?, '/UserTiles', ? FROM users WHERE email = ?`, storageObjectID(tile.email, "118"), storageObjectID(tile.email, "205"), tile.updatedAt, NormalizeEmail(tile.email)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO server_settings (key, value) VALUES ('legacy_tile_relationships_migrated', '1')`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ensureAddressBookDeltaSchema() error {
