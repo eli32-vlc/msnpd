@@ -148,19 +148,26 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	var maxSync int64
-	if err := s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
-		SELECT updated_at AS value FROM contacts
-		UNION ALL SELECT forward_changed_at FROM contacts
-		UNION ALL SELECT allow_changed_at FROM contacts
-		UNION ALL SELECT block_changed_at FROM contacts
-		UNION ALL SELECT updated_at FROM user_groups
-	)`).Scan(&maxSync); err != nil {
+	maxSync, err := s.addressBookMaxSyncTime()
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	s.syncClock.Store(maxSync)
 	return s, nil
+}
+
+func (s *Store) addressBookMaxSyncTime() (int64, error) {
+	var maxSync int64
+	err := s.db.QueryRow(`SELECT COALESCE(MAX(value), 0) FROM (
+		SELECT updated_at AS value FROM contacts
+		UNION ALL SELECT forward_changed_at FROM contacts
+		UNION ALL SELECT allow_changed_at FROM contacts
+		UNION ALL SELECT block_changed_at FROM contacts
+		UNION ALL SELECT updated_at FROM user_groups
+		UNION ALL SELECT updated_at FROM circle_memberships
+	)`).Scan(&maxSync)
+	return maxSync, err
 }
 
 func (s *Store) nextSyncTime() int64 {

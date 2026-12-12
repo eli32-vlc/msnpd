@@ -352,7 +352,11 @@ func parseSOAPDateTime(value string) (time.Time, bool) {
 }
 
 func (s *Server) addressBookSyncScope(deltasOnly bool, lastChange string) (addressBookSyncScope, error) {
-	scope := addressBookSyncScope{watermarkMS: s.store.nextSyncTime()}
+	watermarkMS, err := s.store.addressBookMaxSyncTime()
+	if err != nil {
+		return addressBookSyncScope{}, err
+	}
+	scope := addressBookSyncScope{watermarkMS: watermarkMS}
 	scope.watermark = soapTimeFromMilli(scope.watermarkMS)
 	if !deltasOnly {
 		return scope, nil
