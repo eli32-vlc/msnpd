@@ -130,7 +130,7 @@ func run() error {
 		ln.Close()
 	}()
 	if *mode == "http" {
-		return serveHTTPCapture(ctx, *listenAddr, *upstreamAddr, log, *outPath)
+		return serveHTTPCapture(ctx, ln, *upstreamAddr, log, *outPath)
 	}
 	if *mode != "msnp" {
 		return fmt.Errorf("unsupported mode %q", *mode)
@@ -248,7 +248,7 @@ func (t *captureRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return resp, nil
 }
 
-func serveHTTPCapture(ctx context.Context, listenAddr, upstreamAddr string, log *logger, outPath string) error {
+func serveHTTPCapture(ctx context.Context, ln net.Listener, upstreamAddr string, log *logger, outPath string) error {
 	if !strings.Contains(upstreamAddr, "://") {
 		upstreamAddr = "http://" + upstreamAddr
 	}
@@ -263,13 +263,13 @@ func serveHTTPCapture(ctx context.Context, listenAddr, upstreamAddr string, log 
 		req.Host = target.Host
 	}
 	proxy.Transport = &captureRoundTripper{base: http.DefaultTransport, log: log}
-	server := &http.Server{Addr: listenAddr, Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
+	server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = server.Shutdown(context.Background())
 	}()
-	fmt.Printf("capturing HTTP %s -> %s into %s\n", listenAddr, target.String(), outPath)
-	err = server.ListenAndServe()
+	fmt.Printf("capturing HTTP %s -> %s into %s\n", ln.Addr().String(), target.String(), outPath)
+	err = server.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
