@@ -50,6 +50,25 @@ func (s *Server) contactEmailForUUID(user *User, uuidValue string, forwardOnly b
 		return "", err
 	}
 	for _, contact := range contacts {
+		if !forwardOnly && (!contact.Owned || contact.Deleted) {
+			continue
+		}
+		if strings.EqualFold(userUUID(contact.Email), uuidValue) {
+			return contact.Email, nil
+		}
+	}
+	return "", ErrContactMissing
+}
+
+func (s *Server) contactEmailForMembershipUUID(user *User, uuidValue string) (string, error) {
+	contacts, err := s.store.CombinedContacts(user.Email)
+	if err != nil {
+		return "", err
+	}
+	for _, contact := range contacts {
+		if !contact.Owned {
+			continue
+		}
 		if strings.EqualFold(userUUID(contact.Email), uuidValue) {
 			return contact.Email, nil
 		}
@@ -162,7 +181,7 @@ func (s *Server) handleABFindByContacts(user *User, info soapRequestInfo) (strin
 	seen := make(map[string]bool, len(guidNodes))
 	var contacts []Contact
 	for _, guidNode := range guidNodes {
-		email, err := s.contactEmailForUUID(user, xmlText(guidNode), true)
+		email, err := s.contactEmailForUUID(user, xmlText(guidNode), false)
 		if err != nil {
 			if errors.Is(err, ErrContactMissing) {
 				continue
@@ -240,6 +259,16 @@ func (s *Server) removeContactResource(user *User, targetEmail string, breakConn
 			sendFLN(session, targetEmail)
 		}
 	}
+	deleteMutation, deleteErr := s.store.DeleteContactResource(user.Email, targetEmail)
+	if deleteErr != nil && !errors.Is(deleteErr, ErrContactMissing) {
+		return deleteErr
+	}
+	if deleteErr == nil && deleteMutation.ForwardRemoved {
+		s.notifyReverseMembership(targetEmail, user, deleteMutation.ReverseRevision, false, false)
+		for _, session := range s.hub.notificationSessions(user.Email) {
+			sendFLN(session, targetEmail)
+		}
+	}
 	if !breakConnection {
 		return nil
 	}
@@ -255,7 +284,7 @@ func (s *Server) removeContactResource(user *User, targetEmail string, breakConn
 }
 
 func (s *Server) handleDeleteContact(user *User, info soapRequestInfo) (string, error) {
-	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), true)
+	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), false)
 	if err != nil {
 		return "", err
 	}
@@ -298,7 +327,7 @@ func (s *Server) handleCreateContact(user *User, info soapRequestInfo) (string, 
 			displayName = target.DisplayName
 		}
 	}
-	mutation, err := s.store.AddContact(user.Email, "FL", email, displayName)
+	mutation, err := s.store.CreateContactResource(user.Email, email, displayName)
 	if err != nil {
 		return "", err
 	}
@@ -418,23 +447,15 @@ func (s *Server) handleABContactDelete(user *User, info soapRequestInfo) (string
 	}
 	var emails []string
 	for _, contactXML := range xmlChildren(contacts, "Contact") {
-		email, err := s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), true)
+		email, err := s.contactEmailForUUID(user, xmlText(xmlChild(contactXML, "contactId")), false)
 		if err != nil {
 			return "", err
 		}
 		emails = append(emails, email)
 	}
 	for _, email := range emails {
-		mutation, err := s.store.RemoveContact(user.Email, "FL", email)
-		if err != nil {
-			if errors.Is(err, ErrContactMissing) {
-				continue
-			}
+		if err := s.removeContactResource(user, email, false); err != nil {
 			return "", err
-		}
-		s.notifyReverseMembership(email, user, mutation.ReverseRevision, false, mutation.PendingReverse)
-		for _, session := range s.hub.notificationSessions(user.Email) {
-			sendFLN(session, email)
 		}
 	}
 	return renderSOAPActionResponse(s.cfg.PublicHost, "ABContactDelete", ""), nil
@@ -462,7 +483,7 @@ func (s *Server) handleABContactUpdate(user *User, info soapRequestInfo) (string
 		email := user.Email
 		if !isMe {
 			var err error
-			email, err = s.contactEmailForUUID(user, contactID, true)
+			email, err = s.contactEmailForUUID(user, contactID, false)
 			if err != nil {
 				return "", err
 			}
@@ -597,7 +618,8 @@ func (s *Server) handleABGroupAdd(user *User, info soapRequestInfo) (string, err
 	if name == "" {
 		return "", errors.New("missing group name")
 	}
-	group, _, err := s.store.AddGroup(user.Email, name)
+	favorite := strings.EqualFold(xmlText(xmlPath(info.actionXML, "groupInfo", "GroupInfo", "IsFavorite")), "true")
+	group, _, err := s.store.AddGroupWithFavorite(user.Email, name, favorite)
 	if err != nil {
 		return "", err
 	}
@@ -612,7 +634,12 @@ func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, 
 		id   int
 		name string
 	}
+	type groupFavorite struct {
+		id       int
+		favorite bool
+	}
 	var renames []groupRename
+	var favorites []groupFavorite
 	groups := xmlPath(info.actionXML, "groups")
 	for _, groupXML := range xmlChildren(groups, "Group") {
 		groupID, err := s.groupIDForUUID(user, xmlText(xmlChild(groupXML, "groupId")))
@@ -629,9 +656,17 @@ func (s *Server) handleABGroupUpdate(user *User, info soapRequestInfo) (string, 
 			}
 			renames = append(renames, groupRename{id: groupID, name: name})
 		}
+		if favoriteNode := xmlPath(groupXML, "groupInfo", "IsFavorite"); favoriteNode != nil {
+			favorites = append(favorites, groupFavorite{id: groupID, favorite: strings.EqualFold(xmlText(favoriteNode), "true")})
+		}
 	}
 	for _, rename := range renames {
 		if _, err := s.store.RenameGroup(user.Email, rename.id, rename.name); err != nil {
+			return "", err
+		}
+	}
+	for _, favorite := range favorites {
+		if _, err := s.store.SetGroupFavorite(user.Email, favorite.id, favorite.favorite); err != nil {
 			return "", err
 		}
 	}
@@ -726,7 +761,7 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 			contactID := xmlText(xmlChild(contactXML, "contactId"))
 			contactInfo := xmlChild(contactXML, "contactInfo")
 			if contactID != "" {
-				email, err := s.contactEmailForUUID(user, contactID, true)
+				email, err := s.contactEmailForUUID(user, contactID, false)
 				if err != nil {
 					return nil, err
 				}
@@ -745,7 +780,7 @@ func (s *Server) soapGroupContacts(user *User, action *xmlNode) ([]soapGroupCont
 	}
 	if len(contacts) == 0 {
 		if contactID := xmlText(xmlFind(action, "contactId")); contactID != "" {
-			email, err := s.contactEmailForUUID(user, contactID, true)
+			email, err := s.contactEmailForUUID(user, contactID, false)
 			if err != nil {
 				return nil, err
 			}
@@ -798,7 +833,7 @@ func (s *Server) handleABGroupContactAdd(user *User, info soapRequestInfo) (stri
 	}
 	for _, contact := range contacts {
 		for _, groupID := range groupIDs {
-			mutation, err := s.store.AddContactToGroup(user.Email, contact.email, contact.displayName, groupID)
+			mutation, err := s.store.AddContactResourceToGroup(user.Email, contact.email, contact.displayName, groupID)
 			if err != nil {
 				return "", err
 			}
@@ -869,7 +904,7 @@ func (s *Server) soapMembershipAddress(user *User, member *xmlNode) (string, err
 	if len(parts) != 2 || parts[1] == "" {
 		return "", errors.New("missing member address")
 	}
-	return s.contactEmailForUUID(user, parts[1], false)
+	return s.contactEmailForMembershipUUID(user, parts[1])
 }
 
 func (s *Server) handleSharingMemberMutation(user *User, info soapRequestInfo, add bool) (string, error) {

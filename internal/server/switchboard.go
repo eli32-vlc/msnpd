@@ -49,6 +49,9 @@ func (s *switchboardSession) send(command string, args ...string) {
 func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) error {
 	if s.bridge {
 		if command == "MSG" && len(args) > 0 {
+			if s.chat != nil && s.chat.multipartyGroupID() != "" {
+				return s.server.deliverLegacyMessageToMSNP21Multiparty(s.chat.multipartyGroupID(), s.user.Email, args[0], payload)
+			}
 			return s.server.deliverLegacyMessageToMSNP21(s.user.Email, args[0], payload)
 		}
 		return nil
@@ -321,8 +324,33 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		s.send("217", trid)
 		return
 	}
-	if hasMSNP21Endpoint {
+	multipartyGroupID := s.chat.multipartyGroupID()
+	if multipartyGroupID == "" {
+		multipartyGroupID = s.server.migrateLegacyChatToMultiparty(s.chat, s.user.Email, invitee.Email)
+	}
+	multipartyInvite := false
+	if multipartyGroupID != "" {
+		if _, exists := s.server.hub.multipartyMemberState(multipartyGroupID, invitee.Email); exists {
+			s.send("215", trid)
+			return
+		}
+		if hasMSNP21Endpoint {
+			if !s.server.hub.inviteMultipartyMembers(multipartyGroupID, s.user.Email, []string{invitee.Email}) {
+				s.send("217", trid)
+				return
+			}
+			for _, ns := range s.server.hub.notificationSessions(invitee.Email) {
+				if ns.dialect >= 21 {
+					sendMultipartyInviteNotification(ns, invitee.Email, multipartyGroupID)
+				}
+			}
+		}
+		multipartyInvite = true
+	} else if hasMSNP21Endpoint {
 		s.chat.joinBridge(s.server, invitee)
+	}
+	if multipartyInvite && hasMSNP21Endpoint {
+		recipients = nil
 	}
 	tokens := make([]string, 0, len(recipients))
 	for range recipients {

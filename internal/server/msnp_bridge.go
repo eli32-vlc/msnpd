@@ -56,6 +56,10 @@ func legacyDatacastID(body []byte) string {
 }
 
 func legacyPayloadToMSNP21SDG(recipientEmail, senderEmail string, payload []byte) ([]byte, bool) {
+	return legacyPayloadToMSNP21SDGTo("1:"+NormalizeEmail(recipientEmail), senderEmail, payload)
+}
+
+func legacyPayloadToMSNP21SDGTo(destination, senderEmail string, payload []byte) ([]byte, bool) {
 	headers, body, ok := parseLegacyMIME(payload)
 	if !ok {
 		return nil, false
@@ -104,7 +108,7 @@ func legacyPayloadToMSNP21SDG(recipientEmail, senderEmail string, payload []byte
 	}
 
 	var out strings.Builder
-	out.WriteString("Routing: 1.0\r\nTo: 1:" + NormalizeEmail(recipientEmail) + "\r\nFrom: 1:" + NormalizeEmail(senderEmail) + ";epid=" + msnp21ZeroEndpoint + "\r\n")
+	out.WriteString("Routing: 1.0\r\nTo: " + destination + "\r\nFrom: 1:" + NormalizeEmail(senderEmail) + ";epid=" + msnp21ZeroEndpoint + "\r\n")
 	if serviceChannel != "" {
 		out.WriteString("Service-Channel: " + serviceChannel + "\r\n")
 	}
@@ -238,6 +242,30 @@ func msnp21SignalP2PPayload(recipientEmail, targetEndpoint, senderEmail, senderE
 
 func (s *Server) deliverLegacyMessageToMSNP21(recipientEmail, senderEmail string, payload []byte) error {
 	converted, ok := legacyPayloadToMSNP21SDG(recipientEmail, senderEmail, payload)
+	if !ok {
+		return errors.New("unsupported legacy message type")
+	}
+	delivered := false
+	for _, viewer := range s.hub.notificationSessions(recipientEmail) {
+		if viewer.dialect < 21 {
+			continue
+		}
+		if err := viewer.sendPayload("SDG", []string{"0"}, converted); err == nil {
+			delivered = true
+		}
+	}
+	if !delivered {
+		return errors.New("MSNP21 recipient endpoint unavailable")
+	}
+	return nil
+}
+
+func (s *Server) deliverLegacyMessageToMSNP21Multiparty(groupID, recipientEmail, senderEmail string, payload []byte) error {
+	state, ok := s.hub.multipartyMemberState(groupID, senderEmail)
+	if !ok || state != multipartyStateAccepted {
+		return errors.New("legacy sender is not a multiparty member")
+	}
+	converted, ok := legacyPayloadToMSNP21SDGTo(multipartyAddress(groupID), senderEmail, payload)
 	if !ok {
 		return errors.New("unsupported legacy message type")
 	}
