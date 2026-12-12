@@ -4098,6 +4098,17 @@ func TestSOAPContactAndGroupMutations(t *testing.T) {
 		t.Fatalf("created telephone contact missing forward membership: %#v %v", flags, err)
 	}
 
+	breakTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "BreakConnection", token, `<contactId>`+userUUID("tel:+15557654321")+`</contactId><deleteContact>true</deleteContact><blockContact>true</blockContact>`)
+	defer breakTelephone.Body.Close()
+	if breakTelephone.StatusCode != http.StatusInternalServerError {
+		body, _ := io.ReadAll(breakTelephone.Body)
+		t.Fatalf("telephone BreakConnection block status %d response %s", breakTelephone.StatusCode, body)
+	}
+	flags, err = store.ContactFlags("alice@example.com", "tel:+15557654321")
+	if err != nil || !flags.Forward {
+		t.Fatalf("failed telephone break connection removed contact: %#v %v", flags, err)
+	}
+
 	deleteTelephone := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "DeleteContact", token, `<contactId>`+userUUID("tel:+15551234567")+`</contactId>`)
 	defer deleteTelephone.Body.Close()
 	if deleteTelephone.StatusCode != http.StatusOK {

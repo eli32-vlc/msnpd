@@ -404,14 +404,18 @@ func (s *Server) handleBreakConnection(user *User, info soapRequestInfo) (string
 		if err != nil {
 			return "", err
 		}
+		var target *User
+		if blockContact {
+			var err error
+			target, err = s.store.GetUser(email)
+			if err != nil {
+				return "", err
+			}
+		}
 		if err := s.removeContactResource(user, email, true); err != nil {
 			return "", err
 		}
 		if blockContact {
-			target, err := s.store.GetUser(email)
-			if err != nil {
-				return "", err
-			}
 			wasAllowed, beforeErr := s.store.AllowsContact(user.Email, email)
 			if _, err := s.store.AddContact(user.Email, "BL", email, target.DisplayName); err != nil && !errors.Is(err, ErrContactExists) {
 				return "", err
