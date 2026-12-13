@@ -173,6 +173,133 @@ func (n *notificationSession) validMSNP24Registration(headers map[string]string)
 	return provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(n.msnp24Registration)) == 1
 }
 
+func msnp24LiveID(email string) string {
+	localPart, _, _ := strings.Cut(NormalizeEmail(email), "@")
+	return "live:" + localPart
+}
+
+func (n *notificationSession) resolveMSNP24Entity(entity string) (string, bool) {
+	entity = strings.TrimSpace(entity)
+	if !strings.HasPrefix(strings.ToLower(entity), "live:") {
+		return "", false
+	}
+	entity = entity[len("live:"):]
+	if strings.Contains(entity, "@") {
+		email := NormalizeEmail(entity)
+		return email, ValidEmail(email)
+	}
+	if n.user != nil {
+		selfLocalPart, _, _ := strings.Cut(NormalizeEmail(n.user.Email), "@")
+		if strings.EqualFold(entity, selfLocalPart) {
+			return NormalizeEmail(n.user.Email), true
+		}
+		for _, list := range []string{"FL", "AL", "BL"} {
+			contacts, err := n.server.store.Contacts(n.user.Email, list)
+			if err != nil {
+				continue
+			}
+			for _, contact := range contacts {
+				localPart, _, _ := strings.Cut(NormalizeEmail(contact.Email), "@")
+				if strings.EqualFold(entity, localPart) {
+					return NormalizeEmail(contact.Email), true
+				}
+			}
+		}
+	}
+	emails, err := n.server.store.EmailsByLocalPart(entity, 2)
+	if err == nil && len(emails) == 1 {
+		return emails[0], true
+	}
+	return "", false
+}
+
+func (n *notificationSession) msnp24AddressToMSNP21(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(strings.ToLower(value), "1:") {
+		return value, true
+	}
+	if !strings.HasPrefix(strings.ToLower(value), "8:") {
+		return "", false
+	}
+	address := value[2:]
+	entity, parameters, hasParameters := strings.Cut(address, ";")
+	email, ok := n.resolveMSNP24Entity(entity)
+	if !ok {
+		return "", false
+	}
+	if hasParameters {
+		return "1:" + email + ";" + parameters, true
+	}
+	return "1:" + email, true
+}
+
+func msnp24AddressFromMSNP21(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	if strings.HasPrefix(strings.ToLower(value), "8:") {
+		return value, true
+	}
+	if !strings.HasPrefix(strings.ToLower(value), "1:") {
+		return "", false
+	}
+	address := value[2:]
+	emailPart, parameters, hasParameters := strings.Cut(address, ";")
+	email := NormalizeEmail(emailPart)
+	if !ValidEmail(email) {
+		return "", false
+	}
+	converted := "8:" + msnp24LiveID(email)
+	if hasParameters {
+		converted += ";" + parameters
+	}
+	return converted, true
+}
+
+func rewriteMSNP24Routing(payload []byte, convert func(string) (string, bool)) ([]byte, bool) {
+	separator := bytes.Index(payload, []byte("\r\n\r\n"))
+	if separator < 0 {
+		return nil, false
+	}
+	lines := strings.Split(string(payload[:separator]), "\r\n")
+	for i, line := range lines {
+		var prefix string
+		if strings.HasPrefix(strings.ToLower(line), "to:") {
+			prefix = "To:"
+		} else if strings.HasPrefix(strings.ToLower(line), "from:") {
+			prefix = "From:"
+		} else {
+			continue
+		}
+		converted, ok := convert(strings.TrimSpace(line[len(prefix):]))
+		if !ok {
+			return nil, false
+		}
+		lines[i] = prefix + " " + converted
+	}
+	rewritten := []byte(strings.Join(lines, "\r\n"))
+	rewritten = append(rewritten, payload[separator:]...)
+	return rewritten, true
+}
+
+func (n *notificationSession) msnp24InnerToMSNP21(payload []byte) ([]byte, bool) {
+	return rewriteMSNP24Routing(payload, n.msnp24AddressToMSNP21)
+}
+
+func msnp24InnerFromMSNP21(payload []byte) ([]byte, bool) {
+	return rewriteMSNP24Routing(payload, msnp24AddressFromMSNP21)
+}
+
+func msnp24WrappedMSNP21Payload(payload []byte, context string) ([]byte, bool) {
+	converted, ok := msnp24InnerFromMSNP21(payload)
+	if !ok {
+		return nil, false
+	}
+	var headers []msnp24Header
+	if context != "" {
+		headers = append(headers, msnp24Header{name: "Context", value: context})
+	}
+	return msnp24Payload(headers, string(converted)), true
+}
+
 func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payload []byte) bool {
 	if len(args) != 1 {
 		return false
@@ -181,9 +308,14 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 	if !n.validMSNP24Registration(headers) {
 		return false
 	}
-	root, err := parseXMLTree(body)
-	if err != nil || root == nil {
-		return false
+	xmlCommand := args[0] != `MSGR\PRESENCE`
+	var root *xmlNode
+	if xmlCommand {
+		var err error
+		root, err = parseXMLTree(body)
+		if err != nil || root == nil {
+			return false
+		}
 	}
 	switch args[0] {
 	case `MSGR\CHALLENGE`:
@@ -211,6 +343,17 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 		headers := []msnp24Header{{name: "Context", value: n.msnp24Context}}
 		return n.sendPayload("ATH", []string{"0", "CON"}, msnp24Payload(headers, response)) == nil
 
+	case `MSGR\PRESENCE`:
+		if n.user == nil {
+			return false
+		}
+		converted, ok := n.msnp24InnerToMSNP21(body)
+		if !ok {
+			return false
+		}
+		n.handleUserPUT(trid, converted)
+		return true
+
 	case `MSGR\ACTIVEENDPOINT`:
 		if n.user == nil || root.name != "activeendpoint" {
 			return false
@@ -228,17 +371,50 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 		}
 		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
 
-	case `MSGR\CONTACTS`, `MSGR\SUBSCRIPTIONS`, `MSGR\PARTNERS`, `MSGR\OPTIONS`, `MSGR\NETWORKS`, `MSGR\REPORTSPAM`:
+	case `MSGR\SUBSCRIPTIONS`:
+		if n.user == nil || root.name != "subscribe" {
+			return false
+		}
+		presence := xmlChild(root, "presence")
+		buddies := xmlChild(presence, "buddies")
+		if xmlChild(buddies, "all") != nil {
+			contacts, err := n.server.store.Contacts(n.user.Email, "FL")
+			if err != nil {
+				return false
+			}
+			for _, contact := range contacts {
+				n.updateServiceSubscription(contact.Email, mlForward, true)
+			}
+		}
+		if err := n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")); err != nil {
+			return false
+		}
+		n.server.hub.sendInitialPresence(n, trid)
+		return true
+
+	case `MSGR\CONTACTS`, `MSGR\PARTNERS`, `MSGR\OPTIONS`, `MSGR\NETWORKS`, `MSGR\REPORTSPAM`:
 		if n.user == nil {
 			return false
 		}
 		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
 	}
-	if len(args) == 0 && n.user != nil {
-		n.handlePUT(trid, payload)
-		return true
-	}
 	return false
+}
+
+func (n *notificationSession) handleMSNP24SDG(trid string, args []string, payload []byte) bool {
+	if n.user == nil || len(args) != 1 || args[0] != "MSGR" {
+		return false
+	}
+	headers, body := msnp24SplitPayload(payload)
+	if !n.validMSNP24Registration(headers) {
+		return false
+	}
+	converted, ok := n.msnp24InnerToMSNP21(body)
+	if !ok {
+		return false
+	}
+	n.handleSDG(trid, converted)
+	return true
 }
 
 func (n *notificationSession) handleMSNP24GET(trid string, args []string, payload []byte) bool {
@@ -269,5 +445,5 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		return false
 	}
 	responseHeaders := []msnp24Header{{name: "Context", value: n.msnp24Context}}
-	return n.sendPayload("GET", []string{trid, args[0]}, msnp24Payload(responseHeaders, response)) == nil
+	return n.sendPayload("GET", []string{trid, "MSGR"}, msnp24Payload(responseHeaders, response)) == nil
 }

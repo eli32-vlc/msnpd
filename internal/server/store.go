@@ -949,6 +949,30 @@ func (s *Store) GetUser(email string) (*User, error) {
 	return u, err
 }
 
+func (s *Store) EmailsByLocalPart(localPart string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT email FROM users WHERE lower(substr(email, 1, instr(email, '@') - 1)) = lower(?) ORDER BY email LIMIT ?`,
+		localPart,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, err
+		}
+		emails = append(emails, email)
+	}
+	return emails, rows.Err()
+}
+
 func (s *Store) Authenticate(email, md5Hash string) (*User, error) {
 	u, err := s.GetUser(email)
 	if err != nil {

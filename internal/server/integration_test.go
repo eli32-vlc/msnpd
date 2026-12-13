@@ -6824,7 +6824,7 @@ func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 
 	client.sendPayload("GET", []string{"6", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(registrationHeaders, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
 	recent := client.expect("GET")
-	if len(recent.Args) != 2 || recent.Args[0] != "6" || !bytes.Contains(recent.Payload, []byte("<hasmore>False</hasmore>")) {
+	if len(recent.Args) != 2 || recent.Args[0] != "6" || recent.Args[1] != "MSGR" || !bytes.Contains(recent.Payload, []byte("<hasmore>False</hasmore>")) {
 		t.Fatalf("unexpected MSNP24 recent-conversations response args=%#v payload=%q", recent.Args, recent.Payload)
 	}
 
@@ -6850,6 +6850,107 @@ func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 	})
 	if auth := versionOne.expect("ATH"); len(auth.Args) != 2 {
 		t.Fatalf("MSNP24 version 1 payloadless ATH failed %#v", auth.Args)
+	}
+}
+
+func bindMSNP24GatewayTestClient(t *testing.T, cfg Config, email, password, endpoint string) (*gatewayTestClient, []msnp24Header) {
+	t.Helper()
+	token := passportLoginToken(t, cfg, email, password)
+	client := openGatewayTestClient(t, cfg, "NS")
+	connectBody := `<connect><ver>2</ver><agent><os>winnt</os><osVer>10.0</osVer><proc>x86</proc><lcid>en-us</lcid></agent></connect>`
+	client.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectBody))
+	client.expect("CNT")
+	cookie := "MSPAuth=" + url.QueryEscape("t="+token+"&p=")
+	client.sendPayloadWithHeaders("ATH", []string{"2", `CON\USER`}, msnp24Payload(nil, `<user><web-compact-ticket /></user>`), map[string]string{
+		"X-MSN-Auth": "Use-Cookie",
+		"Cookie":     cookie,
+	})
+	client.expect("ATH")
+	bindBody := `<msgr><ver>2</ver><client><name>msgrliboutlook</name><ver>6.4.0.0</ver></client><epid>` + endpoint + `</epid></msgr>`
+	client.sendPayload("BND", []string{"3", `CON\MSGR`}, msnp24Payload(nil, bindBody))
+	bnd := client.expect("BND")
+	bndHeaders, bndBody := msnp24SplitPayload(bnd.Payload)
+	bindResponse, err := parseXMLTree(bndBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := xmlText(xmlChild(bindResponse, "nonce"))
+	challengeResponse := solveMSNP11Challenge("PROD0090YUAUV{2B", msnp6ChallengeKeys["PROD0090YUAUV{2B"], nonce)
+	registrationHeaders := []msnp24Header{{name: "Registration", value: bndHeaders["set-registration"]}}
+	challengeBody := `<challenge><appId>PROD0090YUAUV{2B</appId><response>` + challengeResponse + `</response></challenge>`
+	client.sendPayload("PUT", []string{"4", `MSGR\CHALLENGE`}, msnp24Payload(registrationHeaders, challengeBody))
+	bound := client.expect("ATH")
+	if len(bound.Args) != 2 || bound.Args[0] != "0" {
+		t.Fatalf("MSNP24 test bind failed %#v", bound.Args)
+	}
+	return client, registrationHeaders
+}
+
+func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mutation := range []struct{ owner, list, target, name string }{
+		{"alice@example.com", "FL", "bob@example.com", "Bob"},
+		{"alice@example.com", "AL", "bob@example.com", "Bob"},
+		{"bob@example.com", "FL", "alice@example.com", "Alice"},
+		{"bob@example.com", "AL", "alice@example.com", "Alice"},
+	} {
+		if _, err := store.AddContact(mutation.owner, mutation.list, mutation.target, mutation.name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	alice, aliceRegistration := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", aliceEndpoint)
+	bob, bobRegistration := bindMSNP24GatewayTestClient(t, cfg, "bob@example.com", "secret", bobEndpoint)
+
+	bob.sendPayload("PUT", []string{"5", `MSGR\SUBSCRIPTIONS`}, msnp24Payload(bobRegistration, `<subscribe><presence><buddies><all /></buddies></presence><messaging><im /><conversations /></messaging></subscribe>`))
+	subscribed := bob.expect("PUT")
+	if len(subscribed.Args) != 2 || subscribed.Args[1] != `MSGR\SUBSCRIPTIONS` {
+		t.Fatalf("unexpected MSNP24 subscription response %#v", subscribed.Args)
+	}
+
+	presenceBody := `<user><s n="IM"><Status>NLN</Status></s><sep n="IM" epid="` + aliceEndpoint + `"><Capabilities>0:4194560</Capabilities></sep></user>`
+	publication := []byte("Routing: 1.0\r\nTo: 8:live:alice\r\nFrom: 8:live:alice;epid=" + aliceEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(presenceBody)) + "\r\n\r\n" + presenceBody)
+	alice.sendPayload("PUT", []string{"5", `MSGR\PRESENCE`}, msnp24Payload(aliceRegistration, string(publication)))
+	published := alice.expect("PUT")
+	if len(published.Args) != 2 || published.Args[1] != `MSGR\PRESENCE` {
+		t.Fatalf("unexpected MSNP24 presence response %#v", published.Args)
+	}
+
+	presenceNotification := bob.expect("NFY")
+	if len(presenceNotification.Args) != 2 || presenceNotification.Args[0] != "0" || presenceNotification.Args[1] != `MSGR\PUT` {
+		t.Fatalf("unexpected MSNP24 presence notification args %#v", presenceNotification.Args)
+	}
+	notificationHeaders, notificationBody := msnp24SplitPayload(presenceNotification.Payload)
+	if notificationHeaders["context"] == "" || !bytes.Contains(notificationBody, []byte("To: 8:live:bob\r\n")) || !bytes.Contains(notificationBody, []byte("From: 8:live:alice\r\n")) || !bytes.Contains(notificationBody, []byte("<Status>NLN</Status>")) {
+		t.Fatalf("unexpected MSNP24 presence notification payload %q", presenceNotification.Payload)
+	}
+
+	messageBody := `hello from msnp24`
+	message := []byte("Routing: 1.0\r\nTo: 8:live:bob\r\nFrom: 8:live:alice;epid=" + aliceEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nContent-Type: application/user+xml\r\nMessage-Type: Text\r\nContent-Length: " + fmt.Sprint(len(messageBody)) + "\r\n\r\n" + messageBody)
+	alice.sendPayload("SDG", []string{"6", "MSGR"}, msnp24Payload(aliceRegistration, string(message)))
+	delivered := bob.expect("SDG")
+	if len(delivered.Args) != 2 || delivered.Args[0] != "0" || delivered.Args[1] != "MSGR" {
+		t.Fatalf("unexpected MSNP24 message args %#v", delivered.Args)
+	}
+	_, deliveredBody := msnp24SplitPayload(delivered.Payload)
+	if !bytes.Contains(deliveredBody, []byte("To: 8:live:bob\r\n")) || !bytes.Contains(deliveredBody, []byte("From: 8:live:alice;epid="+aliceEndpoint+"\r\n")) || !bytes.HasSuffix(deliveredBody, []byte(messageBody)) {
+		t.Fatalf("unexpected MSNP24 message payload %q", delivered.Payload)
+	}
+
+	alice.sendPayload("PNG", []string{"7", "CON"}, msnp24Payload(nil, ""))
+	pong := alice.expect("PNG")
+	if len(pong.Args) != 2 || pong.Args[0] != "7" || pong.Args[1] != "CON" {
+		t.Fatalf("unexpected MSNP24 PNG response %#v", pong.Args)
 	}
 }
 

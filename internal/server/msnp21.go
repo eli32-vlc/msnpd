@@ -215,7 +215,15 @@ func (h *hub) sendMSNP21UserPresence(viewer *notificationSession, changedUser *U
 		return
 	}
 	body := h.msnp21UserPresenceBody(changedUser, status, online, viewer)
-	viewer.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body))
+	payload := msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body)
+	if viewer.dialect == 24 {
+		wrapped, ok := msnp24WrappedMSNP21Payload(payload, viewer.msnp24Context)
+		if ok {
+			viewer.sendPayload("NFY", []string{"0", `MSGR\PUT`}, wrapped)
+		}
+		return
+	}
+	viewer.sendPayload("NFY", []string{"PUT"}, payload)
 }
 
 func parseMSNP21UserEndpointAddress(value string) (email, endpoint string, ok bool) {
@@ -290,6 +298,13 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 	recipientSessions := n.server.hub.notificationSessions(recipient.Email)
 	for _, viewer := range recipientSessions {
 		if viewer.dialect < 21 || (selfMessage && viewer == n) || (targetEndpoint != "" && viewer.machineGUID != targetEndpoint) {
+			continue
+		}
+		if viewer.dialect == 24 {
+			wrapped, ok := msnp24WrappedMSNP21Payload(payload, viewer.msnp24Context)
+			if ok && viewer.sendPayload("SDG", []string{"0", "MSGR"}, wrapped) == nil {
+				delivered = true
+			}
 			continue
 		}
 		if err := viewer.sendPayload("SDG", []string{"0"}, payload); err == nil {
@@ -615,7 +630,11 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.server.hub.setUserUUX(n.user.Email, mergedUserData)
 	}
 
-	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
+	if n.dialect == 24 {
+		n.sendPayload("PUT", []string{trid, `MSGR\PRESENCE`}, msnp24Payload(nil, ""))
+	} else {
+		n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
+	}
 	if first {
 		n.sendMultipartyBootstrap()
 		n.sendInitialOIMMetadata()

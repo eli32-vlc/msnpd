@@ -163,6 +163,12 @@ func (n *notificationSession) sendPayload(command string, args []string, payload
 
 func (n *notificationSession) handleMessage(command string, args []string, payload []byte) bool {
 	if command == "PNG" {
+		if n.dialect == 24 {
+			if len(args) != 2 || args[1] != "CON" {
+				return false
+			}
+			return n.sendPayload("PNG", []string{args[0], "CON"}, msnp24Payload(nil, "")) == nil
+		}
 		if n.dialect >= 9 {
 			n.send("QNG", "60")
 		} else {
@@ -549,6 +555,9 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return n.handleMSNP24GET(trid, args[1:], payload)
 
 	case "SDG":
+		if n.dialect == 24 {
+			return n.handleMSNP24SDG(trid, args[1:], payload)
+		}
 		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
