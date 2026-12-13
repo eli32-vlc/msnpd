@@ -206,20 +206,27 @@ func TestPPCRLConfigEndpointServesConfiguredFile(t *testing.T) {
 	cfg.PPCRLConfigFile = artifact
 	cfg, _ = startTestServerWithConfig(t, cfg)
 
-	response, err := http.Get("http://" + cfg.HTTPAuthAddr + "/ppcrlconfig.bin")
+	for _, path := range []string{"/ppcrlconfig.bin", "/ppcrlconfig600.bin"} {
+		response, err := http.Get("http://" + cfg.HTTPAuthAddr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(response.Body)
+		response.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != http.StatusOK || !bytes.Equal(data, payload) || response.Header.Get("Content-Type") != "application/octet-stream" {
+			t.Fatalf("unexpected %s response status/body/content type %d %q %q", path, response.StatusCode, data, response.Header.Get("Content-Type"))
+		}
+	}
+	upload, err := http.Post("http://"+cfg.HTTPAuthAddr+"/uploaddata.aspx", "application/octet-stream", strings.NewReader("MSQMx telemetry"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		t.Fatalf("ppcrlconfig status %d", response.StatusCode)
-	}
-	data, err := io.ReadAll(response.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(data, payload) || response.Header.Get("Content-Type") != "application/octet-stream" {
-		t.Fatalf("unexpected ppcrlconfig response body/content type %q %q", data, response.Header.Get("Content-Type"))
+	upload.Body.Close()
+	if upload.StatusCode != http.StatusOK {
+		t.Fatalf("uploaddata status %d", upload.StatusCode)
 	}
 }
 
@@ -5215,11 +5222,11 @@ func TestSOAPDynamicItemsAndFindFriendsInCommon(t *testing.T) {
 	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
 	notifications := `<Notifications><NotificationData><StoreService><Info><Handle><Id>0</Id><Type>Profile</Type><ForeignId>MyProfile</ForeignId></Handle><InverseRequired>false</InverseRequired><IsBot>false</IsBot></Info><Changes /><LastChange>0001-01-01T00:00:00</LastChange><Deleted>false</Deleted></StoreService><Status>Exist Access</Status><LastChanged>2026-02-08T18:10:16Z</LastChanged><Gleam>false</Gleam><InstanceId>0</InstanceId></NotificationData></Notifications>`
 	updateBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName>` + notifications + `<Changes>Notifications</Changes></DynamicItem></dynamicItems>`
-	missing := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "UpdateDynamicItem", token, updateBody)
-	missingBody := readSOAPText(t, missing)
-	if missing.StatusCode != http.StatusInternalServerError || !strings.Contains(missingBody, `<errorcode xmlns="http://www.msn.com/webservices/AddressBook">DynamicItemDoesNotExist</errorcode>`) {
-		t.Fatalf("missing dynamic item update status %d response %s", missing.StatusCode, missingBody)
+	initialUpdate := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "UpdateDynamicItem", token, updateBody)
+	if initialUpdate.StatusCode != http.StatusOK {
+		t.Fatalf("auto-provisioned dynamic item update status %d response %s", initialUpdate.StatusCode, readSOAPText(t, initialUpdate))
 	}
+	readSOAPText(t, initialUpdate)
 	addBody := abID + `<dynamicItems><DynamicItem><Type>Passport</Type><PassportName>alice@example.com</PassportName></DynamicItem></dynamicItems>`
 	add := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "AddDynamicItem", token, addBody)
 	if add.StatusCode != http.StatusOK {

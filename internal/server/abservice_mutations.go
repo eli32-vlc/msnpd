@@ -1270,6 +1270,9 @@ func (s *Server) handleDynamicItemMutation(user *User, info soapRequestInfo, add
 		if len(changes) > 128 || len(notifications) > 32*1024 {
 			return "", errors.New("dynamic item is too large")
 		}
+		if err := s.store.EnsurePassportDynamicItem(user.Email); err != nil {
+			return "", err
+		}
 		exists, err := s.store.DynamicItemExists(user.Email, itemType, passportName)
 		if err != nil {
 			return "", err

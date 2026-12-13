@@ -37,7 +37,9 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/login2.srf", s.handlePassportLogin)
 	mux.HandleFunc("/ppcrlcheck.srf", s.handlePassportConfigCheck)
 	mux.HandleFunc("/ppcrlconfig.bin", s.handlePPCRLConfig)
+	mux.HandleFunc("/ppcrlconfig600.bin", s.handlePPCRLConfig)
 	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
+	mux.HandleFunc("/uploaddata.aspx", s.handleUploadData)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
 	mux.HandleFunc("/ppsecure/sha1auth.srf", s.handleSHA1Auth)
@@ -155,6 +157,15 @@ func (s *Server) handleDeviceAddCredential(w http.ResponseWriter, r *http.Reques
 	w.Header().Set("Content-Type", "application/soap+xml; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	fmt.Fprintf(w, `<DeviceAddResponse><success>true</success><puid>%s</puid><DeviceTpmKeyState>0</DeviceTpmKeyState></DeviceAddResponse>`, puid)
+}
+
+func (s *Server) handleUploadData(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, 4*1024*1024))
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handlePPCRLConfig(w http.ResponseWriter, r *http.Request) {

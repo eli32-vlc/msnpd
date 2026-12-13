@@ -1182,6 +1182,16 @@ func (s *Store) ContactProperties(ownerEmail, contactEmail string) (map[string]s
 	return properties, rows.Err()
 }
 
+func (s *Store) EnsurePassportDynamicItem(email string) error {
+	email = NormalizeEmail(email)
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO dynamic_items (user_id, item_type, passport_name, changes, notifications_xml, updated_at) VALUES (?, 'Passport', ?, 'Notifications', '', ?)`, u.ID, email, s.nextSyncTime())
+	return err
+}
+
 func (s *Store) SaveDynamicItem(email, itemType, passportName, changes, notificationsXML string) error {
 	email = NormalizeEmail(email)
 	passportName = NormalizeEmail(passportName)
@@ -1206,6 +1216,9 @@ func (s *Store) DynamicItemExists(email, itemType, passportName string) (bool, e
 }
 
 func (s *Store) DynamicItems(email string, since int64, delta bool) ([]DynamicItem, int64, error) {
+	if err := s.EnsurePassportDynamicItem(email); err != nil {
+		return nil, 0, err
+	}
 	u, err := s.GetUser(email)
 	if err != nil {
 		return nil, 0, err
