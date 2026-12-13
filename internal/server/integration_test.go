@@ -6740,6 +6740,11 @@ func TestHTTPGatewayMSNP22WEBLogin(t *testing.T) {
 	if len(response.Args) < 4 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
 		t.Fatalf("unexpected MSNP22 WEB login response %#v", response.Args)
 	}
+	alice.send("FSL", "4", "1025", "3")
+	fsl := alice.expect("FSL")
+	if len(fsl.Args) != 1 || fsl.Args[0] != "4" {
+		t.Fatalf("unexpected MSNP22 FSL response %#v", fsl.Args)
+	}
 }
 
 func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {

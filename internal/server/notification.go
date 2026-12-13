@@ -541,6 +541,12 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		}
 		n.handleDEL(trid, payload)
 
+	case "FSL":
+		if n.user == nil || n.dialect < 21 || len(args) < 3 {
+			return false
+		}
+		n.send("FSL", trid)
+
 	case "RFS":
 		return false
 
