@@ -55,6 +55,7 @@ type gatewayCredentials struct {
 	mode         string
 	sslAuthToken string
 	mspAuth      string
+	wlssc        string
 	rpstAuth     string
 }
 
@@ -435,6 +436,9 @@ func gatewayRequestCredentials(r *http.Request) gatewayCredentials {
 	if cookie, err := r.Cookie("MSPAuth"); err == nil {
 		creds.mspAuth = passportTicket(unescapeCookieValue(cookie.Value))
 	}
+	if cookie, err := r.Cookie("WLSSC"); err == nil {
+		creds.wlssc = passportTicket(unescapeCookieValue(cookie.Value))
+	}
 	if cookie, err := r.Cookie("RPSTAuth"); err == nil {
 		creds.rpstAuth = passportTicket(unescapeCookieValue(cookie.Value))
 	}
@@ -456,6 +460,9 @@ func (c gatewayCredentials) token() string {
 		if c.mspAuth != "" {
 			return c.mspAuth
 		}
+		if c.wlssc != "" {
+			return c.wlssc
+		}
 		return c.rpstAuth
 	}
 	if c.sslAuthToken != "" {
@@ -463,6 +470,9 @@ func (c gatewayCredentials) token() string {
 	}
 	if c.mspAuth != "" {
 		return c.mspAuth
+	}
+	if c.wlssc != "" {
+		return c.wlssc
 	}
 	return c.rpstAuth
 }

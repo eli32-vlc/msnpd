@@ -6597,11 +6597,16 @@ func (g *gatewayTestClient) sendWithHeaders(command string, args []string, heade
 
 func (g *gatewayTestClient) sendPayload(command string, args []string, payload []byte) {
 	g.t.Helper()
+	g.sendPayloadWithHeaders(command, args, payload, nil)
+}
+
+func (g *gatewayTestClient) sendPayloadWithHeaders(command string, args []string, payload []byte, headers map[string]string) {
+	g.t.Helper()
 	var buf bytes.Buffer
 	if err := msnp.WritePayload(bufio.NewWriter(&buf), command, args, payload); err != nil {
 		g.t.Fatal(err)
 	}
-	g.post("", buf.Bytes(), nil)
+	g.post("", buf.Bytes(), headers)
 }
 
 func (g *gatewayTestClient) poll(lifespan int) {
@@ -6744,6 +6749,72 @@ func TestHTTPGatewayMSNP22WEBLogin(t *testing.T) {
 	fsl := alice.expect("FSL")
 	if len(fsl.Args) != 1 || fsl.Args[0] != "4" {
 		t.Fatalf("unexpected MSNP22 FSL response %#v", fsl.Args)
+	}
+}
+
+func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
+	client := openGatewayTestClient(t, cfg, "NS")
+
+	connectBody := `<connect><ver>2</ver><agent><os>winnt</os><osVer>5.2</osVer><proc>x86</proc><lcid>en-us</lcid></agent></connect>`
+	client.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectBody))
+	cnt := client.expect("CNT")
+	if len(cnt.Args) != 2 || cnt.Args[0] != "1" || cnt.Args[1] != "CON" || !bytes.HasPrefix(cnt.Payload, []byte("\r\n<connect-response>")) || !bytes.Contains(cnt.Payload, []byte("<nonce>")) {
+		t.Fatalf("unexpected MSNP24 CNT response args=%#v payload=%q", cnt.Args, cnt.Payload)
+	}
+
+	cookie := "MSPAuth=" + url.QueryEscape("t="+token+"&p=")
+	authBody := `<user><uic>dGVzdA==</uic><web-compact-ticket /></user>`
+	client.sendPayloadWithHeaders("ATH", []string{"2", `CON\USER`}, msnp24Payload(nil, authBody), map[string]string{
+		"X-MSN-Auth": "Use-Cookie",
+		"Cookie":     cookie,
+	})
+	ath := client.expect("ATH")
+	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+		t.Fatalf("unexpected MSNP24 ATH response args=%#v payload=%q", ath.Args, ath.Payload)
+	}
+
+	endpoint := "{006213CD-00B8-7E9C-0022-DF0D0013802A}"
+	bindBody := `<msgr><ver>2</ver><client><name>msgrliboutlook</name><ver>6.4.0.0</ver></client><epid>` + endpoint + `</epid></msgr>`
+	client.sendPayload("BND", []string{"3", `CON\MSGR`}, msnp24Payload(nil, bindBody))
+	bnd := client.expect("BND")
+	for _, expected := range [][]byte{
+		[]byte("UtcTime: "),
+		[]byte("\r\nSet-Registration: "),
+		[]byte("\r\nRegistration-Token-Expiry: "),
+		[]byte("\r\nContext: "),
+		[]byte("<msgr-response><ver>2</ver>"),
+	} {
+		if !bytes.Contains(bnd.Payload, expected) {
+			t.Fatalf("MSNP24 BND response missing %q in %q", expected, bnd.Payload)
+		}
+	}
+
+	presenceBody := `<user><s n="IM"><Status>NLN</Status></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s></user>`
+	presence := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid=" + strings.ToLower(endpoint) + "\r\n\r\nReliability: 1.0\r\nFlags: ACK\r\nStream: 1\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(presenceBody)) + "\r\n\r\n" + presenceBody)
+	client.sendPayload("PUT", []string{"4"}, presence)
+	put := client.expect("PUT")
+	if len(put.Args) != 2 || put.Args[0] != "4" || put.Args[1] != "OK" {
+		t.Fatalf("MSNP24 endpoint did not accept MSNP21-style presence PUT %#v", put.Args)
+	}
+
+	versionOne := openGatewayTestClient(t, cfg, "NS")
+	connectV1 := `<connect><ver>1</ver><agent><os>winnt</os><osVer>5.2</osVer><proc>x86</proc><lcid>en-us</lcid></agent></connect>`
+	versionOne.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectV1))
+	cntV1 := versionOne.expect("CNT")
+	if bytes.Contains(cntV1.Payload, []byte("<nonce>")) {
+		t.Fatalf("MSNP24 version 1 CNT unexpectedly included a nonce %q", cntV1.Payload)
+	}
+	versionOne.sendWithHeaders("ATH", []string{"2", `CON\USER`}, map[string]string{
+		"X-MSN-Auth": "Use-Cookie",
+		"Cookie":     cookie,
+	})
+	if auth := versionOne.expect("ATH"); len(auth.Args) != 2 {
+		t.Fatalf("MSNP24 version 1 payloadless ATH failed %#v", auth.Args)
 	}
 }
 
@@ -7441,7 +7512,7 @@ func TestPassportWebLoginAndInlineSignup(t *testing.T) {
 	}
 
 	bad := url.Values{"loginfmt": {"webuser@example.com"}, "passwd": {"wrong"}, "wreply": {wreply}}
-	response, err := http.PostForm(base+"/login.srf", bad)
+	response, err := http.PostForm(base+"/ppsecure/post.srf", bad)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7451,7 +7522,7 @@ func TestPassportWebLoginAndInlineSignup(t *testing.T) {
 	}
 
 	good := url.Values{"loginfmt": {"webuser@example.com"}, "passwd": {"secret1"}, "wreply": {wreply}, "wctx": {"ctx"}}
-	response, err = http.PostForm(base+"/login.srf", good)
+	response, err = http.PostForm(base+"/ppsecure/post.srf", good)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -7464,10 +7535,19 @@ func TestPassportWebLoginAndInlineSignup(t *testing.T) {
 	for _, cookie := range cookies {
 		seen[cookie.Name] = true
 	}
-	for _, name := range []string{"MSPAuth", "MSPProf", "MSPSec", "RPSTAuth"} {
+	for _, name := range []string{"MSPAuth", "MSPProf", "MSPSec", "WLSSC", "RPSTAuth"} {
 		if !seen[name] {
 			t.Fatalf("web login missing cookie %s in %#v", name, cookies)
 		}
+	}
+
+	probe, err := http.Get(base + "/?ver=8.5.1302&did=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe.Body.Close()
+	if probe.StatusCode != http.StatusOK {
+		t.Fatalf("root client probe status %d", probe.StatusCode)
 	}
 
 	inline, err := http.Get(base + "/inlinesignup.aspx?client=true&mkt=en&id=273189")

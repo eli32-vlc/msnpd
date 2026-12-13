@@ -41,6 +41,7 @@ type notificationSession struct {
 	machineGUID         string
 	circleAuthenticated bool
 	notificationOrder   uint64
+	msnp24Version       int
 	xfrCount            int
 	chatEnabled         atomic.Bool
 
@@ -173,6 +174,13 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 	trid := args[0]
 
 	switch command {
+	case "CNT":
+		return n.handleCNT(trid, args[1:], payload)
+	case "ATH":
+		return n.handleATH(trid, args[1:], payload)
+	case "BND":
+		return n.handleBND(trid, args[1:], payload)
+
 	case "VER":
 		n.dialect = negotiateDialect(args[1:])
 		if n.dialect == 0 {
@@ -777,8 +785,8 @@ func passportTicket(text string) string {
 	return ticket
 }
 
-func (n *notificationSession) completeLogin(trid string, user *User) bool {
-	if !markGatewayAuthenticated(n.conn) {
+func (n *notificationSession) registerAuthenticatedUser(user *User) bool {
+	if user == nil || !markGatewayAuthenticated(n.conn) {
 		return false
 	}
 	n.user = user
@@ -798,6 +806,13 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 		n.server.hydrateStorageProfilePresence(user.Email)
 	}
 	n.registered = true
+	return true
+}
+
+func (n *notificationSession) completeLogin(trid string, user *User) bool {
+	if !n.registerAuthenticatedUser(user) {
+		return false
+	}
 	response := []string{trid, "OK", user.Email}
 	if n.dialect < 10 {
 		response = append(response, user.DisplayName)

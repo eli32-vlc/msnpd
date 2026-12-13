@@ -10,6 +10,9 @@ import (
 )
 
 var payloadCommands = map[string]bool{
+	"CNT": true,
+	"ATH": true,
+	"BND": true,
 	"MSG": true,
 	"QRY": true,
 	"UUX": true,
@@ -65,6 +68,8 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 	msg := &Message{Command: fields[0], Args: append([]string(nil), fields[1:]...)}
 	expectPayload := payloadCommands[msg.Command]
 	switch msg.Command {
+	case "CNT", "ATH", "BND":
+		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
 	case "GCF":
 		expectPayload = len(fields) > 3 || (len(fields) == 3 && numericArgument(fields[2]))
 	case "QRY":

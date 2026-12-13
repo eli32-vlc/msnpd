@@ -43,6 +43,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
 	mux.HandleFunc("/uploaddata.aspx", s.handleUploadData)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
+	mux.HandleFunc("/ppsecure/post.srf", s.handlePassportWebLogin)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)
 	mux.HandleFunc("/ppsecure/sha1auth.srf", s.handleSHA1Auth)
 	mux.HandleFunc("/signup", s.handleSignup)
@@ -84,7 +85,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 			s.handleLiveAtomStatus(w, r)
 			return
 		}
-		if r.Method == http.MethodPost && r.URL.Path == "/" {
+		if (r.Method == http.MethodPost || r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == "/" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}

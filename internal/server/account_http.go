@@ -324,7 +324,7 @@ func passportWebLoginForm(message, email string, failed bool, values url.Values)
 			hidden.WriteString(`<input type="hidden" name="` + html.EscapeString(key) + `" value="` + html.EscapeString(value) + `">`)
 		}
 	}
-	return `<p class="` + class + `">` + html.EscapeString(message) + `</p><form method="post" action="/login.srf">` + hidden.String() + `<label>Email address <input required type="text" name="loginfmt" autocomplete="username" value="` + html.EscapeString(email) + `"></label><label>Password <input required type="password" name="passwd" autocomplete="current-password"></label><button type="submit">Sign in</button></form>`
+	return `<p class="` + class + `">` + html.EscapeString(message) + `</p><form method="post" action="/ppsecure/post.srf">` + hidden.String() + `<label>Email address <input required type="text" name="loginfmt" autocomplete="username" value="` + html.EscapeString(email) + `"></label><label>Password <input required type="password" name="passwd" autocomplete="current-password"></label><button type="submit">Sign in</button></form>`
 }
 
 func passportCookieDomain(host string) string {
@@ -433,6 +433,7 @@ func (s *Server) handlePassportWebLogin(w http.ResponseWriter, r *http.Request) 
 	setPassportCookie(w, r, "MSPAuth", messengerToken, expiry)
 	setPassportCookie(w, r, "MSPProf", profileToken, expiry)
 	setPassportCookie(w, r, "MSPSec", messengerToken, expiry)
+	setPassportCookie(w, r, "WLSSC", messengerToken, expiry)
 	setPassportCookie(w, r, "RPSTAuth", rpstToken, expiry)
 	if target := allowedPassportWReply(values.Get("wreply"), s.notificationHTTPBaseURL()); target != "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
