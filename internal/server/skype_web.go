@@ -80,7 +80,7 @@ func (s *Server) skypeWebProfileDetails(r *http.Request, email string) (string, 
 	}
 	avatarURL := ""
 	if tile, err := s.store.UserTileSummary(email); err == nil && tile != nil {
-		avatarURL = s.msgrConfigBaseURL(r) + "/storage/usertile/" + storageHexCID(email) + "/static"
+		avatarURL = s.msgrConfigBaseURL(r) + "/storage/usertile/" + deterministicCID(email) + "/static"
 	}
 	return mood, avatarURL
 }

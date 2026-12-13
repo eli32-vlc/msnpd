@@ -6890,8 +6890,17 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(contactsResponse.Contacts) != 1 || contactsResponse.Contacts[0].MRI != "8:live:bob" || contactsResponse.Contacts[0].DisplayName != "Bob" || !contactsResponse.Contacts[0].Authorized || contactsResponse.Contacts[0].Blocked {
 		t.Fatalf("unexpected Skype contacts status=%d body=%+v", resp.StatusCode, contactsResponse)
 	}
-	if contactsResponse.Contacts[0].Profile.Mood != personalStatus || !strings.Contains(contactsResponse.Contacts[0].Profile.AvatarURL, "/storage/usertile/") {
+	if contactsResponse.Contacts[0].Profile.Mood != personalStatus || !strings.Contains(contactsResponse.Contacts[0].Profile.AvatarURL, "/storage/usertile/"+deterministicCID("bob@example.com")+"/static") {
 		t.Fatalf("Skype contacts missing roaming mood/avatar: %+v", contactsResponse.Contacts[0].Profile)
+	}
+	tileResp, err := http.Get("http://" + cfg.HTTPAuthAddr + "/storage/usertile/" + deterministicCID("bob@example.com") + "/static")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tileBytes, err := io.ReadAll(tileResp.Body)
+	tileResp.Body.Close()
+	if err != nil || tileResp.StatusCode != http.StatusOK || !bytes.Equal(tileBytes, []byte("fake-static-png")) {
+		t.Fatalf("Skype avatar tile URL did not serve tile bytes: status=%v err=%v", tileResp.StatusCode, err)
 	}
 
 	request, err = http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/users/live:bob/profile/public", nil)
