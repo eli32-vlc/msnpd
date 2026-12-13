@@ -96,6 +96,17 @@ type OfflineMessage struct {
 	Read           bool
 }
 
+type CloudMessage struct {
+	ID              int64
+	SenderEmail     string
+	RecipientEmail  string
+	MessageType     string
+	Body            string
+	SentAtMS        int64
+	ClientMessageID string
+	SenderEndpoint  string
+}
+
 type DynamicItem struct {
 	Type             string
 	PassportName     string
@@ -459,6 +470,18 @@ func (s *Store) migrate() error {
 			read_state INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS offline_messages_recipient ON offline_messages(recipient_email, sent_at)`,
+		`CREATE TABLE IF NOT EXISTS cloud_messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sender_email TEXT NOT NULL COLLATE NOCASE,
+			recipient_email TEXT NOT NULL COLLATE NOCASE,
+			message_type TEXT NOT NULL,
+			body TEXT NOT NULL,
+			sent_at_ms INTEGER NOT NULL,
+			client_message_id TEXT NOT NULL DEFAULT '',
+			sender_endpoint TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_sender_time ON cloud_messages(sender_email, sent_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_recipient_time ON cloud_messages(recipient_email, sent_at_ms)`,
 		`CREATE TABLE IF NOT EXISTS circles (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -3956,4 +3979,124 @@ func (s *Store) SetPrivacy(email, setting, value string) (int, error) {
 		return 0, err
 	}
 	return revision, nil
+}
+
+func scanCloudMessage(row interface{ Scan(...any) error }) (*CloudMessage, error) {
+	var message CloudMessage
+	err := row.Scan(&message.ID, &message.SenderEmail, &message.RecipientEmail, &message.MessageType, &message.Body, &message.SentAtMS, &message.ClientMessageID, &message.SenderEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	return &message, nil
+}
+
+const maxCloudMessageBodyBytes = 64 * 1024
+
+func (s *Store) SaveCloudMessage(senderEmail, recipientEmail, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	if !ValidEmail(senderEmail) || !ValidEmail(recipientEmail) || len(body) > maxCloudMessageBodyBytes || len(clientMessageID) > 64 {
+		return nil, errors.New("invalid cloud message")
+	}
+	if messageType != "Text" && messageType != "RichText" {
+		return nil, errors.New("unsupported cloud message type")
+	}
+	sentAtMS := time.Now().UnixMilli()
+	result, err := s.db.Exec(
+		`INSERT INTO cloud_messages (sender_email, recipient_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		senderEmail, recipientEmail, messageType, body, sentAtMS, clientMessageID, senderEndpoint,
+	)
+	if err != nil {
+		return nil, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	return &CloudMessage{ID: id, SenderEmail: senderEmail, RecipientEmail: recipientEmail, MessageType: messageType, Body: body, SentAtMS: sentAtMS, ClientMessageID: clientMessageID, SenderEndpoint: senderEndpoint}, nil
+}
+
+func (s *Store) CloudMessagesByConversation(userEmail, otherEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	userEmail = NormalizeEmail(userEmail)
+	otherEmail = NormalizeEmail(otherEmail)
+	if pageSize < 1 || pageSize > 100 || offset < 0 {
+		return nil, false, errors.New("invalid cloud message page")
+	}
+	rows, err := s.db.Query(
+		`SELECT id, sender_email, recipient_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint
+		 FROM cloud_messages
+		 WHERE ((sender_email = ? AND recipient_email = ?) OR (sender_email = ? AND recipient_email = ?)) AND sent_at_ms >= ?
+		 ORDER BY sent_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
+		userEmail, otherEmail, otherEmail, userEmail, startMS, pageSize+1, offset,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var messages []CloudMessage
+	for rows.Next() {
+		message, err := scanCloudMessage(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		messages = append(messages, *message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(messages) > pageSize
+	if hasMore {
+		messages = messages[:pageSize]
+	}
+	return messages, hasMore, nil
+}
+
+func (s *Store) RecentCloudConversations(userEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	userEmail = NormalizeEmail(userEmail)
+	if pageSize < 1 || pageSize > 100 || offset < 0 {
+		return nil, false, errors.New("invalid cloud conversation page")
+	}
+	rows, err := s.db.Query(
+		`WITH conversations AS (
+			SELECT CASE WHEN sender_email = ? THEN recipient_email ELSE sender_email END AS counterpart, MAX(sent_at_ms) AS latest
+			FROM cloud_messages
+			WHERE (sender_email = ? OR recipient_email = ?) AND sent_at_ms >= ?
+			GROUP BY counterpart
+		)
+		SELECT m.id, m.sender_email, m.recipient_email, m.message_type, m.body, m.sent_at_ms, m.client_message_id, m.sender_endpoint
+		FROM cloud_messages m JOIN conversations c
+			ON (CASE WHEN m.sender_email = ? THEN m.recipient_email ELSE m.sender_email END) = c.counterpart AND m.sent_at_ms = c.latest
+		ORDER BY m.sent_at_ms DESC, m.id DESC LIMIT ? OFFSET ?`,
+		userEmail, userEmail, userEmail, startMS, userEmail, pageSize+1, offset,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var messages []CloudMessage
+	for rows.Next() {
+		message, err := scanCloudMessage(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		counterpart := message.SenderEmail
+		if strings.EqualFold(counterpart, userEmail) {
+			counterpart = message.RecipientEmail
+		}
+		key := strings.ToLower(counterpart)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		messages = append(messages, *message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(messages) > pageSize
+	if hasMore {
+		messages = messages[:pageSize]
+	}
+	return messages, hasMore, nil
 }

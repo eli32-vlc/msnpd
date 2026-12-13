@@ -6948,9 +6948,21 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 		t.Fatalf("unexpected MSNP24 message payload %q", delivered.Payload)
 	}
 
-	alice.sendPayload("PNG", []string{"7", "CON"}, msnp24Payload(nil, ""))
+	bob.sendPayload("GET", []string{"6", `MSGR\MESSAGESBYCONVERSATION`}, msnp24Payload(bobRegistration, `<messagesbyconversation><id>8:live:alice</id><start>0</start><pagesize>100</pagesize></messagesbyconversation>`))
+	history := bob.expect("GET")
+	if !bytes.Contains(history.Payload, []byte("<content>hello from msnp24</content>")) || !bytes.Contains(history.Payload, []byte("<from>8:live:alice;epid={aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}</from>")) || !bytes.Contains(history.Payload, []byte("<hasmore>False</hasmore>")) {
+		t.Fatalf("unexpected MSNP24 conversation history %q", history.Payload)
+	}
+
+	alice.sendPayload("GET", []string{"7", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(aliceRegistration, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
+	recent := alice.expect("GET")
+	if !bytes.Contains(recent.Payload, []byte("<id>8:live:bob</id>")) || !bytes.Contains(recent.Payload, []byte("<content>hello from msnp24</content>")) {
+		t.Fatalf("unexpected MSNP24 recent conversations %q", recent.Payload)
+	}
+
+	alice.sendPayload("PNG", []string{"8", "CON"}, msnp24Payload(nil, ""))
 	pong := alice.expect("PNG")
-	if len(pong.Args) != 2 || pong.Args[0] != "7" || pong.Args[1] != "CON" {
+	if len(pong.Args) != 2 || pong.Args[0] != "8" || pong.Args[1] != "CON" {
 		t.Fatalf("unexpected MSNP24 PNG response %#v", pong.Args)
 	}
 }

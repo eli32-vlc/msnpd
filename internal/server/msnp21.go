@@ -283,6 +283,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	selfMessage := NormalizeEmail(recipient.Email) == NormalizeEmail(n.user.Email)
+	var cloudMessage *CloudMessage
 	if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") && !selfMessage {
 		n.send("201", trid)
 		return
@@ -293,6 +294,15 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 			n.send("201", trid)
 			return
 		}
+		messageType := inner["message-type"]
+		if messageType == "Text" || messageType == "RichText" {
+			var err error
+			cloudMessage, err = n.server.store.SaveCloudMessage(n.user.Email, recipient.Email, messageType, string(body), inner["client-message-id"], n.machineGUID)
+			if err != nil {
+				n.send("500", trid)
+				return
+			}
+		}
 	}
 	delivered := false
 	recipientSessions := n.server.hub.notificationSessions(recipient.Email)
@@ -301,7 +311,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 			continue
 		}
 		if viewer.dialect == 24 {
-			wrapped, ok := msnp24WrappedMSNP21Payload(payload, viewer.msnp24Context)
+			wrapped, ok := msnp24WrappedMSNP21Payload(msnp24AugmentMSNP21Payload(payload, cloudMessage, n.user.DisplayName), viewer.msnp24Context)
 			if ok && viewer.sendPayload("SDG", []string{"0", "MSGR"}, wrapped) == nil {
 				delivered = true
 			}

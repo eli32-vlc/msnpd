@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -301,6 +302,24 @@ func msnp24InnerFromMSNP21(payload []byte) ([]byte, bool) {
 	return rewriteMSNP24Routing(payload, msnp24AddressFromMSNP21)
 }
 
+func msnp24AugmentMSNP21Payload(payload []byte, message *CloudMessage, senderName string) []byte {
+	if message == nil {
+		return payload
+	}
+	parts := bytes.SplitN(payload, []byte("\r\n\r\n"), 4)
+	if len(parts) != 4 {
+		return payload
+	}
+	inner := string(parts[2])
+	if strings.Contains(strings.ToLower(inner), "message-id:") {
+		return payload
+	}
+	timestamp := time.UnixMilli(message.SentAtMS).UTC().Format("2006-01-02T15:04:05Z")
+	metadata := "Message-ID: " + strconv.FormatInt(message.SentAtMS, 10) + "\r\nIM-Display-Name: " + senderName + "\r\nRelationship-Type: Explicit\r\nIs-Active: true\r\nOriginal-Arrival-Time: " + timestamp + "\r\n"
+	parts[2] = []byte(inner + metadata)
+	return bytes.Join(parts, []byte("\r\n\r\n"))
+}
+
 func msnp24WrappedMSNP21Payload(payload []byte, context string) ([]byte, bool) {
 	converted, ok := msnp24InnerFromMSNP21(payload)
 	if !ok {
@@ -430,6 +449,70 @@ func (n *notificationSession) handleMSNP24SDG(trid string, args []string, payloa
 	return true
 }
 
+const msnp24SyncStatePrefix = "6d73706e64"
+
+func msnp24EncodeSyncState(offset int) string {
+	if offset < 0 {
+		offset = 0
+	}
+	return fmt.Sprintf("%s%08x", msnp24SyncStatePrefix, offset)
+}
+
+func msnp24DecodeSyncState(value string) int {
+	if len(value) != len(msnp24SyncStatePrefix)+8 || !strings.HasPrefix(value, msnp24SyncStatePrefix) {
+		return 0
+	}
+	offset, err := strconv.ParseInt(value[len(msnp24SyncStatePrefix):], 16, 32)
+	if err != nil || offset < 0 {
+		return 0
+	}
+	return int(offset)
+}
+
+func msnp24XMLInt64(root *xmlNode, name string, fallback int64) int64 {
+	text := xmlText(xmlChild(root, name))
+	if text == "" {
+		return fallback
+	}
+	value, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || value < 0 {
+		return fallback
+	}
+	return value
+}
+
+func msnp24XMLPageSize(root *xmlNode) int {
+	value := int(msnp24XMLInt64(root, "pagesize", 100))
+	if value < 1 {
+		return 100
+	}
+	if value > 100 {
+		return 100
+	}
+	return value
+}
+
+func msnp24CloudMessageXML(message CloudMessage) string {
+	from := "8:" + msnp24LiveID(message.SenderEmail)
+	if endpoint := strings.TrimSpace(message.SenderEndpoint); endpoint != "" {
+		from += ";epid=" + endpoint
+	}
+	timestamp := time.UnixMilli(message.SentAtMS).UTC().Format("2006-01-02T15:04:05.000Z")
+	out := `<message><messageid>` + strconv.FormatInt(message.SentAtMS, 10) + `</messageid><originalarrivaltime>` + timestamp + `</originalarrivaltime><from>` + xmlEscape(from) + `</from><messagetype>` + xmlEscape(message.MessageType) + `</messagetype><content>` + xmlEscape(message.Body) + `</content>`
+	if message.ClientMessageID != "" {
+		out += `<clientmessageid>` + xmlEscape(message.ClientMessageID) + `</clientmessageid>`
+	}
+	out += `<composetime>` + timestamp + `</composetime></message>`
+	return out
+}
+
+func msnp24CloudCounterpart(userEmail string, message CloudMessage) string {
+	if strings.EqualFold(message.SenderEmail, userEmail) {
+		return message.RecipientEmail
+	}
+	return message.SenderEmail
+}
+
 func (n *notificationSession) handleMSNP24GET(trid string, args []string, payload []byte) bool {
 	if n.user == nil || len(args) != 1 {
 		return false
@@ -448,12 +531,51 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		if root.name != "recentconversations" {
 			return false
 		}
-		response = `<recentconversations-response><conversations></conversations><syncstate></syncstate><hasmore>False</hasmore></recentconversations-response>`
+		start := msnp24XMLInt64(root, "start", 0)
+		pageSize := msnp24XMLPageSize(root)
+		offset := msnp24DecodeSyncState(xmlText(xmlChild(root, "syncstate")))
+		messages, hasMore, err := n.server.store.RecentCloudConversations(n.user.Email, start, offset, pageSize)
+		if err != nil {
+			return false
+		}
+		var conversations strings.Builder
+		for _, message := range messages {
+			counterpart := msnp24CloudCounterpart(n.user.Email, message)
+			conversations.WriteString(`<conversation><id>8:` + xmlEscape(msnp24LiveID(counterpart)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages></conversation>`)
+		}
+		nextOffset := offset + len(messages)
+		hasMoreText := "False"
+		if hasMore {
+			hasMoreText = "True"
+		}
+		response = `<recentconversations-response><conversations>` + conversations.String() + `</conversations><syncstate>` + msnp24EncodeSyncState(nextOffset) + `</syncstate><hasmore>` + hasMoreText + `</hasmore></recentconversations-response>`
 	case `MSGR\MESSAGESBYCONVERSATION`:
 		if root.name != "messagesbyconversation" || xmlText(xmlChild(root, "id")) == "" {
 			return false
 		}
-		response = `<messagesbyconversation-response><id>` + xmlEscape(xmlText(xmlChild(root, "id"))) + `</id><messages></messages><messagessyncstate></messagessyncstate><hasmore>False</hasmore></messagesbyconversation-response>`
+		id := xmlText(xmlChild(root, "id"))
+		entity := strings.TrimPrefix(id, "8:")
+		otherEmail, ok := n.resolveMSNP24Entity(entity)
+		if !ok {
+			return false
+		}
+		start := msnp24XMLInt64(root, "start", 0)
+		pageSize := msnp24XMLPageSize(root)
+		offset := msnp24DecodeSyncState(xmlText(xmlChild(root, "messagessyncstate")))
+		messages, hasMore, err := n.server.store.CloudMessagesByConversation(n.user.Email, otherEmail, start, offset, pageSize)
+		if err != nil {
+			return false
+		}
+		var messageXML strings.Builder
+		for _, message := range messages {
+			messageXML.WriteString(msnp24CloudMessageXML(message))
+		}
+		nextOffset := offset + len(messages)
+		hasMoreText := "False"
+		if hasMore {
+			hasMoreText = "True"
+		}
+		response = `<messagesbyconversation-response><id>` + xmlEscape(id) + `</id><messages>` + messageXML.String() + `</messages><messagessyncstate>` + msnp24EncodeSyncState(nextOffset) + `</messagessyncstate><hasmore>` + hasMoreText + `</hasmore></messagesbyconversation-response>`
 	default:
 		return false
 	}
