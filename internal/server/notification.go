@@ -899,7 +899,7 @@ func clientVersionInfoForCVR(dialect int, args []string) (latest, minimum, downl
 		}
 	}
 	latest, minimum, downloadURL, infoURL = clientVersionInfo(dialect)
-	if len(args) > 6 && args[6] != "" {
+	if dialect < 22 && len(args) > 6 && args[6] != "" {
 		return args[6], args[6], downloadURL, infoURL
 	}
 	return latest, minimum, downloadURL, infoURL
@@ -907,6 +907,8 @@ func clientVersionInfoForCVR(dialect int, args []string) (latest, minimum, downl
 
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {
 	switch {
+	case dialect >= 22:
+		return "1.0.0000", "1.0.0000", "http://msgr.dlservice.microsoft.com", "http://download.live.com/?sku=messenger"
 	case dialect >= 19:
 		return "15.4.3538.0513", "15.4.3538.0513", "http://msgruser.dlservice.microsoft.com/download/0/9/7/0974F7CD-D082-46FE-922D-806670345793/en/wlsetup-cvr.exe", "http://download.live.com/?sku=messenger"
 	case dialect >= 18:

@@ -6702,6 +6702,33 @@ func TestHTTPGatewayWEBLogin(t *testing.T) {
 	}
 }
 
+func TestHTTPGatewayMSNP22WEBLogin(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
+	alice := openGatewayTestClient(t, cfg, "NS")
+	alice.send("VER", "1", "MSNP22", "CVR0")
+	ver := alice.expect("VER")
+	if len(ver.Args) != 2 || ver.Args[1] != "MSNP22" {
+		t.Fatalf("unexpected MSNP22 VER response %#v", ver.Args)
+	}
+	alice.send("CVR", "2", "0x0809", "winnt", "6.2.0", "i386", "MoShClient", "16.4.4206.0722", "MoShClient", "alice@example.com", "0")
+	cvr := alice.expect("CVR")
+	if len(cvr.Args) != 6 || cvr.Args[1] != "1.0.0000" || cvr.Args[2] != "1.0.0000" || cvr.Args[3] != "1.0.0000" {
+		t.Fatalf("unexpected MSNP22 CVR response %#v", cvr.Args)
+	}
+	alice.sendWithHeaders("USR", []string{"3", "WEB", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"}, map[string]string{
+		"X-MSN-Auth":         "Use-X-MSN-SslAuthToken",
+		"X-MSN-SslAuthToken": token,
+	})
+	response := alice.expect("USR")
+	if len(response.Args) < 4 || response.Args[1] != "OK" || response.Args[2] != "alice@example.com" {
+		t.Fatalf("unexpected MSNP22 WEB login response %#v", response.Args)
+	}
+}
+
 func TestHTTPGatewayRejectsUnknownSession(t *testing.T) {
 	cfg, _ := startTestServer(t)
 	req, err := http.NewRequest(http.MethodPost, "http://"+cfg.HTTPAuthAddr+"/gateway/gateway.dll?SessionID=123456789.12345", nil)
