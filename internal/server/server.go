@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rsa"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -109,6 +110,16 @@ func (s *Server) Run(ctx context.Context) error {
 			cancel()
 		}
 	}()
+	if s.cfg.MSNP24TLSAddr != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.listenMSNP24TLS(ctx); err != nil {
+				errCh <- fmt.Errorf("MSNP24 TLS listener %s: %w", s.cfg.MSNP24TLSAddr, err)
+				cancel()
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
@@ -146,6 +157,36 @@ func (s *Server) listen(ctx context.Context, name, addr string, handler func(*wi
 		}
 		wc := newWireConn(nc)
 		go handler(wc)
+	}
+}
+
+func (s *Server) listenMSNP24TLS(ctx context.Context) error {
+	certificate, err := tls.LoadX509KeyPair(s.cfg.MSNP24TLSCert, s.cfg.MSNP24TLSKey)
+	if err != nil {
+		return err
+	}
+	lc := net.ListenConfig{}
+	ln, err := lc.Listen(ctx, "tcp", s.cfg.MSNP24TLSAddr)
+	if err != nil {
+		return err
+	}
+	s.setBoundAddr("msnp24tls", ln.Addr().String())
+	defer ln.Close()
+	go func() {
+		<-ctx.Done()
+		ln.Close()
+	}()
+	tlsConfig := &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS10}
+	for {
+		nc, err := ln.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		wc := newWireConn(tls.Server(nc, tlsConfig))
+		go s.serveNotification(wc)
 	}
 }
 

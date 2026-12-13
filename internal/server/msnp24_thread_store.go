@@ -93,7 +93,7 @@ func (s *Store) MSNP24Thread(id string) (*MSNP24Thread, error) {
 		return nil, err
 	}
 	rows, err := s.db.Query(
-		`SELECT u.email, m.role, m.capabilities FROM msnp24_thread_members m JOIN users u ON u.id = m.user_id WHERE m.thread_id = ? ORDER BY u.email`,
+		`SELECT u.email, m.role, m.capabilities, m.created_at_ms, m.updated_at_ms FROM msnp24_thread_members m JOIN users u ON u.id = m.user_id WHERE m.thread_id = ? ORDER BY u.email`,
 		id,
 	)
 	if err != nil {
@@ -102,7 +102,7 @@ func (s *Store) MSNP24Thread(id string) (*MSNP24Thread, error) {
 	defer rows.Close()
 	for rows.Next() {
 		var member MSNP24ThreadMember
-		if err := rows.Scan(&member.Email, &member.Role, &member.Capabilities); err != nil {
+		if err := rows.Scan(&member.Email, &member.Role, &member.Capabilities, &member.CreatedAtMS, &member.UpdatedAtMS); err != nil {
 			return nil, err
 		}
 		thread.Members = append(thread.Members, member)
@@ -217,7 +217,7 @@ func (s *Store) CreateMSNP24Thread(creatorEmail string, input []MSNP24ThreadMemb
 }
 
 func loadMSNP24ThreadMembersTx(tx *sql.Tx, threadID string) (map[string]MSNP24ThreadMember, map[string]int64, error) {
-	rows, err := tx.Query(`SELECT u.email, u.id, m.role, m.capabilities FROM msnp24_thread_members m JOIN users u ON u.id = m.user_id WHERE m.thread_id = ?`, threadID)
+	rows, err := tx.Query(`SELECT u.email, u.id, m.role, m.capabilities, m.created_at_ms, m.updated_at_ms FROM msnp24_thread_members m JOIN users u ON u.id = m.user_id WHERE m.thread_id = ?`, threadID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -227,7 +227,7 @@ func loadMSNP24ThreadMembersTx(tx *sql.Tx, threadID string) (map[string]MSNP24Th
 	for rows.Next() {
 		var member MSNP24ThreadMember
 		var userID int64
-		if err := rows.Scan(&member.Email, &userID, &member.Role, &member.Capabilities); err != nil {
+		if err := rows.Scan(&member.Email, &userID, &member.Role, &member.Capabilities, &member.CreatedAtMS, &member.UpdatedAtMS); err != nil {
 			return nil, nil, err
 		}
 		members[member.Email] = member
@@ -319,6 +319,9 @@ func (s *Store) UpdateMSNP24Thread(actorEmail, threadID string, topic *string, i
 				return nil, ErrMSNP24ThreadInvalid
 			}
 			if _, err := tx.Exec(`INSERT INTO msnp24_thread_members (thread_id, user_id, role, capabilities, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?)`, threadID, targetID, update.Role, update.Capabilities, now, now); err != nil {
+				return nil, err
+			}
+			if _, err := tx.Exec(`DELETE FROM msnp24_thread_departures WHERE thread_id = ? AND user_id = ?`, threadID, targetID); err != nil {
 				return nil, err
 			}
 			members[update.Email] = update
@@ -429,6 +432,9 @@ func (s *Store) DeleteMSNP24ThreadMembers(actorEmail, threadID string, targets [
 		if _, err := tx.Exec(`DELETE FROM msnp24_thread_members WHERE thread_id = ? AND user_id = ?`, threadID, userIDs[target]); err != nil {
 			return nil, err
 		}
+		if _, err := tx.Exec(`INSERT INTO msnp24_thread_departures (thread_id, user_id, left_at_ms) VALUES (?, ?, ?) ON CONFLICT(thread_id, user_id) DO UPDATE SET left_at_ms = excluded.left_at_ms`, threadID, userIDs[target], time.Now().UnixMilli()); err != nil {
+			return nil, err
+		}
 		delete(members, target)
 		change.Removed = append(change.Removed, target)
 	}
@@ -451,4 +457,17 @@ func (s *Store) DeleteMSNP24ThreadMembers(actorEmail, threadID string, targets [
 		change.Thread = thread
 	}
 	return change, nil
+}
+
+func (s *Store) MSNP24ThreadDeparture(threadID, email string) (int64, error) {
+	threadID, ok := normalizeMSNP24ThreadID(threadID)
+	if !ok {
+		return 0, ErrMSNP24ThreadNotFound
+	}
+	var leftAt int64
+	err := s.db.QueryRow(`SELECT d.left_at_ms FROM msnp24_thread_departures d JOIN users u ON u.id = d.user_id WHERE d.thread_id = ? AND u.email = ?`, threadID, NormalizeEmail(email)).Scan(&leftAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return leftAt, err
 }

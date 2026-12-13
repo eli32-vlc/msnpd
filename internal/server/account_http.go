@@ -588,23 +588,33 @@ func (s *Server) handlePassportWebLogin(w http.ResponseWriter, r *http.Request) 
 	setPassportCookie(w, r, "MSPSec", messengerToken, expiry)
 	setPassportCookie(w, r, "WLSSC", messengerToken, expiry)
 	setPassportCookie(w, r, "RPSTAuth", rpstToken, expiry)
-	if values.Get("response_type") == "token" && values.Get("redirect_uri") != "" {
-		if !validOAuthScope(values.Get("scope")) || !allowedOAuthRedirect(values.Get("redirect_uri"), s.notificationHTTPBaseURL()) {
+	responseType := passportWebLoginValue(r, values, "response_type")
+	redirectURI := passportWebLoginValue(r, values, "redirect_uri")
+	if responseType == "token" && redirectURI != "" {
+		scope := passportWebLoginValue(r, values, "scope")
+		if !validOAuthScope(scope) || !allowedOAuthRedirect(redirectURI, s.notificationHTTPBaseURL()) {
 			writeAccountPage(w, http.StatusBadRequest, "Sign in", `<p class="error">The OAuth sign-in request is invalid.</p>`)
 			return
 		}
-		if !s.redirectOAuthAuthorize(w, values.Get("redirect_uri"), user, values.Get("scope"), values.Get("state")) {
+		if !s.redirectOAuthAuthorize(w, redirectURI, user, scope, passportWebLoginValue(r, values, "state")) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 		return
 	}
-	if target := allowedPassportWReply(values.Get("wreply"), s.notificationHTTPBaseURL()); target != "" {
+	if target := allowedPassportWReply(passportWebLoginValue(r, values, "wreply"), s.notificationHTTPBaseURL()); target != "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(passportWebSigninSuccessHTML(target, messengerToken, values.Get("wctx")))
+		_, _ = w.Write(passportWebSigninSuccessHTML(target, messengerToken, passportWebLoginValue(r, values, "wctx")))
 		return
 	}
 	writeAccountPage(w, http.StatusOK, "Sign in", `<p class="success">Signed in as `+html.EscapeString(user.Email)+`.</p>`)
+}
+
+func passportWebLoginValue(r *http.Request, values url.Values, key string) string {
+	if value := values.Get(key); value != "" {
+		return value
+	}
+	return r.URL.Query().Get(key)
 }
 
 func (s *Server) handleInlineSignup(w http.ResponseWriter, r *http.Request) {

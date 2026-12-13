@@ -117,6 +117,8 @@ type MSNP24ThreadMember struct {
 	Email        string
 	Role         string
 	Capabilities int
+	CreatedAtMS  int64
+	UpdatedAtMS  int64
 }
 
 type MSNP24Thread struct {
@@ -248,6 +250,8 @@ const (
 	tokenDomainOAuthRefresh   = "oauth-refresh.live.com"
 	tokenDomainLiveSSL        = "service::ssl.live.com::MBI_SSL"
 	tokenDomainChatService    = "service::chatservice.live.com::MBI_SSL"
+	tokenDomainSkype          = "service::skype.com::MBI_SSL"
+	tokenDomainSkypeWeb       = "api.skype.com"
 )
 
 type Store struct {
@@ -503,6 +507,12 @@ func (s *Store) migrate() error {
 			capabilities INTEGER NOT NULL DEFAULT 1,
 			created_at_ms INTEGER NOT NULL,
 			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (thread_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_thread_departures (
+			thread_id TEXT NOT NULL REFERENCES msnp24_threads(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			left_at_ms INTEGER NOT NULL,
 			PRIMARY KEY (thread_id, user_id)
 		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
@@ -4056,12 +4066,21 @@ func threadCloudConversationID(threadID string) string {
 	return "thread:" + strings.ToLower(strings.TrimSpace(threadID))
 }
 
-func validCloudMessageInput(senderEmail, messageType, body, clientMessageID string) bool {
-	return ValidEmail(NormalizeEmail(senderEmail)) && len(body) <= maxCloudMessageBodyBytes && len(clientMessageID) <= 64 && (messageType == "Text" || messageType == "RichText")
+func validCloudMessageType(messageType string) bool {
+	return messageType == "Text" || messageType == "RichText" || strings.HasPrefix(messageType, "ThreadActivity/")
 }
 
-func (s *Store) saveCloudMessageCopies(senderEmail, conversationID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
-	senderEmail = NormalizeEmail(senderEmail)
+func validCloudMessageInput(senderEmail, messageType, body, clientMessageID string) bool {
+	_, senderIsThread := normalizeMSNP24ThreadID(senderEmail)
+	return (ValidEmail(NormalizeEmail(senderEmail)) || senderIsThread) && len(body) <= maxCloudMessageBodyBytes && len(clientMessageID) <= 64 && validCloudMessageType(messageType)
+}
+
+func (s *Store) saveCloudMessageCopies(senderEmail, conversationID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string, sentAtMS int64) (*CloudMessage, error) {
+	if threadSender, ok := normalizeMSNP24ThreadID(senderEmail); ok {
+		senderEmail = threadSender
+	} else {
+		senderEmail = NormalizeEmail(senderEmail)
+	}
 	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
 	if !validCloudMessageInput(senderEmail, messageType, body, clientMessageID) || conversationID == "" || len(conversationID) > 256 || len(ownerEmails) == 0 || len(ownerEmails) > maxCloudConversationOwners {
 		return nil, errors.New("invalid cloud message")
@@ -4076,7 +4095,9 @@ func (s *Store) saveCloudMessageCopies(senderEmail, conversationID string, owner
 		seen[ownerEmail] = true
 		owners = append(owners, ownerEmail)
 	}
-	sentAtMS := time.Now().UnixMilli()
+	if sentAtMS <= 0 {
+		sentAtMS = time.Now().UnixMilli()
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -4129,11 +4150,15 @@ func (s *Store) SaveCloudMessage(senderEmail, recipientEmail, messageType, body,
 	if recipientEmail != senderEmail {
 		owners = append(owners, recipientEmail)
 	}
-	return s.saveCloudMessageCopies(senderEmail, directCloudConversationID(senderEmail, recipientEmail), owners, messageType, body, clientMessageID, senderEndpoint)
+	return s.saveCloudMessageCopies(senderEmail, directCloudConversationID(senderEmail, recipientEmail), owners, messageType, body, clientMessageID, senderEndpoint, 0)
 }
 
 func (s *Store) SaveCloudThreadMessage(senderEmail, threadID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
-	return s.saveCloudMessageCopies(senderEmail, threadCloudConversationID(threadID), ownerEmails, messageType, body, clientMessageID, senderEndpoint)
+	return s.saveCloudMessageCopies(senderEmail, threadCloudConversationID(threadID), ownerEmails, messageType, body, clientMessageID, senderEndpoint, 0)
+}
+
+func (s *Store) SaveCloudThreadActivity(threadID string, ownerEmails []string, messageType, body string, eventTimeMS int64) (*CloudMessage, error) {
+	return s.saveCloudMessageCopies(threadID, threadCloudConversationID(threadID), ownerEmails, messageType, body, "", "", eventTimeMS)
 }
 
 func validateCloudMessagePage(pageSize, offset int) bool {

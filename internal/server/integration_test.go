@@ -5,12 +5,19 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -182,6 +189,9 @@ func startTestServerWithConfig(t *testing.T, cfg Config) (Config, *Store) {
 	cfg.NotificationAddr = waitForServerListener(t, server, "notification")
 	cfg.SwitchboardAddr = waitForServerListener(t, server, "switchboard")
 	cfg.HTTPAuthAddr = waitForServerListener(t, server, "httpauth")
+	if cfg.MSNP24TLSAddr != "" {
+		cfg.MSNP24TLSAddr = waitForServerListener(t, server, "msnp24tls")
+	}
 	return cfg, store
 }
 
@@ -196,6 +206,40 @@ func waitForServerListener(t *testing.T, server *Server, name string) string {
 	}
 	t.Fatalf("%s listener did not start", name)
 	return ""
+}
+
+func writeTestTLSCertificate(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "cert.pem")
+	keyPath = filepath.Join(dir, "key.pem")
+	certData := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyData := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(certPath, certData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, keyData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
 }
 
 func TestPPCRLConfigEndpointServesConfiguredFile(t *testing.T) {
@@ -5419,7 +5463,11 @@ func TestSOAPABDeleteRemovesAddressBookState(t *testing.T) {
 		t.Fatal(err)
 	}
 	abID := `<abId>00000000-0000-0000-0000-000000000000</abId>`
-	syncCursor := soapTimeFromMilli(time.Now().UnixMilli())
+	watermarkMS, err := store.addressBookMaxSyncTime("alice@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncCursor := soapTimeFromMilli(watermarkMS)
 	deleteAB := soapServiceRequest(t, cfg, "/abservice/abservice.asmx", "ABDelete", token, abID)
 	defer deleteAB.Body.Close()
 	deleteBody, err := io.ReadAll(deleteAB.Body)
@@ -6753,6 +6801,86 @@ func TestHTTPGatewayMSNP22WEBLogin(t *testing.T) {
 	}
 }
 
+func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	accessToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainSkype, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.PostForm("http://"+cfg.HTTPAuthAddr+"/rps/skypetoken", url.Values{
+		"access_token":  {accessToken},
+		"partner":       {"999"},
+		"scopes":        {"client"},
+		"clientVersion": {"0/7.12.0.101/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokenResponse struct {
+		SkypeToken string `json:"skypetoken"`
+		ExpiresIn  int    `json:"expiresIn"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&tokenResponse); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || tokenResponse.SkypeToken == "" || tokenResponse.ExpiresIn <= 0 {
+		t.Fatalf("unexpected Skype token response status=%d body=%+v", resp.StatusCode, tokenResponse)
+	}
+
+	request, err := http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/users/self/profile", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Skypetoken", tokenResponse.SkypeToken)
+	resp, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || profile["username"] != "live:alice" || profile["displayname"] != "Alice" {
+		t.Fatalf("unexpected Skype self profile status=%d body=%v", resp.StatusCode, profile)
+	}
+
+	request, err = http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/contacts/v2/users/live:alice/contacts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Skypetoken", tokenResponse.SkypeToken)
+	resp, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var contactsResponse struct {
+		Contacts []struct {
+			MRI         string `json:"mri"`
+			DisplayName string `json:"display_name"`
+			Authorized  bool   `json:"authorized"`
+			Blocked     bool   `json:"blocked"`
+		} `json:"contacts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&contactsResponse); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(contactsResponse.Contacts) != 1 || contactsResponse.Contacts[0].MRI != "8:live:bob" || contactsResponse.Contacts[0].DisplayName != "Bob" || !contactsResponse.Contacts[0].Authorized || contactsResponse.Contacts[0].Blocked {
+		t.Fatalf("unexpected Skype contacts status=%d body=%+v", resp.StatusCode, contactsResponse)
+	}
+}
+
 func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
@@ -6907,6 +7035,9 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", "legacy offline message", "", 1); err != nil {
+		t.Fatal(err)
+	}
 
 	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
 	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
@@ -6965,6 +7096,12 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	if len(pong.Args) != 2 || pong.Args[0] != "8" || pong.Args[1] != "CON" {
 		t.Fatalf("unexpected MSNP24 PNG response %#v", pong.Args)
 	}
+
+	alice.sendPayload("OUT", []string{"9", "CON"}, msnp24Payload(aliceRegistration, ""))
+	offline := bob.expect("NFY")
+	if len(offline.Args) != 2 || offline.Args[1] != `MSGR\PUT` || !bytes.Contains(offline.Payload, []byte("<Status></Status>")) || bytes.Contains(offline.Payload, []byte("<Status>FLN</Status>")) {
+		t.Fatalf("unexpected MSNP24 offline presence notification args=%#v payload=%q", offline.Args, offline.Payload)
+	}
 }
 
 func TestPassportOAuthAuthorizeTokenAndMSNP24Ticket(t *testing.T) {
@@ -6993,15 +7130,10 @@ func TestPassportOAuthAuthorizeTokenAndMSNP24Ticket(t *testing.T) {
 	}
 
 	form := url.Values{
-		"login":         {"alice@example.com"},
-		"passwd":        {"secret"},
-		"client_id":     {"00000000480BC46C"},
-		"scope":         {scope},
-		"response_type": {"token"},
-		"redirect_uri":  {redirectURI},
-		"state":         {"999"},
+		"login":  {"alice@example.com"},
+		"passwd": {"secret"},
 	}
-	resp, err = client.PostForm("http://"+cfg.HTTPAuthAddr+"/ppsecure/post.srf", form)
+	resp, err = client.PostForm("http://"+cfg.HTTPAuthAddr+"/ppsecure/post.srf?"+authorizeQuery.Encode(), form)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -8374,5 +8506,53 @@ func TestHTTPGatewayMSNP24Threads(t *testing.T) {
 	formerMemberThreads := bob.expect("GET")
 	if bytes.Contains(formerMemberThreads.Payload, []byte("<mri>8:live:alice</mri>")) || !bytes.Contains(formerMemberThreads.Payload, []byte("<code>404</code>")) {
 		t.Fatalf("former MSNP24 thread member retained access %q", formerMemberThreads.Payload)
+	}
+
+	bob.sendPayload("GET", []string{"10", `MSGR\MESSAGESBYCONVERSATION`}, msnp24Payload(bobRegistration, `<messagesbyconversation><id>`+threadID+`</id><start>0</start><pagesize>100</pagesize></messagesbyconversation>`))
+	formerHistory := bob.expect("GET")
+	for _, expected := range [][]byte{
+		[]byte("<messagetype>ThreadActivity/DeleteMember</messagetype>"),
+		[]byte("<messagetype>ThreadActivity/TopicUpdate</messagetype>"),
+		[]byte("<content>hello thread</content>"),
+		[]byte("<from>" + threadID + "</from>"),
+	} {
+		if !bytes.Contains(formerHistory.Payload, expected) {
+			t.Fatalf("MSNP24 former-member history missing %q in %q", expected, formerHistory.Payload)
+		}
+	}
+
+	bob.sendPayload("GET", []string{"11", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(bobRegistration, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
+	formerRecent := bob.expect("GET")
+	if !bytes.Contains(formerRecent.Payload, []byte("<messagetype>ThreadActivity/DeleteMember</messagetype>")) || !bytes.Contains(formerRecent.Payload, []byte("<thread><lastjoinat>")) || !bytes.Contains(formerRecent.Payload, []byte("<topic>Test topic</topic>")) {
+		t.Fatalf("unexpected MSNP24 former-member recent thread state %q", formerRecent.Payload)
+	}
+}
+
+func TestMSNP24TLSListener(t *testing.T) {
+	base := DefaultConfig()
+	certPath, keyPath := writeTestTLSCertificate(t)
+	base.MSNP24TLSAddr = "127.0.0.1:0"
+	base.MSNP24TLSCert = certPath
+	base.MSNP24TLSKey = keyPath
+	cfg, _ := startTestServerWithConfig(t, base)
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("test certificate did not parse")
+	}
+	conn, err := tls.Dial("tcp", cfg.MSNP24TLSAddr, &tls.Config{RootCAs: roots, ServerName: "localhost", MinVersion: tls.VersionTLS10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := &testClient{conn: conn, r: bufio.NewReader(conn), w: bufio.NewWriter(conn), t: t}
+	connectBody := `<connect><ver>2</ver><agent><os>winnt</os><osVer>10.0</osVer><proc>x86</proc><lcid>en-us</lcid></agent></connect>`
+	client.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectBody))
+	response := client.expect("CNT")
+	if !bytes.Contains(response.Payload, []byte("<connect-response><ver>2</ver>")) {
+		t.Fatalf("unexpected MSNP24 TLS connect response %q", response.Payload)
 	}
 }

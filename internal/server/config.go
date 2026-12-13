@@ -22,6 +22,9 @@ type Config struct {
 	HTTPAuthPublicURL      string `yaml:"http_auth_public_url,omitempty"`
 	HTTPAuthTLSCert        string `yaml:"http_auth_tls_cert"`
 	HTTPAuthTLSKey         string `yaml:"http_auth_tls_key"`
+	MSNP24TLSAddr          string `yaml:"msnp24_tls_addr,omitempty"`
+	MSNP24TLSCert          string `yaml:"msnp24_tls_cert,omitempty"`
+	MSNP24TLSKey           string `yaml:"msnp24_tls_key,omitempty"`
 	HTTPAuthCRLFile        string `yaml:"http_auth_crl_file,omitempty"`
 	PPCRLConfigFile        string `yaml:"ppcrlconfig_file,omitempty"`
 	DatabasePath           string `yaml:"database_path"`
@@ -70,6 +73,12 @@ func LoadConfig(path string) (Config, error) {
 	}
 	if (cfg.HTTPAuthTLSCert == "") != (cfg.HTTPAuthTLSKey == "") {
 		return cfg, errors.New("http_auth_tls_cert and http_auth_tls_key must be configured together")
+	}
+	if (cfg.MSNP24TLSCert == "") != (cfg.MSNP24TLSKey == "") {
+		return cfg, errors.New("msnp24_tls_cert and msnp24_tls_key must be configured together")
+	}
+	if (cfg.MSNP24TLSAddr == "") != (cfg.MSNP24TLSCert == "") {
+		return cfg, errors.New("msnp24_tls_addr, msnp24_tls_cert, and msnp24_tls_key must be configured together")
 	}
 	if cfg.MPOPEndpointLimit < 0 {
 		return cfg, errors.New("mpop_endpoint_limit must not be negative")

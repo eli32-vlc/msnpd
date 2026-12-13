@@ -523,7 +523,9 @@ func msnp24XMLPageSize(root *xmlNode) int {
 
 func msnp24CloudMessageXML(message CloudMessage) string {
 	from := "8:" + msnp24LiveID(message.SenderEmail)
-	if endpoint := strings.TrimSpace(message.SenderEndpoint); endpoint != "" {
+	if threadSender, ok := normalizeMSNP24ThreadID(message.SenderEmail); ok {
+		from = threadSender
+	} else if endpoint := strings.TrimSpace(message.SenderEndpoint); endpoint != "" {
 		from += ";epid=" + endpoint
 	}
 	timestamp := time.UnixMilli(message.SentAtMS).UTC().Format("2006-01-02T15:04:05.000Z")
@@ -549,6 +551,33 @@ func msnp24CloudConversationXMLID(userEmail string, message CloudMessage) string
 		}
 	}
 	return "8:" + msnp24LiveID(message.SenderEmail)
+}
+
+func (n *notificationSession) msnp24CloudThreadXML(message CloudMessage) string {
+	if !strings.HasPrefix(message.ConversationID, "thread:") {
+		return ""
+	}
+	threadID := strings.TrimPrefix(message.ConversationID, "thread:")
+	thread, err := n.server.store.MSNP24Thread(threadID)
+	if err != nil {
+		return ""
+	}
+	lastJoinAt := thread.CreatedAtMS
+	for _, member := range thread.Members {
+		if strings.EqualFold(member.Email, n.user.Email) && member.CreatedAtMS > 0 {
+			lastJoinAt = member.CreatedAtMS
+			break
+		}
+	}
+	out := `<thread><lastjoinat>` + strconv.FormatInt(lastJoinAt, 10) + `</lastjoinat>`
+	if leftAt, err := n.server.store.MSNP24ThreadDeparture(thread.ID, n.user.Email); err == nil && leftAt > 0 {
+		out += `<lastleaveat>` + strconv.FormatInt(leftAt, 10) + `</lastleaveat>`
+	}
+	out += `<version>` + strconv.FormatInt(thread.VersionMS, 10) + `</version>`
+	if thread.Topic != "" {
+		out += `<topic>` + xmlEscape(thread.Topic) + `</topic>`
+	}
+	return out + `</thread>`
 }
 
 func (n *notificationSession) handleMSNP24GET(trid string, args []string, payload []byte) bool {
@@ -578,7 +607,7 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		}
 		var conversations strings.Builder
 		for _, message := range messages {
-			conversations.WriteString(`<conversation><id>` + xmlEscape(msnp24CloudConversationXMLID(n.user.Email, message)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages></conversation>`)
+			conversations.WriteString(`<conversation><id>` + xmlEscape(msnp24CloudConversationXMLID(n.user.Email, message)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages>` + n.msnp24CloudThreadXML(message) + `</conversation>`)
 		}
 		nextOffset := offset + len(messages)
 		hasMoreText := "False"
@@ -606,9 +635,6 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		if strings.HasPrefix(strings.ToLower(id), "19:") {
 			threadID, validThread := normalizeMSNP24ThreadID(id)
 			if !validThread {
-				return false
-			}
-			if _, _, membershipErr := n.server.store.MSNP24ThreadMembership(threadID, n.user.Email); membershipErr != nil {
 				return false
 			}
 			messages, hasMore, err = n.server.store.CloudThreadMessages(n.user.Email, threadID, start, offset, pageSize)

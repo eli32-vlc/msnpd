@@ -1,0 +1,173 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type skypeWebError struct {
+	Status skypeWebStatus `json:"status"`
+}
+
+type skypeWebStatus struct {
+	Code int    `json:"code"`
+	Text string `json:"text"`
+}
+
+func writeSkypeWebJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeSkypeWebError(w http.ResponseWriter, status int, text string) {
+	writeSkypeWebJSON(w, status, skypeWebError{Status: skypeWebStatus{Code: status, Text: text}})
+}
+
+func (s *Server) skypeWebUser(r *http.Request) (*User, bool) {
+	user, err := s.store.AuthenticateTokenIdentity(strings.TrimSpace(r.Header.Get("X-Skypetoken")), tokenDomainSkypeWeb)
+	return user, err == nil
+}
+
+func (s *Server) handleSkypeToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeSkypeWebError(w, http.StatusBadRequest, "The token request could not be read")
+		return
+	}
+	user, err := s.store.AuthenticateTokenIdentity(r.PostForm.Get("access_token"), tokenDomainSkype)
+	if err != nil {
+		writeSkypeWebError(w, http.StatusUnauthorized, "The Microsoft access token is invalid")
+		return
+	}
+	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainSkypeWeb, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeSkypeWebJSON(w, http.StatusOK, map[string]any{
+		"skypetoken": token,
+		"expiresIn":  86400,
+	})
+}
+
+func skypeWebProfileJSON(email, displayName string) map[string]any {
+	if displayName == "" {
+		displayName = email
+	}
+	return map[string]any{
+		"username":    msnp24LiveID(email),
+		"firstname":   displayName,
+		"lastname":    "",
+		"mood":        "",
+		"country":     "",
+		"city":        "",
+		"displayname": displayName,
+		"avatarUrl":   "",
+	}
+}
+
+func (s *Server) resolveSkypeWebUser(entity string) (*User, error) {
+	entity = strings.TrimSpace(entity)
+	entity = strings.TrimPrefix(entity, "8:")
+	if strings.HasPrefix(strings.ToLower(entity), "live:") {
+		entity = entity[len("live:"):]
+	}
+	if strings.Contains(entity, "@") {
+		return s.store.GetUser(NormalizeEmail(entity))
+	}
+	emails, err := s.store.EmailsByLocalPart(entity, 2)
+	if err != nil || len(emails) != 1 {
+		if err == nil {
+			err = errors.New("user not found")
+		}
+		return nil, err
+	}
+	return s.store.GetUser(emails[0])
+}
+
+func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.skypeWebUser(r)
+	if !ok {
+		writeSkypeWebError(w, http.StatusUnauthorized, "A valid Skype token is required")
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Path == "/users/self/profile" {
+		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(user.Email, user.DisplayName))
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/users/") && strings.HasSuffix(r.URL.Path, "/profile/public") {
+		entity := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/users/"), "/profile/public")
+		target, err := s.resolveSkypeWebUser(entity)
+		if err != nil {
+			writeSkypeWebError(w, http.StatusNotFound, "User not found")
+			return
+		}
+		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(target.Email, target.DisplayName))
+		return
+	}
+	http.NotFound(w, r)
+}
+
+func (s *Server) handleSkypeWebContacts(w http.ResponseWriter, r *http.Request) {
+	user, ok := s.skypeWebUser(r)
+	if !ok {
+		writeSkypeWebError(w, http.StatusUnauthorized, "A valid Skype token is required")
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !strings.HasPrefix(r.URL.Path, "/contacts/v2/users/") || !strings.HasSuffix(r.URL.Path, "/contacts") {
+		http.NotFound(w, r)
+		return
+	}
+	contacts, err := s.store.CombinedContacts(user.Email)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	items := make([]map[string]any, 0, len(contacts))
+	for _, contact := range contacts {
+		if !contact.Forward || contact.Deleted || contact.Block {
+			continue
+		}
+		displayName := contact.DisplayName
+		if displayName == "" {
+			if target, err := s.store.GetUser(contact.Email); err == nil {
+				displayName = target.DisplayName
+			}
+		}
+		if displayName == "" {
+			displayName = contact.Email
+		}
+		items = append(items, map[string]any{
+			"mri":          "8:" + msnp24LiveID(contact.Email),
+			"display_name": displayName,
+			"authorized":   true,
+			"blocked":      false,
+			"suggested":    false,
+			"profile": map[string]any{
+				"name": map[string]any{
+					"first":   displayName,
+					"surname": "",
+				},
+				"mood":       "",
+				"locations":  []any{},
+				"avatar_url": "",
+			},
+		})
+	}
+	writeSkypeWebJSON(w, http.StatusOK, map[string]any{"contacts": items})
+}

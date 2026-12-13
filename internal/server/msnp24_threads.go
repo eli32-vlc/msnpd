@@ -175,7 +175,7 @@ func (s *Server) msnp24RecipientSessions(emails []string) []*notificationSession
 	return sessions
 }
 
-func (s *Server) notifyMSNP24Thread(thread *MSNP24Thread, threadID string, recipients []string, activities []msnp24ThreadActivity) {
+func (s *Server) notifyMSNP24Thread(thread *MSNP24Thread, threadID string, recipients []string, activities []msnp24ThreadActivity) error {
 	if thread != nil {
 		threadID = thread.ID
 	}
@@ -188,12 +188,16 @@ func (s *Server) notifyMSNP24Thread(thread *MSNP24Thread, threadID string, recip
 		}
 	}
 	for _, activity := range activities {
+		if _, err := s.store.SaveCloudThreadActivity(threadID, recipients, activity.messageType, activity.body, activity.eventTimeMS); err != nil {
+			return err
+		}
 		inner := msnp24ThreadActivityInner(threadID, activity)
 		for _, session := range sessions {
 			headers := []msnp24Header{{name: "Context", value: session.msnp24Context}}
 			_ = session.sendPayload("SDG", []string{"0", "MSGR"}, msnp24Payload(headers, inner))
 		}
 	}
+	return nil
 }
 
 func (n *notificationSession) handleMSNP24ThreadPUT(trid string, root *xmlNode) bool {
@@ -215,7 +219,9 @@ func (n *notificationSession) handleMSNP24ThreadPUT(trid string, root *xmlNode) 
 			return false
 		}
 		eventTime := time.Now().UnixMilli()
-		n.server.notifyMSNP24Thread(thread, thread.ID, msnp24ThreadMemberEmails(thread), []msnp24ThreadActivity{msnp24ThreadAddMemberActivity(n.user.Email, thread.Members, eventTime)})
+		if err := n.server.notifyMSNP24Thread(thread, thread.ID, msnp24ThreadMemberEmails(thread), []msnp24ThreadActivity{msnp24ThreadAddMemberActivity(n.user.Email, thread.Members, eventTime)}); err != nil {
+			return false
+		}
 		return true
 	}
 	change, err := n.server.store.UpdateMSNP24Thread(n.user.Email, request.id, request.topic, members)
@@ -250,7 +256,9 @@ func (n *notificationSession) handleMSNP24ThreadPUT(trid string, root *xmlNode) 
 		activities = append(activities, msnp24ThreadTopicActivity(n.user.Email, *request.topic, eventTime))
 	}
 	if len(activities) > 0 {
-		n.server.notifyMSNP24Thread(change.Thread, request.id, change.Recipients, activities)
+		if err := n.server.notifyMSNP24Thread(change.Thread, request.id, change.Recipients, activities); err != nil {
+			return false
+		}
 	}
 	return true
 }
@@ -289,7 +297,9 @@ func (n *notificationSession) handleMSNP24ThreadDEL(trid string, root *xmlNode) 
 		return false
 	}
 	eventTime := time.Now().UnixMilli()
-	n.server.notifyMSNP24Thread(change.Thread, request.id, change.Recipients, []msnp24ThreadActivity{msnp24ThreadDeleteMemberActivity(n.user.Email, change.Removed, eventTime)})
+	if err := n.server.notifyMSNP24Thread(change.Thread, request.id, change.Recipients, []msnp24ThreadActivity{msnp24ThreadDeleteMemberActivity(n.user.Email, change.Removed, eventTime)}); err != nil {
+		return false
+	}
 	return true
 }
 

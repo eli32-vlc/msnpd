@@ -128,7 +128,7 @@ func splitMIMEHeaders(payload []byte) (mail.Header, []byte, bool) {
 }
 
 func (n *notificationSession) sendOIMSentNotification(message *OfflineMessage) {
-	if n.dialect < 11 {
+	if n.dialect < 11 || n.dialect == 24 {
 		return
 	}
 	mailData := offlineMailData([]OfflineMessage{*message}, true, false)
@@ -136,7 +136,7 @@ func (n *notificationSession) sendOIMSentNotification(message *OfflineMessage) {
 }
 
 func (n *notificationSession) sendInitialOIMMetadata() {
-	if n.dialect < 11 {
+	if n.dialect < 11 || n.dialect == 24 {
 		return
 	}
 	messages, err := n.server.store.OfflineMessages(n.user.Email)
@@ -228,7 +228,7 @@ func (s *Server) handleRSI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, session := range s.hub.notificationSessions(user.Email) {
-			if session.dialect >= 11 {
+			if session.dialect >= 11 && session.dialect != 24 {
 				_ = session.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, offlineDeletionNotification(deleted))
 			}
 		}

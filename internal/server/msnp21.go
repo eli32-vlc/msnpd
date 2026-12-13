@@ -190,6 +190,9 @@ func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
 func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bool, viewer *notificationSession) string {
 	selfViewer := viewer != nil && viewer.user != nil && NormalizeEmail(viewer.user.Email) == NormalizeEmail(changedUser.Email)
 	if !online || (!visibleStatus(status) && !selfViewer) {
+		if viewer != nil && viewer.dialect == 24 {
+			return `<user><s n="IM"><Status></Status></s></user>`
+		}
 		return `<user><s n="IM"><Status>FLN</Status></s></user>`
 	}
 	uux := h.userUUXPayload(changedUser.Email)
