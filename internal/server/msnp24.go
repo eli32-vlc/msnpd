@@ -468,8 +468,20 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 				n.updateServiceSubscription(contact.Email, mlForward, true)
 			}
 		}
+		subscribeHotmail := false
+		notifications := xmlChild(root, "notifications")
+		partners := xmlChild(notifications, "partners")
+		for _, partner := range xmlChildren(partners, "partner") {
+			if strings.EqualFold(xmlText(partner), "Hotmail") {
+				subscribeHotmail = true
+			}
+		}
 		if err := n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")); err != nil {
 			return false
+		}
+		if subscribeHotmail && !n.msnp24Hotmail {
+			n.msnp24Hotmail = true
+			n.sendInitialOIMMetadata()
 		}
 		n.server.hub.sendInitialPresence(n, trid)
 		return true

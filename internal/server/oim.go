@@ -127,16 +127,31 @@ func splitMIMEHeaders(payload []byte) (mail.Header, []byte, bool) {
 	return message.Header, body, true
 }
 
+func (n *notificationSession) sendHotmailPayload(payload []byte) {
+	if n.dialect == 24 {
+		if !n.msnp24Hotmail {
+			return
+		}
+		headers := []msnp24Header{{name: "Context", value: n.msnp24Context}}
+		_ = n.sendPayload("NFY", []string{"0", `MSGR\HOTMAIL`}, msnp24Payload(headers, string(payload)))
+		return
+	}
+	_ = n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
+}
+
 func (n *notificationSession) sendOIMSentNotification(message *OfflineMessage) {
-	if n.dialect < 11 || n.dialect == 24 {
+	if n.dialect < 11 {
 		return
 	}
 	mailData := offlineMailData([]OfflineMessage{*message}, true, false)
-	_ = n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, offlineMailNotification("text/x-msmsgsoimnotification", mailData))
+	n.sendHotmailPayload(offlineMailNotification("text/x-msmsgsoimnotification", mailData))
 }
 
 func (n *notificationSession) sendInitialOIMMetadata() {
-	if n.dialect < 11 || n.dialect == 24 {
+	if n.dialect < 11 {
+		return
+	}
+	if n.dialect == 24 && !n.msnp24Hotmail {
 		return
 	}
 	messages, err := n.server.store.OfflineMessages(n.user.Email)
@@ -144,7 +159,7 @@ func (n *notificationSession) sendInitialOIMMetadata() {
 		return
 	}
 	mailData := offlineMailData(messages, false, true)
-	_ = n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, initialOfflineMailNotification("text/x-msmsgsinitialmdatanotification", mailData))
+	n.sendHotmailPayload(initialOfflineMailNotification("text/x-msmsgsinitialmdatanotification", mailData))
 }
 
 func (s *Server) handleRSI(w http.ResponseWriter, r *http.Request) {
@@ -228,8 +243,8 @@ func (s *Server) handleRSI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, session := range s.hub.notificationSessions(user.Email) {
-			if session.dialect >= 11 && session.dialect != 24 {
-				_ = session.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, offlineDeletionNotification(deleted))
+			if session.dialect >= 11 {
+				session.sendHotmailPayload(offlineDeletionNotification(deleted))
 			}
 		}
 		response = `<DeleteMessagesResponse xmlns="http://www.hotmail.msn.com/ws/2004/09/oim/rsi" />`

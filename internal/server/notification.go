@@ -44,6 +44,7 @@ type notificationSession struct {
 	msnp24Version        int
 	msnp24Registration   string
 	msnp24Context        string
+	msnp24Hotmail        bool
 	msnp24ThreadsEnabled bool
 	xfrCount             int
 	chatEnabled          atomic.Bool

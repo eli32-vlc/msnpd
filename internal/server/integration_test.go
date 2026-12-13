@@ -7195,6 +7195,37 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	}
 }
 
+func TestHTTPGatewayMSNP24HotmailNotifications(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.SaveOfflineMessage("bob@example.com", "Bob", "alice@example.com", "offline hello", randomUUID(), 1); err != nil {
+		t.Fatal(err)
+	}
+	alice, registration := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	alice.sendPayload("PUT", []string{"5", `MSGR\SUBSCRIPTIONS`}, msnp24Payload(registration, `<subscribe><notifications><partners><partner>Hotmail</partner></partners></notifications><messaging><im /><conversations /></messaging></subscribe>`))
+	ack := alice.expect("PUT")
+	if len(ack.Args) != 2 || ack.Args[1] != `MSGR\SUBSCRIPTIONS` {
+		t.Fatalf("unexpected MSNP24 subscription response %#v", ack.Args)
+	}
+	notification := alice.expect("NFY")
+	if len(notification.Args) != 2 || notification.Args[1] != `MSGR\HOTMAIL` {
+		t.Fatalf("unexpected MSNP24 hotmail notification args=%#v payload=%q", notification.Args, notification.Payload)
+	}
+	if !bytes.Contains(notification.Payload, []byte("text/x-msmsgsinitialmdatanotification")) {
+		t.Fatalf("MSNP24 hotmail notification missing initial metadata content type: %q", notification.Payload)
+	}
+	if !bytes.Contains(notification.Payload, []byte("Mail-Data:")) {
+		t.Fatalf("MSNP24 hotmail notification missing mail data: %q", notification.Payload)
+	}
+}
+
 func TestHTTPGatewayMSNP24ConversationConsumptionHorizon(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
