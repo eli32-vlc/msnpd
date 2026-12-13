@@ -6812,6 +6812,13 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
 		t.Fatal(err)
 	}
+	personalStatus := "feeling nostalgic"
+	if err := store.UpdateStorageProfile("bob@example.com", nil, &personalStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveUserTile("bob@example.com", "image/png", []byte("fake-static-png"), []byte("fake-small-png"), "", nil); err != nil {
+		t.Fatal(err)
+	}
 	accessToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainSkype, "")
 	if err != nil {
 		t.Fatal(err)
@@ -6870,6 +6877,10 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 			DisplayName string `json:"display_name"`
 			Authorized  bool   `json:"authorized"`
 			Blocked     bool   `json:"blocked"`
+			Profile     struct {
+				Mood      string `json:"mood"`
+				AvatarURL string `json:"avatar_url"`
+			} `json:"profile"`
 		} `json:"contacts"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&contactsResponse); err != nil {
@@ -6878,6 +6889,27 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || len(contactsResponse.Contacts) != 1 || contactsResponse.Contacts[0].MRI != "8:live:bob" || contactsResponse.Contacts[0].DisplayName != "Bob" || !contactsResponse.Contacts[0].Authorized || contactsResponse.Contacts[0].Blocked {
 		t.Fatalf("unexpected Skype contacts status=%d body=%+v", resp.StatusCode, contactsResponse)
+	}
+	if contactsResponse.Contacts[0].Profile.Mood != personalStatus || !strings.Contains(contactsResponse.Contacts[0].Profile.AvatarURL, "/storage/usertile/") {
+		t.Fatalf("Skype contacts missing roaming mood/avatar: %+v", contactsResponse.Contacts[0].Profile)
+	}
+
+	request, err = http.NewRequest(http.MethodGet, "http://"+cfg.HTTPAuthAddr+"/users/live:bob/profile/public", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("X-Skypetoken", tokenResponse.SkypeToken)
+	resp, err = http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var publicProfile map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&publicProfile); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || publicProfile["mood"] != personalStatus || !strings.Contains(publicProfile["avatarUrl"], "/storage/usertile/") {
+		t.Fatalf("unexpected Skype public profile status=%d body=%v", resp.StatusCode, publicProfile)
 	}
 }
 

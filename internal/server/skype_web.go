@@ -57,7 +57,7 @@ func (s *Server) handleSkypeToken(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func skypeWebProfileJSON(email, displayName string) map[string]any {
+func skypeWebProfileJSON(email, displayName, mood, avatarURL string) map[string]any {
 	if displayName == "" {
 		displayName = email
 	}
@@ -65,12 +65,24 @@ func skypeWebProfileJSON(email, displayName string) map[string]any {
 		"username":    msnp24LiveID(email),
 		"firstname":   displayName,
 		"lastname":    "",
-		"mood":        "",
+		"mood":        mood,
 		"country":     "",
 		"city":        "",
 		"displayname": displayName,
-		"avatarUrl":   "",
+		"avatarUrl":   avatarURL,
 	}
+}
+
+func (s *Server) skypeWebProfileDetails(r *http.Request, email string) (string, string) {
+	mood := ""
+	if profile, err := s.store.EnsureStorageProfile(email); err == nil {
+		mood = profile.PersonalStatus
+	}
+	avatarURL := ""
+	if tile, err := s.store.UserTileSummary(email); err == nil && tile != nil {
+		avatarURL = s.msgrConfigBaseURL(r) + "/storage/usertile/" + storageHexCID(email) + "/static"
+	}
+	return mood, avatarURL
 }
 
 func (s *Server) resolveSkypeWebUser(entity string) (*User, error) {
@@ -107,7 +119,8 @@ func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/users/self/profile" {
-		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(user.Email, user.DisplayName))
+		mood, avatarURL := s.skypeWebProfileDetails(r, user.Email)
+		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(user.Email, user.DisplayName, mood, avatarURL))
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/users/") && strings.HasSuffix(r.URL.Path, "/profile/public") {
@@ -117,7 +130,8 @@ func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
 			writeSkypeWebError(w, http.StatusNotFound, "User not found")
 			return
 		}
-		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(target.Email, target.DisplayName))
+		mood, avatarURL := s.skypeWebProfileDetails(r, target.Email)
+		writeSkypeWebJSON(w, http.StatusOK, skypeWebProfileJSON(target.Email, target.DisplayName, mood, avatarURL))
 		return
 	}
 	http.NotFound(w, r)
@@ -249,6 +263,7 @@ func (s *Server) handleSkypeWebContacts(w http.ResponseWriter, r *http.Request) 
 		if displayName == "" {
 			displayName = contact.Email
 		}
+		mood, avatarURL := s.skypeWebProfileDetails(r, contact.Email)
 		items = append(items, map[string]any{
 			"mri":          "8:" + msnp24LiveID(contact.Email),
 			"display_name": displayName,
@@ -260,9 +275,9 @@ func (s *Server) handleSkypeWebContacts(w http.ResponseWriter, r *http.Request) 
 					"first":   displayName,
 					"surname": "",
 				},
-				"mood":       "",
+				"mood":       mood,
 				"locations":  []any{},
-				"avatar_url": "",
+				"avatar_url": avatarURL,
 			},
 		})
 	}
