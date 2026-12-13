@@ -3,6 +3,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/base64"
 	"encoding/xml"
@@ -6529,7 +6530,19 @@ func (g *gatewayTestClient) post(action string, body []byte, headers map[string]
 	if g.sessionID != "" {
 		endpoint += "SessionID=" + g.sessionID
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	wireBody := body
+	if strings.EqualFold(headers["Content-Encoding"], "gzip") {
+		var compressed bytes.Buffer
+		writer := gzip.NewWriter(&compressed)
+		if _, err := writer.Write(body); err != nil {
+			g.t.Fatal(err)
+		}
+		if err := writer.Close(); err != nil {
+			g.t.Fatal(err)
+		}
+		wireBody = compressed.Bytes()
+	}
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(wireBody))
 	if err != nil {
 		g.t.Fatal(err)
 	}
@@ -6709,7 +6722,7 @@ func TestHTTPGatewayMSNP22WEBLogin(t *testing.T) {
 	}
 	token := passportLoginToken(t, cfg, "alice@example.com", "secret")
 	alice := openGatewayTestClient(t, cfg, "NS")
-	alice.send("VER", "1", "MSNP22", "CVR0")
+	alice.sendWithHeaders("VER", []string{"1", "MSNP22", "CVR0"}, map[string]string{"Content-Encoding": "gzip"})
 	ver := alice.expect("VER")
 	if len(ver.Args) != 2 || ver.Args[1] != "MSNP22" {
 		t.Fatalf("unexpected MSNP22 VER response %#v", ver.Args)
