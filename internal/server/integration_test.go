@@ -1653,7 +1653,11 @@ func loginMSNPSSO(t *testing.T, cfg Config, version, email, token, binarySecret,
 	notification.send("USR", "3", "SSO", "I", email)
 	notification.expect("GCF")
 	challenge := notification.expect("USR")
-	if len(challenge.Args) != 5 || challenge.Args[1] != "SSO" || challenge.Args[2] != "S" || challenge.Args[3] != "MBI_KEY_OLD" {
+	expectedPolicy := "MBI_KEY_OLD"
+	if version == "MSNP21" {
+		expectedPolicy = "MBI_KEY"
+	}
+	if len(challenge.Args) != 5 || challenge.Args[1] != "SSO" || challenge.Args[2] != "S" || challenge.Args[3] != expectedPolicy {
 		t.Fatalf("unexpected SSO challenge %#v", challenge.Args)
 	}
 	rpsResponse, err := testRPSResponse(challenge.Args[4], binarySecret, make([]byte, 8))

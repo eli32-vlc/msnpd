@@ -690,7 +690,11 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			if n.dialect >= 13 {
 				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
 			}
-			n.send("USR", trid, "SSO", "S", "MBI_KEY_OLD", challenge)
+			policy := "MBI_KEY_OLD"
+			if n.dialect >= 21 {
+				policy = "MBI_KEY"
+			}
+			n.send("USR", trid, "SSO", "S", policy, challenge)
 			return true
 		}
 		salt, err := n.server.store.LegacySaltProbe(email)
