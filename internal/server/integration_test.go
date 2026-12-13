@@ -7422,6 +7422,64 @@ func TestSchematizedStoreCreateProfileSyncsPresence(t *testing.T) {
 	}
 }
 
+func TestPassportWebLoginAndInlineSignup(t *testing.T) {
+	cfg, store := startTestServer(t)
+	base := "http://" + cfg.HTTPAuthAddr
+	if _, err := store.CreateUser("webuser@example.com", "Web User", "secret1"); err != nil {
+		t.Fatal(err)
+	}
+
+	wreply := "https://signup.live.com/inlinesignup.aspx?client=true"
+	loginURL := base + "/login.srf?wa=wsignin1.0&wreply=" + url.QueryEscape(wreply) + "&wctx=ctx"
+	page, err := http.Get(loginURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageText := readResponseText(t, page)
+	if !strings.Contains(pageText, `name="loginfmt"`) || !strings.Contains(pageText, `name="passwd"`) || !strings.Contains(pageText, `name="wreply"`) {
+		t.Fatalf("web login page missing form fields %s", pageText)
+	}
+
+	bad := url.Values{"loginfmt": {"webuser@example.com"}, "passwd": {"wrong"}, "wreply": {wreply}}
+	response, err := http.PostForm(base+"/login.srf", bad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad web login status %d", response.StatusCode)
+	}
+
+	good := url.Values{"loginfmt": {"webuser@example.com"}, "passwd": {"secret1"}, "wreply": {wreply}, "wctx": {"ctx"}}
+	response, err = http.PostForm(base+"/login.srf", good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	success := readResponseText(t, response)
+	if response.StatusCode != http.StatusOK || !strings.Contains(success, `action="`+wreply+`"`) || !strings.Contains(success, `name="t"`) || !strings.Contains(success, `name="wctx"`) {
+		t.Fatalf("web login success response invalid status=%d body=%s", response.StatusCode, success)
+	}
+	cookies := response.Cookies()
+	seen := map[string]bool{}
+	for _, cookie := range cookies {
+		seen[cookie.Name] = true
+	}
+	for _, name := range []string{"MSPAuth", "MSPProf", "MSPSec", "RPSTAuth"} {
+		if !seen[name] {
+			t.Fatalf("web login missing cookie %s in %#v", name, cookies)
+		}
+	}
+
+	inline, err := http.Get(base + "/inlinesignup.aspx?client=true&mkt=en&id=273189")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inlineText := readResponseText(t, inline)
+	if inline.StatusCode != http.StatusOK || !strings.Contains(inlineText, `action="/signup"`) {
+		t.Fatalf("inline signup status=%d body=%s", inline.StatusCode, inlineText)
+	}
+}
+
 func TestPassportAccountSignupAndPasswordChange(t *testing.T) {
 	cfg, store := startTestServer(t)
 	base := "http://" + cfg.HTTPAuthAddr

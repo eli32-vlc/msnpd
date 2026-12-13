@@ -35,6 +35,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/rdr/pprdr.asp", s.handlePassportNexus)
 	mux.HandleFunc("/login", s.handlePassportLogin)
 	mux.HandleFunc("/login2.srf", s.handlePassportLogin)
+	mux.HandleFunc("/login.srf", s.handlePassportWebLogin)
+	mux.HandleFunc("/inlinesignup.aspx", s.handleInlineSignup)
 	mux.HandleFunc("/ppcrlcheck.srf", s.handlePassportConfigCheck)
 	mux.HandleFunc("/ppcrlconfig.bin", s.handlePPCRLConfig)
 	mux.HandleFunc("/ppcrlconfig600.bin", s.handlePPCRLConfig)

@@ -312,3 +312,145 @@ func passportNexusURLs(base, loginHost string, signupEnabled bool) string {
 	}
 	return values + "Properties=" + accountProfileURL(base) + ",ConfigVersion=15"
 }
+
+func passportWebLoginForm(message, email string, failed bool, values url.Values) string {
+	class := "success"
+	if failed {
+		class = "error"
+	}
+	var hidden strings.Builder
+	for _, key := range []string{"wa", "wreply", "wctx", "wp", "id", "uaid", "mkt", "lc"} {
+		if value := values.Get(key); value != "" {
+			hidden.WriteString(`<input type="hidden" name="` + html.EscapeString(key) + `" value="` + html.EscapeString(value) + `">`)
+		}
+	}
+	return `<p class="` + class + `">` + html.EscapeString(message) + `</p><form method="post" action="/login.srf">` + hidden.String() + `<label>Email address <input required type="text" name="loginfmt" autocomplete="username" value="` + html.EscapeString(email) + `"></label><label>Password <input required type="password" name="passwd" autocomplete="current-password"></label><button type="submit">Sign in</button></form>`
+}
+
+func passportCookieDomain(host string) string {
+	host = strings.ToLower(strings.Split(host, ":")[0])
+	for _, domain := range []string{"live.com", "passport.com", "msn.com", "hotmail.com"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return "." + domain
+		}
+	}
+	return ""
+}
+
+func setPassportCookie(w http.ResponseWriter, r *http.Request, name, token string, expires time.Time) {
+	value := token
+	if token != "" {
+		value = url.QueryEscape("t=" + token + "&p=")
+	}
+	cookie := &http.Cookie{Name: name, Value: value, Path: "/", Expires: expires, HttpOnly: true}
+	if domain := passportCookieDomain(r.Host); domain != "" {
+		cookie.Domain = domain
+	}
+	http.SetCookie(w, cookie)
+}
+
+func allowedPassportWReply(raw string, configuredBase string) string {
+	if raw == "" {
+		return ""
+	}
+	target, err := url.Parse(raw)
+	if err != nil || !target.IsAbs() || (target.Scheme != "https" && target.Scheme != "http") || target.User != nil {
+		return ""
+	}
+	host := strings.ToLower(target.Hostname())
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return target.String()
+	}
+	if host == "localhost" {
+		return target.String()
+	}
+	for _, domain := range []string{"live.com", "passport.com", "msn.com", "hotmail.com", "passport.net"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return target.String()
+		}
+	}
+	if base, err := url.Parse(configuredBase); err == nil && strings.EqualFold(host, base.Hostname()) {
+		return target.String()
+	}
+	return ""
+}
+
+func passportWebSigninSuccessHTML(action, token, wctx string) []byte {
+	inputs := `<input type="hidden" name="wa" value="wsignin1.0"><input type="hidden" name="t" value="` + html.EscapeString(token) + `">`
+	if wctx != "" {
+		inputs += `<input type="hidden" name="wctx" value="` + html.EscapeString(wctx) + `">`
+	}
+	return []byte(`<!doctype html><html><head><meta charset="utf-8"><title>Continue</title><script>function DoSubmit(){document.fmHF.submit();}</script></head><body onload="DoSubmit()"><form name="fmHF" method="post" action="` + html.EscapeString(action) + `">` + inputs + `<noscript><button type="submit">Continue</button></noscript></form></body></html>`)
+}
+
+func (s *Server) handlePassportWebLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeAccountPage(w, http.StatusBadRequest, "Sign in", `<p class="error">The sign-in form could not be read.</p>`)
+		return
+	}
+	if r.Method == http.MethodGet {
+		writeAccountPage(w, http.StatusOK, "Sign in", passportWebLoginForm("Sign in with your Messenger account.", "", false, r.URL.Query()))
+		return
+	}
+	values := r.PostForm
+	email := values.Get("loginfmt")
+	if email == "" {
+		email = values.Get("login")
+	}
+	if email == "" {
+		email = values.Get("email")
+	}
+	email = NormalizeEmail(email)
+	password := values.Get("passwd")
+	if password == "" {
+		password = values.Get("password")
+	}
+	user, err := s.store.AuthenticatePassword(email, password)
+	if err != nil {
+		writeAccountPage(w, http.StatusUnauthorized, "Sign in", passportWebLoginForm("The email address or password is incorrect.", email, true, values))
+		return
+	}
+	expiry := time.Now().Add(24 * time.Hour)
+	messengerToken, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainMessenger, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	profileToken, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainWebProfile, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	rpstToken, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainRPST, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	setPassportCookie(w, r, "MSPAuth", messengerToken, expiry)
+	setPassportCookie(w, r, "MSPProf", profileToken, expiry)
+	setPassportCookie(w, r, "MSPSec", messengerToken, expiry)
+	setPassportCookie(w, r, "RPSTAuth", rpstToken, expiry)
+	if target := allowedPassportWReply(values.Get("wreply"), s.notificationHTTPBaseURL()); target != "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(passportWebSigninSuccessHTML(target, messengerToken, values.Get("wctx")))
+		return
+	}
+	writeAccountPage(w, http.StatusOK, "Sign in", `<p class="success">Signed in as `+html.EscapeString(user.Email)+`.</p>`)
+}
+
+func (s *Server) handleInlineSignup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.cfg.SignupEnabled {
+		writeAccountPage(w, http.StatusOK, "Create a Microsoft account", `<p>Account registration is disabled on this Messenger server.</p>`)
+		return
+	}
+	writeAccountPage(w, http.StatusOK, "Create a Microsoft account", signupForm("Create an account for this Messenger server.", "", "", false))
+}
