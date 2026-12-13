@@ -160,12 +160,6 @@ func (n *notificationSession) handleMembershipPayload(trid, command string, payl
 				n.send("241", trid)
 				return
 			}
-			if !strings.EqualFold(operation.email, n.user.Email) {
-				if _, err := n.server.store.ContactFlags(n.user.Email, operation.email); err != nil {
-					n.send("241", trid)
-					return
-				}
-			}
 			if operation.serviceBits != 0 {
 				n.updateServiceSubscription(operation.email, operation.serviceBits, command == "ADL")
 			}

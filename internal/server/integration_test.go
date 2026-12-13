@@ -3771,6 +3771,12 @@ func TestMSNP13ADLAndRML(t *testing.T) {
 	if len(contactService.Args) != 2 || contactService.Args[0] != "56" || contactService.Args[1] != "OK" {
 		t.Fatalf("unexpected contact service ADL response %#v", contactService.Args)
 	}
+	unknownServicePayload := []byte(`<ml l="1"><d n="example.com"><c n="unknown" t="1"><s l="3" n="IM" /><s l="3" n="PE" /><s l="3" n="PD" /><s l="3" n="PF"/></c></d></ml>`)
+	alice.sendPayload("ADL", []string{"57"}, unknownServicePayload)
+	unknownService := alice.expect("ADL")
+	if len(unknownService.Args) != 2 || unknownService.Args[0] != "57" || unknownService.Args[1] != "OK" {
+		t.Fatalf("unexpected unknown-contact service ADL response %#v", unknownService.Args)
+	}
 	reverseADL := bob.expect("ADL")
 	if len(reverseADL.Args) != 1 || reverseADL.Args[0] != "0" || !strings.Contains(string(reverseADL.Payload), `l="16"`) {
 		t.Fatalf("unexpected pending ADL %#v payload %q", reverseADL.Args, reverseADL.Payload)
