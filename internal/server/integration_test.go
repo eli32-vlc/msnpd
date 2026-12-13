@@ -6881,6 +6881,92 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 	}
 }
 
+func TestSkypeWebContactMutations(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliceToken, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainSkypeWeb, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carolToken, err := store.CreateAuthTokenWithSecret("carol@example.com", time.Hour, tokenDomainSkypeWeb, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, token string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, "http://"+cfg.HTTPAuthAddr+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Skypetoken", token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp
+	}
+
+	if resp := request(http.MethodPut, "/users/self/contacts/auth-request/live:carol", aliceToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact request status %d", resp.StatusCode)
+	}
+	if pending, err := store.IsPendingMembership("carol@example.com", "alice@example.com"); err != nil || !pending {
+		t.Fatalf("Skype contact request did not create pending membership: %v %v", pending, err)
+	}
+	if resp := request(http.MethodPut, "/users/self/contacts/auth-request/live:alice/accept", carolToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact accept status %d", resp.StatusCode)
+	}
+	if pending, err := store.IsPendingMembership("carol@example.com", "alice@example.com"); err != nil || pending {
+		t.Fatalf("Skype contact accept did not clear pending membership: %v %v", pending, err)
+	}
+	if flags, err := store.ContactFlags("carol@example.com", "alice@example.com"); err != nil || !flags.Forward {
+		t.Fatalf("Skype contact accept did not add forward contact: %#v %v", flags, err)
+	}
+	if resp := request(http.MethodDelete, "/users/self/contacts/live:alice", carolToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact delete status %d", resp.StatusCode)
+	}
+	if flags, err := store.ContactFlags("carol@example.com", "alice@example.com"); err != nil || flags.Forward {
+		t.Fatalf("Skype contact delete left forward membership: %#v %v", flags, err)
+	}
+
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if resp := request(http.MethodPut, "/users/self/contacts/live:bob/block", aliceToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact block status %d", resp.StatusCode)
+	}
+	if flags, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != nil || flags.Allow || !flags.Block {
+		t.Fatalf("Skype contact block produced wrong lists: %#v %v", flags, err)
+	}
+	if resp := request(http.MethodPut, "/users/self/contacts/live:bob/unblock", aliceToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact unblock status %d", resp.StatusCode)
+	}
+	if flags, err := store.ContactFlags("alice@example.com", "bob@example.com"); err != nil || flags.Block {
+		t.Fatalf("Skype contact unblock left block membership: %#v %v", flags, err)
+	}
+
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := store.IsPendingMembership("alice@example.com", "bob@example.com"); err != nil || !pending {
+		t.Fatalf("test setup missing incoming contact request: %v %v", pending, err)
+	}
+	if resp := request(http.MethodPut, "/users/self/contacts/auth-request/live:bob/decline", aliceToken); resp.StatusCode != http.StatusOK {
+		t.Fatalf("Skype contact decline status %d", resp.StatusCode)
+	}
+	if pending, err := store.IsPendingMembership("alice@example.com", "bob@example.com"); err != nil || pending {
+		t.Fatalf("Skype contact decline did not clear pending membership: %v %v", pending, err)
+	}
+}
+
 func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
@@ -7044,7 +7130,12 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	alice, aliceRegistration := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", aliceEndpoint)
 	bob, bobRegistration := bindMSNP24GatewayTestClient(t, cfg, "bob@example.com", "secret", bobEndpoint)
 
-	bob.sendPayload("PUT", []string{"5", `MSGR\SUBSCRIPTIONS`}, msnp24Payload(bobRegistration, `<subscribe><presence><buddies><all /></buddies></presence><messaging><im /><conversations /></messaging></subscribe>`))
+	bob.sendPayload("PUT", []string{"5", `MSGR\CONTACTS`}, msnp24Payload(bobRegistration, `<ml l="1"><skp><c n="live:alice" t="8"><s l="3" n="IM"/><s l="3" n="SKP"/></c></skp></ml>`))
+	contactsAck := bob.expect("PUT")
+	if len(contactsAck.Args) != 2 || contactsAck.Args[1] != `MSGR\CONTACTS` {
+		t.Fatalf("unexpected MSNP24 contacts response %#v", contactsAck.Args)
+	}
+	bob.sendPayload("PUT", []string{"6", `MSGR\SUBSCRIPTIONS`}, msnp24Payload(bobRegistration, `<subscribe><messaging><im /><conversations /></messaging></subscribe>`))
 	subscribed := bob.expect("PUT")
 	if len(subscribed.Args) != 2 || subscribed.Args[1] != `MSGR\SUBSCRIPTIONS` {
 		t.Fatalf("unexpected MSNP24 subscription response %#v", subscribed.Args)
@@ -7101,6 +7192,46 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	offline := bob.expect("NFY")
 	if len(offline.Args) != 2 || offline.Args[1] != `MSGR\PUT` || !bytes.Contains(offline.Payload, []byte("<Status></Status>")) || bytes.Contains(offline.Payload, []byte("<Status>FLN</Status>")) {
 		t.Fatalf("unexpected MSNP24 offline presence notification args=%#v payload=%q", offline.Args, offline.Payload)
+	}
+}
+
+func TestHTTPGatewayMSNP24ConversationConsumptionHorizon(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	aliceOne, aliceOneRegistration := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	aliceTwo, _ := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", "{CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC}")
+
+	consumptionHorizon := "1431964251000;1431964252000;2928664941477818879"
+	body := `<conversation><id>8:live:bob</id><properties><consumptionhorizon>` + consumptionHorizon + `</consumptionhorizon></properties></conversation>`
+	aliceOne.sendPayload("PUT", []string{"5", `MSGR\CONVERSATION`}, msnp24Payload(aliceOneRegistration, body))
+	ack := aliceOne.expect("PUT")
+	if len(ack.Args) != 2 || ack.Args[1] != `MSGR\CONVERSATION` {
+		t.Fatalf("unexpected MSNP24 conversation response %#v", ack.Args)
+	}
+	for name, client := range map[string]*gatewayTestClient{"first": aliceOne, "second": aliceTwo} {
+		notification := client.expect("NFY")
+		if len(notification.Args) != 2 || notification.Args[1] != `MSGR\CONVERSATION` || !bytes.Contains(notification.Payload, []byte(consumptionHorizon)) || !bytes.Contains(notification.Payload, []byte("<id>8:live:bob</id>")) {
+			t.Fatalf("unexpected MSNP24 conversation notification on %s endpoint args=%#v payload=%q", name, notification.Args, notification.Payload)
+		}
+	}
+
+	if _, err := store.SaveCloudMessage("bob@example.com", "alice@example.com", "Text", "unread message", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	aliceOne.sendPayload("GET", []string{"6", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(aliceOneRegistration, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
+	recent := aliceOne.expect("GET")
+	if !bytes.Contains(recent.Payload, []byte("<consumptionhorizon>"+consumptionHorizon+"</consumptionhorizon>")) {
+		t.Fatalf("MSNP24 recent conversations omitted consumption horizon %q", recent.Payload)
 	}
 }
 

@@ -98,6 +98,10 @@ func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
 		writeSkypeWebError(w, http.StatusUnauthorized, "A valid Skype token is required")
 		return
 	}
+	if strings.HasPrefix(r.URL.Path, "/users/self/contacts/") {
+		s.handleSkypeWebContactMutation(w, r, user)
+		return
+	}
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -117,6 +121,99 @@ func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.NotFound(w, r)
+}
+
+func (s *Server) handleSkypeWebContactMutation(w http.ResponseWriter, r *http.Request, user *User) {
+	rest := strings.TrimPrefix(r.URL.Path, "/users/self/contacts/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		http.NotFound(w, r)
+		return
+	}
+	authRequest := parts[0] == "auth-request"
+	entityIndex := 0
+	if authRequest {
+		if len(parts) < 2 {
+			http.NotFound(w, r)
+			return
+		}
+		entityIndex = 1
+	}
+	if len(parts) <= entityIndex {
+		http.NotFound(w, r)
+		return
+	}
+	target, err := s.resolveSkypeWebUser(parts[entityIndex])
+	if err != nil {
+		writeSkypeWebError(w, http.StatusNotFound, "User not found")
+		return
+	}
+	action := ""
+	if len(parts) > entityIndex+1 {
+		action = parts[entityIndex+1]
+	}
+	if authRequest {
+		switch {
+		case r.Method == http.MethodPut && action == "":
+			if _, err := s.store.AddContact(user.Email, "FL", target.Email, target.DisplayName); err != nil && !errors.Is(err, ErrContactExists) {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact request could not be sent")
+				return
+			}
+		case r.Method == http.MethodPut && action == "accept":
+			if _, err := s.store.AddContact(user.Email, "FL", target.Email, target.DisplayName); err != nil && !errors.Is(err, ErrContactExists) {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact request could not be accepted")
+				return
+			}
+		case r.Method == http.MethodPut && action == "decline":
+			if _, err := s.store.ClearPendingMembership(user.Email, target.Email, false); err != nil {
+				writeSkypeWebError(w, http.StatusNotFound, "Contact request not found")
+				return
+			}
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writeSkypeWebJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+	if len(parts) != entityIndex+1 && action != "block" && action != "unblock" {
+		http.NotFound(w, r)
+		return
+	}
+	switch {
+	case r.Method == http.MethodDelete && action == "":
+		if flags, err := s.store.ContactFlags(user.Email, target.Email); err == nil && flags.Forward {
+			if _, err := s.store.RemoveContact(user.Email, "FL", target.Email); err != nil {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact could not be removed")
+				return
+			}
+		}
+	case r.Method == http.MethodPut && action == "block":
+		flags, _ := s.store.ContactFlags(user.Email, target.Email)
+		if flags.Allow {
+			if _, err := s.store.RemoveContact(user.Email, "AL", target.Email); err != nil {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact could not be blocked")
+				return
+			}
+		}
+		if !flags.Block {
+			if _, err := s.store.AddContact(user.Email, "BL", target.Email, target.DisplayName); err != nil && !errors.Is(err, ErrContactExists) {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact could not be blocked")
+				return
+			}
+		}
+	case r.Method == http.MethodPut && action == "unblock":
+		if flags, err := s.store.ContactFlags(user.Email, target.Email); err == nil && flags.Block {
+			if _, err := s.store.RemoveContact(user.Email, "BL", target.Email); err != nil {
+				writeSkypeWebError(w, http.StatusBadRequest, "The contact could not be unblocked")
+				return
+			}
+		}
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeSkypeWebJSON(w, http.StatusOK, map[string]any{})
 }
 
 func (s *Server) handleSkypeWebContacts(w http.ResponseWriter, r *http.Request) {

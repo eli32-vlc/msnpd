@@ -515,6 +515,13 @@ func (s *Store) migrate() error {
 			left_at_ms INTEGER NOT NULL,
 			PRIMARY KEY (thread_id, user_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_conversation_properties (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			conversation_id TEXT NOT NULL,
+			consumption_horizon TEXT NOT NULL,
+			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (user_id, conversation_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
 			sender_email TEXT NOT NULL COLLATE NOCASE,

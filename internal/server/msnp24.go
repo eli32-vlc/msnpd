@@ -411,6 +411,31 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 		n.handleUserPUT(trid, converted)
 		return true
 
+	case `MSGR\CONVERSATION`:
+		if n.user == nil || root.name != "conversation" {
+			return false
+		}
+		conversationID, ok := normalizeMSNP24ConversationID(xmlText(xmlChild(root, "id")))
+		if !ok || !n.validMSNP24Conversation(conversationID) {
+			return false
+		}
+		consumptionHorizon := xmlText(xmlChild(xmlChild(root, "properties"), "consumptionhorizon"))
+		if err := n.server.store.SetMSNP24ConversationConsumptionHorizon(n.user.Email, conversationID, consumptionHorizon); err != nil {
+			return false
+		}
+		if err := n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")); err != nil {
+			return false
+		}
+		body := `<conversation><id>` + xmlEscape(conversationID) + `</id><properties><consumptionhorizon>` + xmlEscape(consumptionHorizon) + `</consumptionhorizon></properties></conversation>`
+		for _, session := range n.server.hub.notificationSessions(n.user.Email) {
+			if session.dialect != 24 || !session.registered {
+				continue
+			}
+			headers := []msnp24Header{{name: "Context", value: session.msnp24Context}}
+			_ = session.sendPayload("NFY", []string{"0", `MSGR\CONVERSATION`}, msnp24Payload(headers, body))
+		}
+		return true
+
 	case `MSGR\ACTIVEENDPOINT`:
 		if n.user == nil || root.name != "activeendpoint" {
 			return false
@@ -449,13 +474,69 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 		n.server.hub.sendInitialPresence(n, trid)
 		return true
 
-	case `MSGR\CONTACTS`, `MSGR\PARTNERS`, `MSGR\OPTIONS`, `MSGR\NETWORKS`, `MSGR\REPORTSPAM`:
+	case `MSGR\CONTACTS`:
+		if n.user == nil || root.name != "ml" {
+			return false
+		}
+		contacts := msnp24XMLContactNodes(root)
+		if len(contacts) > 512 {
+			return false
+		}
+		for _, contact := range contacts {
+			if contact.attrs["t"] != "8" {
+				continue
+			}
+			subscribesIM := false
+			for _, service := range xmlChildren(contact, "s") {
+				if strings.EqualFold(service.attrs["n"], "IM") {
+					subscribesIM = true
+					break
+				}
+			}
+			if !subscribesIM {
+				continue
+			}
+			email, ok := n.resolveMSNP24Entity(contact.attrs["n"])
+			if !ok {
+				continue
+			}
+			n.updateServiceSubscription(email, mlForward, true)
+		}
+		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
+
+	case `MSGR\PARTNERS`, `MSGR\OPTIONS`, `MSGR\NETWORKS`, `MSGR\REPORTSPAM`:
 		if n.user == nil {
 			return false
 		}
 		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
 	}
 	return false
+}
+
+func (n *notificationSession) validMSNP24Conversation(conversationID string) bool {
+	if strings.HasPrefix(conversationID, "19:") {
+		_, err := n.server.store.MSNP24Thread(conversationID)
+		return err == nil
+	}
+	if !strings.HasPrefix(conversationID, "8:") {
+		return false
+	}
+	_, ok := n.resolveMSNP24Entity(strings.TrimPrefix(conversationID, "8:"))
+	return ok
+}
+
+func msnp24XMLContactNodes(root *xmlNode) []*xmlNode {
+	if root == nil {
+		return nil
+	}
+	var contacts []*xmlNode
+	if root.name == "c" {
+		contacts = append(contacts, root)
+	}
+	for _, child := range root.children {
+		contacts = append(contacts, msnp24XMLContactNodes(child)...)
+	}
+	return contacts
 }
 
 func (n *notificationSession) handleMSNP24SDG(trid string, args []string, payload []byte) bool {
@@ -607,7 +688,12 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		}
 		var conversations strings.Builder
 		for _, message := range messages {
-			conversations.WriteString(`<conversation><id>` + xmlEscape(msnp24CloudConversationXMLID(n.user.Email, message)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages>` + n.msnp24CloudThreadXML(message) + `</conversation>`)
+			conversationID := msnp24CloudConversationXMLID(n.user.Email, message)
+			properties := `<properties></properties>`
+			if consumptionHorizon, err := n.server.store.MSNP24ConversationConsumptionHorizon(n.user.Email, conversationID); err == nil && consumptionHorizon != "" {
+				properties = `<properties><consumptionhorizon>` + xmlEscape(consumptionHorizon) + `</consumptionhorizon></properties>`
+			}
+			conversations.WriteString(`<conversation><id>` + xmlEscape(conversationID) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version>` + properties + `<options></options><messages>` + msnp24CloudMessageXML(message) + `</messages>` + n.msnp24CloudThreadXML(message) + `</conversation>`)
 		}
 		nextOffset := offset + len(messages)
 		hasMoreText := "False"
