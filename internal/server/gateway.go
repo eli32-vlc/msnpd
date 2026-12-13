@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	gatewaySessionTimeout = 60 * time.Second
+	gatewaySessionTimeout = 120 * time.Second
 	gatewayMaxRequestBody = 128 * 1024
 	gatewayMaxInputBytes  = 4*1024*1024 + 64*1024
 	gatewayMaxOutputBytes = 4*1024*1024 + 64*1024
@@ -573,8 +573,8 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	if action == "poll" {
 		wait = 0
 		if lifespan, err := strconv.Atoi(gatewayQueryValue(query, "LifeSpan", "Lifespan")); err == nil && lifespan > 0 {
-			if lifespan > 30 {
-				lifespan = 30
+			if lifespan > 90 {
+				lifespan = 90
 			}
 			wait = time.Duration(lifespan) * time.Second
 		}
