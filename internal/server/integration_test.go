@@ -6775,7 +6775,7 @@ func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 		"Cookie":     cookie,
 	})
 	ath := client.expect("ATH")
-	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>true</new-thread-allowed>")) {
 		t.Fatalf("unexpected MSNP24 ATH response args=%#v payload=%q", ath.Args, ath.Payload)
 	}
 
@@ -6813,7 +6813,7 @@ func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 	registrationHeaders := []msnp24Header{{name: "Registration", value: registration}}
 	client.sendPayload("PUT", []string{"4", `MSGR\CHALLENGE`}, msnp24Payload(registrationHeaders, challengeBody))
 	bound := client.expect("ATH")
-	if len(bound.Args) != 2 || bound.Args[0] != "0" || bound.Args[1] != "CON" || !bytes.Contains(bound.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+	if len(bound.Args) != 2 || bound.Args[0] != "0" || bound.Args[1] != "CON" || !bytes.Contains(bound.Payload, []byte("<new-thread-allowed>true</new-thread-allowed>")) {
 		t.Fatalf("MSNP24 challenge did not complete bind args=%#v payload=%q", bound.Args, bound.Payload)
 	}
 
@@ -7051,7 +7051,7 @@ func TestPassportOAuthAuthorizeTokenAndMSNP24Ticket(t *testing.T) {
 	athBody := `<user><ssl-compact-ticket>t=` + tokenResponse["access_token"] + `</ssl-compact-ticket><id>alice@example.com</id><alias>live:alice</alias></user>`
 	gateway.sendPayload("ATH", []string{"2", `CON\USER`}, msnp24Payload(nil, athBody))
 	ath := gateway.expect("ATH")
-	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>true</new-thread-allowed>")) {
 		t.Fatalf("MSNP24 ssl-compact-ticket auth failed args=%#v payload=%q", ath.Args, ath.Payload)
 	}
 
@@ -8259,5 +8259,120 @@ func TestModernCompanionServices(t *testing.T) {
 	}
 	if profile.PersonalStatus != "Atom roaming status" {
 		t.Fatalf("missing Atom title changed personal status to %q", profile.PersonalStatus)
+	}
+}
+
+func TestHTTPGatewayMSNP24Threads(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	aliceEndpoint := "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}"
+	bobEndpoint := "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}"
+	alice, aliceRegistration := bindMSNP24GatewayTestClient(t, cfg, "alice@example.com", "secret", aliceEndpoint)
+	bob, bobRegistration := bindMSNP24GatewayTestClient(t, cfg, "bob@example.com", "secret", bobEndpoint)
+
+	createBody := `<thread><id></id><members><member><mri>8:live:alice</mri><role>admin</role></member><member><mri>8:live:bob</mri><role>user</role></member></members></thread>`
+	alice.sendPayload("PUT", []string{"5", `MSGR\THREAD`}, msnp24Payload(aliceRegistration, createBody))
+	created := alice.expect("PUT")
+	if len(created.Args) != 2 || created.Args[0] != "5" || created.Args[1] != "MSGR" {
+		t.Fatalf("unexpected MSNP24 thread create response %#v", created.Args)
+	}
+	_, createdBody := msnp24SplitPayload(created.Payload)
+	createdXML, err := parseXMLTree(createdBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	threadID := xmlText(xmlChild(createdXML, "id"))
+	if !strings.HasPrefix(threadID, "19:") || !strings.HasSuffix(threadID, "@thread.skype") {
+		t.Fatalf("unexpected MSNP24 thread id %q in %q", threadID, created.Payload)
+	}
+
+	for client, name := range map[*gatewayTestClient]string{alice: "alice", bob: "bob"} {
+		state := client.expect("NFY")
+		if len(state.Args) != 2 || state.Args[1] != `MSGR\THREAD` || !bytes.Contains(state.Payload, []byte("<id>"+threadID+"</id>")) || !bytes.Contains(state.Payload, []byte("<mri>8:live:bob</mri>")) {
+			t.Fatalf("unexpected MSNP24 thread state for %s args=%#v payload=%q", name, state.Args, state.Payload)
+		}
+		activity := client.expect("SDG")
+		if !bytes.Contains(activity.Payload, []byte("Message-Type: ThreadActivity/AddMember\r\n")) || !bytes.Contains(activity.Payload, []byte("<target>8:live:bob</target>")) {
+			t.Fatalf("unexpected MSNP24 add-member activity for %s %q", name, activity.Payload)
+		}
+	}
+
+	messageBody := `hello thread`
+	threadMessage := []byte("Routing: 1.0\r\nTo: " + threadID + "\r\nFrom: 8:live:bob;epid=" + bobEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nMessage-Type: Text\r\nClient-Message-ID: 12345\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Length: " + fmt.Sprint(len(messageBody)) + "\r\n\r\n" + messageBody)
+	bob.sendPayload("SDG", []string{"5", "MSGR"}, msnp24Payload(bobRegistration, string(threadMessage)))
+	groupMessage := alice.expect("SDG")
+	if !bytes.Contains(groupMessage.Payload, []byte("To: "+threadID+"\r\n")) || !bytes.Contains(groupMessage.Payload, []byte("From: 8:live:bob;epid={BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}\r\n")) || !bytes.Contains(groupMessage.Payload, []byte("Message-ID: ")) || !bytes.HasSuffix(groupMessage.Payload, []byte(messageBody)) {
+		t.Fatalf("unexpected MSNP24 thread message %q", groupMessage.Payload)
+	}
+
+	alice.sendPayload("GET", []string{"6", `MSGR\MESSAGESBYCONVERSATION`}, msnp24Payload(aliceRegistration, `<messagesbyconversation><id>`+threadID+`</id><start>0</start><pagesize>100</pagesize></messagesbyconversation>`))
+	history := alice.expect("GET")
+	if !bytes.Contains(history.Payload, []byte("<content>hello thread</content>")) || !bytes.Contains(history.Payload, []byte("<clientmessageid>12345</clientmessageid>")) {
+		t.Fatalf("unexpected MSNP24 thread history %q", history.Payload)
+	}
+
+	bob.sendPayload("GET", []string{"6", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(bobRegistration, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
+	recent := bob.expect("GET")
+	if !bytes.Contains(recent.Payload, []byte("<id>"+threadID+"</id>")) || !bytes.Contains(recent.Payload, []byte("<content>hello thread</content>")) {
+		t.Fatalf("unexpected MSNP24 thread recent conversations %q", recent.Payload)
+	}
+
+	alice.sendPayload("GET", []string{"7", `MSGR\THREADS`}, msnp24Payload(aliceRegistration, `<threads><thread><id>`+threadID+`</id></thread></threads>`))
+	threads := alice.expect("GET")
+	if !bytes.Contains(threads.Payload, []byte("<threads-response>")) || !bytes.Contains(threads.Payload, []byte("<mri>8:live:alice</mri>")) || !bytes.Contains(threads.Payload, []byte("<role>admin</role>")) {
+		t.Fatalf("unexpected MSNP24 threads response %q", threads.Payload)
+	}
+
+	topicBody := `<thread><id>` + threadID + `</id><properties><topic>Test topic</topic></properties></thread>`
+	alice.sendPayload("PUT", []string{"8", `MSGR\THREAD`}, msnp24Payload(aliceRegistration, topicBody))
+	topicAck := alice.expect("PUT")
+	if len(topicAck.Args) != 2 || topicAck.Args[0] != "8" {
+		t.Fatalf("unexpected MSNP24 topic response %#v", topicAck.Args)
+	}
+	for client, name := range map[*gatewayTestClient]string{alice: "alice", bob: "bob"} {
+		state := client.expect("NFY")
+		if !bytes.Contains(state.Payload, []byte("<topic>Test topic</topic>")) {
+			t.Fatalf("MSNP24 topic state missing for %s %q", name, state.Payload)
+		}
+		activity := client.expect("SDG")
+		if !bytes.Contains(activity.Payload, []byte("Message-Type: ThreadActivity/TopicUpdate\r\n")) || !bytes.Contains(activity.Payload, []byte("<value>Test topic</value>")) {
+			t.Fatalf("MSNP24 topic activity missing for %s %q", name, activity.Payload)
+		}
+	}
+
+	deleteAliceBody := `<thread><id>` + threadID + `</id><members><member><mri>8:live:alice</mri></member></members></thread>`
+	bob.sendPayload("DEL", []string{"7", `MSGR\THREAD`}, msnp24Payload(bobRegistration, deleteAliceBody))
+	denied := bob.expect("241")
+	if !bytes.Contains(denied.Payload, []byte("<code>209</code>")) {
+		t.Fatalf("expected MSNP24 thread permission error %q", denied.Payload)
+	}
+
+	deleteSelfBody := `<thread><id>` + threadID + `</id><members><member><mri>8:live:bob</mri></member></members></thread>`
+	bob.sendPayload("DEL", []string{"8", `MSGR\THREAD`}, msnp24Payload(bobRegistration, deleteSelfBody))
+	leaveAck := bob.expect("DEL")
+	if len(leaveAck.Args) != 2 || leaveAck.Args[0] != "8" {
+		t.Fatalf("unexpected MSNP24 thread leave response %#v", leaveAck.Args)
+	}
+	leaveState := alice.expect("NFY")
+	if bytes.Contains(leaveState.Payload, []byte("<mri>8:live:bob</mri>")) || !bytes.Contains(leaveState.Payload, []byte("<mri>8:live:alice</mri>")) {
+		t.Fatalf("unexpected MSNP24 thread state after leave %q", leaveState.Payload)
+	}
+	leaveActivity := alice.expect("SDG")
+	if !bytes.Contains(leaveActivity.Payload, []byte("Message-Type: ThreadActivity/DeleteMember\r\n")) || !bytes.Contains(leaveActivity.Payload, []byte("<target>8:live:bob</target>")) {
+		t.Fatalf("unexpected MSNP24 delete-member activity %q", leaveActivity.Payload)
+	}
+
+	bob.sendPayload("GET", []string{"9", `MSGR\THREADS`}, msnp24Payload(bobRegistration, `<threads><thread><id>`+threadID+`</id></thread></threads>`))
+	formerMemberThreads := bob.expect("GET")
+	if bytes.Contains(formerMemberThreads.Payload, []byte("<mri>8:live:alice</mri>")) || !bytes.Contains(formerMemberThreads.Payload, []byte("<code>404</code>")) {
+		t.Fatalf("former MSNP24 thread member retained access %q", formerMemberThreads.Payload)
 	}
 }

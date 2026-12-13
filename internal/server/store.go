@@ -35,6 +35,11 @@ var (
 	ErrNamespacePermissionDenied = errors.New("sharing namespace permission denied")
 	ErrNamespaceMemberMissing    = errors.New("sharing namespace member not found")
 	ErrNamespaceLastAdmin        = errors.New("sharing namespace requires an administrator")
+	ErrMSNP24ThreadNotFound      = errors.New("MSNP24 thread not found")
+	ErrMSNP24ThreadPermission    = errors.New("MSNP24 thread permission denied")
+	ErrMSNP24ThreadMemberMissing = errors.New("MSNP24 thread member not found")
+	ErrMSNP24ThreadLastAdmin     = errors.New("MSNP24 thread requires an administrator")
+	ErrMSNP24ThreadInvalid       = errors.New("invalid MSNP24 thread operation")
 )
 
 type User struct {
@@ -98,13 +103,39 @@ type OfflineMessage struct {
 
 type CloudMessage struct {
 	ID              int64
+	OwnerEmail      string
+	ConversationID  string
 	SenderEmail     string
-	RecipientEmail  string
 	MessageType     string
 	Body            string
 	SentAtMS        int64
 	ClientMessageID string
 	SenderEndpoint  string
+}
+
+type MSNP24ThreadMember struct {
+	Email        string
+	Role         string
+	Capabilities int
+}
+
+type MSNP24Thread struct {
+	ID           string
+	CreatorEmail string
+	Topic        string
+	CreatedAtMS  int64
+	VersionMS    int64
+	Members      []MSNP24ThreadMember
+}
+
+type MSNP24ThreadChange struct {
+	Thread       *MSNP24Thread
+	Added        []MSNP24ThreadMember
+	RoleUpdated  []MSNP24ThreadMember
+	Removed      []string
+	TopicUpdated bool
+	Recipients   []string
+	Deleted      bool
 }
 
 type DynamicItem struct {
@@ -458,6 +489,22 @@ func (s *Store) migrate() error {
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, guid)
 		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_threads (
+			id TEXT PRIMARY KEY,
+			creator_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			topic TEXT NOT NULL DEFAULT '',
+			created_at_ms INTEGER NOT NULL,
+			version_ms INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_thread_members (
+			thread_id TEXT NOT NULL REFERENCES msnp24_threads(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL,
+			capabilities INTEGER NOT NULL DEFAULT 1,
+			created_at_ms INTEGER NOT NULL,
+			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (thread_id, user_id)
+		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
 			sender_email TEXT NOT NULL COLLATE NOCASE,
@@ -472,16 +519,17 @@ func (s *Store) migrate() error {
 		`CREATE INDEX IF NOT EXISTS offline_messages_recipient ON offline_messages(recipient_email, sent_at)`,
 		`CREATE TABLE IF NOT EXISTS cloud_messages (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_email TEXT NOT NULL COLLATE NOCASE,
+			conversation_id TEXT NOT NULL,
 			sender_email TEXT NOT NULL COLLATE NOCASE,
-			recipient_email TEXT NOT NULL COLLATE NOCASE,
 			message_type TEXT NOT NULL,
 			body TEXT NOT NULL,
 			sent_at_ms INTEGER NOT NULL,
 			client_message_id TEXT NOT NULL DEFAULT '',
 			sender_endpoint TEXT NOT NULL DEFAULT ''
 		)`,
-		`CREATE INDEX IF NOT EXISTS cloud_messages_sender_time ON cloud_messages(sender_email, sent_at_ms)`,
-		`CREATE INDEX IF NOT EXISTS cloud_messages_recipient_time ON cloud_messages(recipient_email, sent_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_owner_time ON cloud_messages(owner_email, sent_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_owner_conversation ON cloud_messages(owner_email, conversation_id, sent_at_ms)`,
 		`CREATE TABLE IF NOT EXISTS circles (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -3983,7 +4031,7 @@ func (s *Store) SetPrivacy(email, setting, value string) (int, error) {
 
 func scanCloudMessage(row interface{ Scan(...any) error }) (*CloudMessage, error) {
 	var message CloudMessage
-	err := row.Scan(&message.ID, &message.SenderEmail, &message.RecipientEmail, &message.MessageType, &message.Body, &message.SentAtMS, &message.ClientMessageID, &message.SenderEndpoint)
+	err := row.Scan(&message.ID, &message.OwnerEmail, &message.ConversationID, &message.SenderEmail, &message.MessageType, &message.Body, &message.SentAtMS, &message.ClientMessageID, &message.SenderEndpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -3991,43 +4039,119 @@ func scanCloudMessage(row interface{ Scan(...any) error }) (*CloudMessage, error
 }
 
 const maxCloudMessageBodyBytes = 64 * 1024
+const maxCloudConversationOwners = 100
+const maxCloudMessagesPerConversation = 500
+const maxCloudMessagesPerOwner = 10000
+
+func directCloudConversationID(firstEmail, secondEmail string) string {
+	firstEmail = NormalizeEmail(firstEmail)
+	secondEmail = NormalizeEmail(secondEmail)
+	if secondEmail < firstEmail {
+		firstEmail, secondEmail = secondEmail, firstEmail
+	}
+	return "direct:" + firstEmail + "|" + secondEmail
+}
+
+func threadCloudConversationID(threadID string) string {
+	return "thread:" + strings.ToLower(strings.TrimSpace(threadID))
+}
+
+func validCloudMessageInput(senderEmail, messageType, body, clientMessageID string) bool {
+	return ValidEmail(NormalizeEmail(senderEmail)) && len(body) <= maxCloudMessageBodyBytes && len(clientMessageID) <= 64 && (messageType == "Text" || messageType == "RichText")
+}
+
+func (s *Store) saveCloudMessageCopies(senderEmail, conversationID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
+	senderEmail = NormalizeEmail(senderEmail)
+	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
+	if !validCloudMessageInput(senderEmail, messageType, body, clientMessageID) || conversationID == "" || len(conversationID) > 256 || len(ownerEmails) == 0 || len(ownerEmails) > maxCloudConversationOwners {
+		return nil, errors.New("invalid cloud message")
+	}
+	seen := make(map[string]bool)
+	owners := make([]string, 0, len(ownerEmails))
+	for _, ownerEmail := range ownerEmails {
+		ownerEmail = NormalizeEmail(ownerEmail)
+		if !ValidEmail(ownerEmail) || seen[ownerEmail] {
+			return nil, errors.New("invalid cloud message owner")
+		}
+		seen[ownerEmail] = true
+		owners = append(owners, ownerEmail)
+	}
+	sentAtMS := time.Now().UnixMilli()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var latestConversationMS int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(sent_at_ms), 0) FROM cloud_messages WHERE conversation_id = ?`, conversationID).Scan(&latestConversationMS); err != nil {
+		return nil, err
+	}
+	if sentAtMS <= latestConversationMS {
+		sentAtMS = latestConversationMS + 1
+	}
+	var result *CloudMessage
+	for _, ownerEmail := range owners {
+		inserted, err := tx.Exec(
+			`INSERT INTO cloud_messages (owner_email, conversation_id, sender_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ownerEmail, conversationID, senderEmail, messageType, body, sentAtMS, clientMessageID, senderEndpoint,
+		)
+		if err != nil {
+			return nil, err
+		}
+		id, err := inserted.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		message := &CloudMessage{ID: id, OwnerEmail: ownerEmail, ConversationID: conversationID, SenderEmail: senderEmail, MessageType: messageType, Body: body, SentAtMS: sentAtMS, ClientMessageID: clientMessageID, SenderEndpoint: senderEndpoint}
+		if _, err := tx.Exec(`DELETE FROM cloud_messages WHERE owner_email = ? AND conversation_id = ? AND id NOT IN (SELECT id FROM cloud_messages WHERE owner_email = ? AND conversation_id = ? ORDER BY sent_at_ms DESC, id DESC LIMIT ?)`, ownerEmail, conversationID, ownerEmail, conversationID, maxCloudMessagesPerConversation); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM cloud_messages WHERE owner_email = ? AND id NOT IN (SELECT id FROM cloud_messages WHERE owner_email = ? ORDER BY sent_at_ms DESC, id DESC LIMIT ?)`, ownerEmail, ownerEmail, maxCloudMessagesPerOwner); err != nil {
+			return nil, err
+		}
+		if result == nil || ownerEmail == senderEmail {
+			result = message
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
 func (s *Store) SaveCloudMessage(senderEmail, recipientEmail, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
 	senderEmail = NormalizeEmail(senderEmail)
 	recipientEmail = NormalizeEmail(recipientEmail)
-	if !ValidEmail(senderEmail) || !ValidEmail(recipientEmail) || len(body) > maxCloudMessageBodyBytes || len(clientMessageID) > 64 {
+	if !ValidEmail(recipientEmail) {
 		return nil, errors.New("invalid cloud message")
 	}
-	if messageType != "Text" && messageType != "RichText" {
-		return nil, errors.New("unsupported cloud message type")
+	owners := []string{senderEmail}
+	if recipientEmail != senderEmail {
+		owners = append(owners, recipientEmail)
 	}
-	sentAtMS := time.Now().UnixMilli()
-	result, err := s.db.Exec(
-		`INSERT INTO cloud_messages (sender_email, recipient_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		senderEmail, recipientEmail, messageType, body, sentAtMS, clientMessageID, senderEndpoint,
-	)
-	if err != nil {
-		return nil, err
-	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		return nil, err
-	}
-	return &CloudMessage{ID: id, SenderEmail: senderEmail, RecipientEmail: recipientEmail, MessageType: messageType, Body: body, SentAtMS: sentAtMS, ClientMessageID: clientMessageID, SenderEndpoint: senderEndpoint}, nil
+	return s.saveCloudMessageCopies(senderEmail, directCloudConversationID(senderEmail, recipientEmail), owners, messageType, body, clientMessageID, senderEndpoint)
 }
 
-func (s *Store) CloudMessagesByConversation(userEmail, otherEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+func (s *Store) SaveCloudThreadMessage(senderEmail, threadID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
+	return s.saveCloudMessageCopies(senderEmail, threadCloudConversationID(threadID), ownerEmails, messageType, body, clientMessageID, senderEndpoint)
+}
+
+func validateCloudMessagePage(pageSize, offset int) bool {
+	return pageSize >= 1 && pageSize <= 100 && offset >= 0
+}
+
+func (s *Store) cloudMessages(userEmail, conversationID string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
 	userEmail = NormalizeEmail(userEmail)
-	otherEmail = NormalizeEmail(otherEmail)
-	if pageSize < 1 || pageSize > 100 || offset < 0 {
+	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
+	if !validateCloudMessagePage(pageSize, offset) || conversationID == "" {
 		return nil, false, errors.New("invalid cloud message page")
 	}
 	rows, err := s.db.Query(
-		`SELECT id, sender_email, recipient_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint
+		`SELECT id, owner_email, conversation_id, sender_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint
 		 FROM cloud_messages
-		 WHERE ((sender_email = ? AND recipient_email = ?) OR (sender_email = ? AND recipient_email = ?)) AND sent_at_ms >= ?
+		 WHERE owner_email = ? AND conversation_id = ? AND sent_at_ms >= ?
 		 ORDER BY sent_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
-		userEmail, otherEmail, otherEmail, userEmail, startMS, pageSize+1, offset,
+		userEmail, conversationID, startMS, pageSize+1, offset,
 	)
 	if err != nil {
 		return nil, false, err
@@ -4051,23 +4175,35 @@ func (s *Store) CloudMessagesByConversation(userEmail, otherEmail string, startM
 	return messages, hasMore, nil
 }
 
+func (s *Store) CloudMessagesByConversation(userEmail, otherEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	otherEmail = NormalizeEmail(otherEmail)
+	if !ValidEmail(otherEmail) {
+		return nil, false, errors.New("invalid cloud conversation")
+	}
+	return s.cloudMessages(userEmail, directCloudConversationID(userEmail, otherEmail), startMS, offset, pageSize)
+}
+
+func (s *Store) CloudThreadMessages(userEmail, threadID string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	return s.cloudMessages(userEmail, threadCloudConversationID(threadID), startMS, offset, pageSize)
+}
+
 func (s *Store) RecentCloudConversations(userEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
 	userEmail = NormalizeEmail(userEmail)
-	if pageSize < 1 || pageSize > 100 || offset < 0 {
+	if !validateCloudMessagePage(pageSize, offset) {
 		return nil, false, errors.New("invalid cloud conversation page")
 	}
 	rows, err := s.db.Query(
 		`WITH conversations AS (
-			SELECT CASE WHEN sender_email = ? THEN recipient_email ELSE sender_email END AS counterpart, MAX(sent_at_ms) AS latest
+			SELECT conversation_id, MAX(sent_at_ms) AS latest
 			FROM cloud_messages
-			WHERE (sender_email = ? OR recipient_email = ?) AND sent_at_ms >= ?
-			GROUP BY counterpart
+			WHERE owner_email = ? AND sent_at_ms >= ?
+			GROUP BY conversation_id
 		)
-		SELECT m.id, m.sender_email, m.recipient_email, m.message_type, m.body, m.sent_at_ms, m.client_message_id, m.sender_endpoint
-		FROM cloud_messages m JOIN conversations c
-			ON (CASE WHEN m.sender_email = ? THEN m.recipient_email ELSE m.sender_email END) = c.counterpart AND m.sent_at_ms = c.latest
+		SELECT m.id, m.owner_email, m.conversation_id, m.sender_email, m.message_type, m.body, m.sent_at_ms, m.client_message_id, m.sender_endpoint
+		FROM cloud_messages m JOIN conversations c ON m.conversation_id = c.conversation_id AND m.sent_at_ms = c.latest
+		WHERE m.owner_email = ?
 		ORDER BY m.sent_at_ms DESC, m.id DESC LIMIT ? OFFSET ?`,
-		userEmail, userEmail, userEmail, startMS, userEmail, pageSize+1, offset,
+		userEmail, startMS, userEmail, pageSize+1, offset,
 	)
 	if err != nil {
 		return nil, false, err
@@ -4080,15 +4216,10 @@ func (s *Store) RecentCloudConversations(userEmail string, startMS int64, offset
 		if err != nil {
 			return nil, false, err
 		}
-		counterpart := message.SenderEmail
-		if strings.EqualFold(counterpart, userEmail) {
-			counterpart = message.RecipientEmail
-		}
-		key := strings.ToLower(counterpart)
-		if seen[key] {
+		if seen[message.ConversationID] {
 			continue
 		}
-		seen[key] = true
+		seen[message.ConversationID] = true
 		messages = append(messages, *message)
 	}
 	if err := rows.Err(); err != nil {

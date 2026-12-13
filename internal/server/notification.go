@@ -29,23 +29,24 @@ var validStatuses = map[string]bool{
 }
 
 type notificationSession struct {
-	server              *Server
-	conn                *wireConn
-	dialect             int
-	user                *User
-	pendingEmail        string
-	registered          bool
-	challenge           string
-	rpsChallenge        string
-	authToken           string
-	machineGUID         string
-	circleAuthenticated bool
-	notificationOrder   uint64
-	msnp24Version       int
-	msnp24Registration  string
-	msnp24Context       string
-	xfrCount            int
-	chatEnabled         atomic.Bool
+	server               *Server
+	conn                 *wireConn
+	dialect              int
+	user                 *User
+	pendingEmail         string
+	registered           bool
+	challenge            string
+	rpsChallenge         string
+	authToken            string
+	machineGUID          string
+	circleAuthenticated  bool
+	notificationOrder    uint64
+	msnp24Version        int
+	msnp24Registration   string
+	msnp24Context        string
+	msnp24ThreadsEnabled bool
+	xfrCount             int
+	chatEnabled          atomic.Bool
 
 	statusMu               sync.RWMutex
 	status                 string
@@ -566,6 +567,20 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 	case "DEL":
 		if n.user == nil || len(payload) == 0 {
 			return false
+		}
+		if n.dialect == 24 {
+			if len(args) != 2 || args[1] != `MSGR\THREAD` {
+				return false
+			}
+			headers, body := msnp24SplitPayload(payload)
+			if !n.validMSNP24Registration(headers) {
+				return false
+			}
+			root, err := parseXMLTree(body)
+			if err != nil || root == nil {
+				return false
+			}
+			return n.handleMSNP24ThreadDEL(trid, root)
 		}
 		n.handleDEL(trid, payload)
 

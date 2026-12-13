@@ -191,3 +191,15 @@ func TestReadBarePNGWithTransactionID(t *testing.T) {
 		t.Fatalf("unexpected bare PNG %#v payload %q", msg.Args, msg.Payload)
 	}
 }
+
+func TestReadMSNP24ThreadErrorPayload(t *testing.T) {
+	payload := []byte("\r\n<thread><id>19:test@thread.skype</id></thread>")
+	raw := append([]byte("241 4 MSGR "+strconv.Itoa(len(payload))+"\r\n"), payload...)
+	msg, err := ReadMessage(bufio.NewReader(bytes.NewReader(raw)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 2 || msg.Args[0] != "4" || msg.Args[1] != "MSGR" || !bytes.Equal(msg.Payload, payload) {
+		t.Fatalf("unexpected MSNP24 error frame %#v payload %q", msg.Args, msg.Payload)
+	}
+}

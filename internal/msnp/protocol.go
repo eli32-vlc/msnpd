@@ -74,6 +74,8 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
 	case "PNG":
 		expectPayload = len(msg.Args) >= 3 && numericArgument(msg.Args[len(msg.Args)-1])
+	case "241":
+		expectPayload = len(msg.Args) >= 3 && numericArgument(msg.Args[len(msg.Args)-1])
 	case "GCF":
 		expectPayload = len(fields) > 3 || (len(fields) == 3 && numericArgument(fields[2]))
 	case "QRY":

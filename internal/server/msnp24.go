@@ -91,6 +91,14 @@ func (n *notificationSession) handleCNT(trid string, args []string, payload []by
 	return n.sendPayload("CNT", []string{trid, "CON"}, msnp24Payload(nil, response)) == nil
 }
 
+func msnp24AuthResponse(threadsEnabled bool) string {
+	newThreadAllowed := "false"
+	if threadsEnabled {
+		newThreadAllowed = "true"
+	}
+	return `<auth-response><new-thread-allowed>` + newThreadAllowed + `</new-thread-allowed><p2p-migration-allowed>false</p2p-migration-allowed></auth-response>`
+}
+
 func (n *notificationSession) handleATH(trid string, args []string, payload []byte) bool {
 	if n.dialect != 24 || len(args) != 1 || args[0] != `CON\USER` {
 		return false
@@ -129,7 +137,7 @@ func (n *notificationSession) handleATH(trid string, args []string, payload []by
 		n.pendingEmail = user.Email
 	}
 	n.authToken = token
-	response := `<auth-response><new-thread-allowed>false</new-thread-allowed><p2p-migration-allowed>false</p2p-migration-allowed></auth-response>`
+	response := msnp24AuthResponse(n.msnp24Version >= 2)
 	return n.sendPayload("ATH", []string{trid, "CON"}, msnp24Payload(nil, response)) == nil
 }
 
@@ -141,6 +149,10 @@ func (n *notificationSession) handleBND(trid string, args []string, payload []by
 	if !ok || root.name != "msgr" || xmlText(xmlChild(root, "ver")) == "" {
 		return false
 	}
+	bindVersion, err := strconv.Atoi(xmlText(xmlChild(root, "ver")))
+	if err != nil || bindVersion < 1 {
+		return false
+	}
 	machineGUID, ok := normalizeMachineGUID(xmlText(xmlFind(root, "epid")))
 	if !ok {
 		return false
@@ -150,6 +162,7 @@ func (n *notificationSession) handleBND(trid string, args []string, payload []by
 		return false
 	}
 	n.machineGUID = machineGUID
+	n.msnp24ThreadsEnabled = bindVersion >= 2
 	n.challenge = challenge
 	now := time.Now().UTC().Unix()
 	expiry := time.Now().UTC().Add(24 * time.Hour).Unix()
@@ -302,6 +315,15 @@ func msnp24InnerFromMSNP21(payload []byte) ([]byte, bool) {
 	return rewriteMSNP24Routing(payload, msnp24AddressFromMSNP21)
 }
 
+func msnp24SafeHeaderValue(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == 0 {
+			return ' '
+		}
+		return r
+	}, value)
+}
+
 func msnp24AugmentMSNP21Payload(payload []byte, message *CloudMessage, senderName string) []byte {
 	if message == nil {
 		return payload
@@ -311,11 +333,12 @@ func msnp24AugmentMSNP21Payload(payload []byte, message *CloudMessage, senderNam
 		return payload
 	}
 	inner := string(parts[2])
-	if strings.Contains(strings.ToLower(inner), "message-id:") {
+	innerHeaders := parseCircleMIMEHeaders(parts[2])
+	if innerHeaders["message-id"] != "" {
 		return payload
 	}
 	timestamp := time.UnixMilli(message.SentAtMS).UTC().Format("2006-01-02T15:04:05Z")
-	metadata := "Message-ID: " + strconv.FormatInt(message.SentAtMS, 10) + "\r\nIM-Display-Name: " + senderName + "\r\nRelationship-Type: Explicit\r\nIs-Active: true\r\nOriginal-Arrival-Time: " + timestamp + "\r\n"
+	metadata := "\r\nMessage-ID: " + strconv.FormatInt(message.SentAtMS, 10) + "\r\nIM-Display-Name: " + msnp24SafeHeaderValue(senderName) + "\r\nRelationship-Type: Explicit\r\nIs-Active: true\r\nOriginal-Arrival-Time: " + timestamp
 	parts[2] = []byte(inner + metadata)
 	return bytes.Join(parts, []byte("\r\n\r\n"))
 }
@@ -350,6 +373,8 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 		}
 	}
 	switch args[0] {
+	case `MSGR\THREAD`:
+		return n.handleMSNP24ThreadPUT(trid, root)
 	case `MSGR\CHALLENGE`:
 		if n.registered || n.pendingEmail == "" || n.challenge == "" || root.name != "challenge" {
 			return false
@@ -371,7 +396,7 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 			return false
 		}
 		n.challenge = ""
-		response := `<auth-response><new-thread-allowed>false</new-thread-allowed><p2p-migration-allowed>false</p2p-migration-allowed></auth-response>`
+		response := msnp24AuthResponse(n.msnp24ThreadsEnabled)
 		headers := []msnp24Header{{name: "Context", value: n.msnp24Context}}
 		return n.sendPayload("ATH", []string{"0", "CON"}, msnp24Payload(headers, response)) == nil
 
@@ -441,6 +466,10 @@ func (n *notificationSession) handleMSNP24SDG(trid string, args []string, payloa
 	if !n.validMSNP24Registration(headers) {
 		return false
 	}
+	routing, _, _, _, parsed := splitCircleMIME(body)
+	if parsed && strings.HasPrefix(strings.ToLower(routing["to"]), "19:") {
+		return n.handleMSNP24ThreadSDG(trid, body)
+	}
 	converted, ok := n.msnp24InnerToMSNP21(body)
 	if !ok {
 		return false
@@ -506,11 +535,20 @@ func msnp24CloudMessageXML(message CloudMessage) string {
 	return out
 }
 
-func msnp24CloudCounterpart(userEmail string, message CloudMessage) string {
-	if strings.EqualFold(message.SenderEmail, userEmail) {
-		return message.RecipientEmail
+func msnp24CloudConversationXMLID(userEmail string, message CloudMessage) string {
+	if strings.HasPrefix(message.ConversationID, "thread:") {
+		return strings.TrimPrefix(message.ConversationID, "thread:")
 	}
-	return message.SenderEmail
+	if strings.HasPrefix(message.ConversationID, "direct:") {
+		participants := strings.Split(strings.TrimPrefix(message.ConversationID, "direct:"), "|")
+		if len(participants) == 2 {
+			if strings.EqualFold(participants[0], userEmail) {
+				return "8:" + msnp24LiveID(participants[1])
+			}
+			return "8:" + msnp24LiveID(participants[0])
+		}
+	}
+	return "8:" + msnp24LiveID(message.SenderEmail)
 }
 
 func (n *notificationSession) handleMSNP24GET(trid string, args []string, payload []byte) bool {
@@ -540,8 +578,7 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 		}
 		var conversations strings.Builder
 		for _, message := range messages {
-			counterpart := msnp24CloudCounterpart(n.user.Email, message)
-			conversations.WriteString(`<conversation><id>8:` + xmlEscape(msnp24LiveID(counterpart)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages></conversation>`)
+			conversations.WriteString(`<conversation><id>` + xmlEscape(msnp24CloudConversationXMLID(n.user.Email, message)) + `</id><version>` + strconv.FormatInt(message.SentAtMS, 10) + `</version><properties></properties><options></options><messages>` + msnp24CloudMessageXML(message) + `</messages></conversation>`)
 		}
 		nextOffset := offset + len(messages)
 		hasMoreText := "False"
@@ -549,20 +586,40 @@ func (n *notificationSession) handleMSNP24GET(trid string, args []string, payloa
 			hasMoreText = "True"
 		}
 		response = `<recentconversations-response><conversations>` + conversations.String() + `</conversations><syncstate>` + msnp24EncodeSyncState(nextOffset) + `</syncstate><hasmore>` + hasMoreText + `</hasmore></recentconversations-response>`
+	case `MSGR\THREADS`:
+		var ok bool
+		response, ok = n.handleMSNP24ThreadsGET(trid, root)
+		if !ok {
+			return false
+		}
 	case `MSGR\MESSAGESBYCONVERSATION`:
 		if root.name != "messagesbyconversation" || xmlText(xmlChild(root, "id")) == "" {
 			return false
 		}
 		id := xmlText(xmlChild(root, "id"))
-		entity := strings.TrimPrefix(id, "8:")
-		otherEmail, ok := n.resolveMSNP24Entity(entity)
-		if !ok {
-			return false
-		}
 		start := msnp24XMLInt64(root, "start", 0)
 		pageSize := msnp24XMLPageSize(root)
 		offset := msnp24DecodeSyncState(xmlText(xmlChild(root, "messagessyncstate")))
-		messages, hasMore, err := n.server.store.CloudMessagesByConversation(n.user.Email, otherEmail, start, offset, pageSize)
+		var messages []CloudMessage
+		var hasMore bool
+		var err error
+		if strings.HasPrefix(strings.ToLower(id), "19:") {
+			threadID, validThread := normalizeMSNP24ThreadID(id)
+			if !validThread {
+				return false
+			}
+			if _, _, membershipErr := n.server.store.MSNP24ThreadMembership(threadID, n.user.Email); membershipErr != nil {
+				return false
+			}
+			messages, hasMore, err = n.server.store.CloudThreadMessages(n.user.Email, threadID, start, offset, pageSize)
+		} else {
+			entity := strings.TrimPrefix(id, "8:")
+			otherEmail, ok := n.resolveMSNP24Entity(entity)
+			if !ok {
+				return false
+			}
+			messages, hasMore, err = n.server.store.CloudMessagesByConversation(n.user.Email, otherEmail, start, offset, pageSize)
+		}
 		if err != nil {
 			return false
 		}
