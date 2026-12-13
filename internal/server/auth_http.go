@@ -48,6 +48,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/oauth20_desktop.srf", s.handleOAuthDesktop)
 	mux.HandleFunc("/oauth20_token.srf", s.handleOAuthToken)
 	mux.HandleFunc("/rps/skypetoken", s.handleSkypeToken)
+	mux.HandleFunc("/v1/objects", s.handleSkypeASM)
+	mux.HandleFunc("/v1/objects/", s.handleSkypeASM)
 	mux.HandleFunc("/users/", s.handleSkypeWebUsers)
 	mux.HandleFunc("/contacts/v2/users/", s.handleSkypeWebContacts)
 	mux.HandleFunc("/ppsecure/md5auth.srf", s.handleMD5Auth)

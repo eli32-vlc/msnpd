@@ -7195,6 +7195,102 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	}
 }
 
+func TestSkypeASMMediaObjects(t *testing.T) {
+	cfg, store := startTestServer(t)
+	for _, user := range []struct{ email, name string }{
+		{"alice@example.com", "Alice"},
+		{"bob@example.com", "Bob"},
+		{"carol@example.com", "Carol"},
+	} {
+		if _, err := store.CreateUser(user.email, user.name, "secret"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tokens := make(map[string]string)
+	for _, email := range []string{"alice@example.com", "bob@example.com", "carol@example.com"} {
+		token, err := store.CreateAuthTokenWithSecret(email, time.Hour, tokenDomainSkypeWeb, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[email] = token
+	}
+	request := func(method, path, token string, body []byte, contentType string) (int, []byte) {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, "http://"+cfg.HTTPAuthAddr+path, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "skype_token "+token)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.StatusCode, data
+	}
+
+	status, data := request(http.MethodPost, "/v1/objects", tokens["alice@example.com"], nil, "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("object creation status %d body %q", status, data)
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(data, &created); err != nil || !strings.HasPrefix(created.ID, "0-neu-d3-") {
+		t.Fatalf("object creation returned %q err %v", data, err)
+	}
+
+	image := []byte("\x89PNG\r\n\x1a\nfake-cloud-photo-bytes")
+	status, _ = request(http.MethodPut, "/v1/objects/"+created.ID+"/permissions", tokens["alice@example.com"], []byte(`{"live:bob":["read"]}`), "application/json")
+	if status != http.StatusOK {
+		t.Fatalf("permission grant status %d", status)
+	}
+	status, _ = request(http.MethodPut, "/v1/objects/"+created.ID+"/content/imgpsh", tokens["alice@example.com"], image, "application/octet-stream")
+	if status != http.StatusOK {
+		t.Fatalf("content upload status %d", status)
+	}
+
+	status, data = request(http.MethodGet, "/v1/objects/"+created.ID, tokens["bob@example.com"], nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("object metadata status %d body %q", status, data)
+	}
+	if !bytes.Contains(data, []byte(`"length":`+strconv.Itoa(len(image)))) {
+		t.Fatalf("object metadata missing content length %q", data)
+	}
+	status, data = request(http.MethodGet, "/v1/objects/"+created.ID+"/content/imgpsh", tokens["bob@example.com"], nil, "")
+	if status != http.StatusOK || !bytes.Equal(data, image) {
+		t.Fatalf("object download status %d bytes %v", status, data)
+	}
+	status, _ = request(http.MethodGet, "/v1/objects/"+created.ID+"/views/imgt1", tokens["bob@example.com"], nil, "")
+	if status != http.StatusOK {
+		t.Fatalf("object thumbnail status %d", status)
+	}
+
+	status, _ = request(http.MethodGet, "/v1/objects/"+created.ID, tokens["carol@example.com"], nil, "")
+	if status != http.StatusForbidden {
+		t.Fatalf("unauthorized object metadata status %d", status)
+	}
+	status, _ = request(http.MethodPut, "/v1/objects/"+created.ID+"/permissions", tokens["bob@example.com"], []byte(`{"live:carol":["read"]}`), "application/json")
+	if status != http.StatusForbidden {
+		t.Fatalf("non-owner permission grant status %d", status)
+	}
+	status, _ = request(http.MethodGet, "/v1/objects/"+created.ID, "", nil, "")
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated object metadata status %d", status)
+	}
+}
+
 func TestHTTPGatewayMSNP24HotmailNotifications(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{

@@ -522,6 +522,23 @@ func (s *Store) migrate() error {
 			updated_at_ms INTEGER NOT NULL,
 			PRIMARY KEY (user_id, conversation_id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_objects (
+			id TEXT PRIMARY KEY,
+			owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at_ms INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_permissions (
+			object_id TEXT NOT NULL REFERENCES skype_media_objects(id) ON DELETE CASCADE,
+			live_id TEXT NOT NULL,
+			permission TEXT NOT NULL,
+			PRIMARY KEY (object_id, live_id, permission)
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_contents (
+			object_id TEXT NOT NULL REFERENCES skype_media_objects(id) ON DELETE CASCADE,
+			content_key TEXT NOT NULL,
+			data BLOB NOT NULL,
+			PRIMARY KEY (object_id, content_key)
+		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
 			sender_email TEXT NOT NULL COLLATE NOCASE,
