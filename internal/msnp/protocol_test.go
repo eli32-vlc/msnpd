@@ -181,3 +181,13 @@ func TestMSNObjectCanonicalWireEncoding(t *testing.T) {
 		t.Fatalf("DecodeMSNObject did not decode wire object")
 	}
 }
+
+func TestReadBarePNGWithTransactionID(t *testing.T) {
+	msg, err := ReadMessage(bufio.NewReader(strings.NewReader("PNG 7\r\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msg.Args) != 1 || msg.Args[0] != "7" || len(msg.Payload) != 0 {
+		t.Fatalf("unexpected bare PNG %#v payload %q", msg.Args, msg.Payload)
+	}
+}
