@@ -203,6 +203,9 @@ const (
 	tokenDomainRPST           = "rpstauth.live.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
 	tokenDomainReplacement    = "replacementclient.msnpd.local"
+	tokenDomainOAuthRefresh   = "oauth-refresh.live.com"
+	tokenDomainLiveSSL        = "service::ssl.live.com::MBI_SSL"
+	tokenDomainChatService    = "service::chatservice.live.com::MBI_SSL"
 )
 
 type Store struct {

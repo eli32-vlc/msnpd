@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -6951,6 +6952,103 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 	pong := alice.expect("PNG")
 	if len(pong.Args) != 2 || pong.Args[0] != "7" || pong.Args[1] != "CON" {
 		t.Fatalf("unexpected MSNP24 PNG response %#v", pong.Args)
+	}
+}
+
+func TestPassportOAuthAuthorizeTokenAndMSNP24Ticket(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse }}
+	scope := tokenDomainChatService
+	redirectURI := "https://login.live.com/oauth20_desktop.srf"
+	authorizeQuery := url.Values{
+		"client_id":     {"00000000480BC46C"},
+		"scope":         {scope},
+		"response_type": {"token"},
+		"redirect_uri":  {redirectURI},
+		"state":         {"999"},
+	}
+	resp, err := client.Get("http://" + cfg.HTTPAuthAddr + "/oauth20_authorize.srf?" + authorizeQuery.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`name="redirect_uri"`)) {
+		t.Fatalf("unexpected OAuth authorize response status=%d body=%q err=%v", resp.StatusCode, body, err)
+	}
+
+	form := url.Values{
+		"login":         {"alice@example.com"},
+		"passwd":        {"secret"},
+		"client_id":     {"00000000480BC46C"},
+		"scope":         {scope},
+		"response_type": {"token"},
+		"redirect_uri":  {redirectURI},
+		"state":         {"999"},
+	}
+	resp, err = client.PostForm("http://"+cfg.HTTPAuthAddr+"/ppsecure/post.srf", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("OAuth post status %d", resp.StatusCode)
+	}
+	location, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || location.Scheme+"://"+location.Host+location.Path != redirectURI {
+		t.Fatalf("unexpected OAuth redirect %q", resp.Header.Get("Location"))
+	}
+	fragment, err := url.ParseQuery(location.Fragment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	accessToken := fragment.Get("access_token")
+	refreshToken := fragment.Get("refresh_token")
+	if accessToken == "" || refreshToken == "" || fragment.Get("scope") != scope || fragment.Get("state") != "999" {
+		t.Fatalf("unexpected OAuth fragment %q", location.Fragment)
+	}
+
+	resp, err = client.PostForm("http://"+cfg.HTTPAuthAddr+"/oauth20_token.srf", url.Values{
+		"client_id":     {"00000000480BC46C"},
+		"scope":         {scope},
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tokenResponse map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&tokenResponse); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || tokenResponse["access_token"] == "" || tokenResponse["scope"] != scope {
+		t.Fatalf("unexpected OAuth token response status=%d body=%v", resp.StatusCode, tokenResponse)
+	}
+	if _, err := store.AuthenticateTokenIdentity(tokenResponse["access_token"], scope); err != nil {
+		t.Fatalf("OAuth access token has wrong scope: %v", err)
+	}
+
+	gateway := openGatewayTestClient(t, cfg, "NS")
+	connectBody := `<connect><ver>2</ver><agent><os>winnt</os><osVer>10.0</osVer><proc>x86</proc><lcid>en-us</lcid></agent></connect>`
+	gateway.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectBody))
+	gateway.expect("CNT")
+	athBody := `<user><ssl-compact-ticket>t=` + tokenResponse["access_token"] + `</ssl-compact-ticket><id>alice@example.com</id><alias>live:alice</alias></user>`
+	gateway.sendPayload("ATH", []string{"2", `CON\USER`}, msnp24Payload(nil, athBody))
+	ath := gateway.expect("ATH")
+	if len(ath.Args) != 2 || !bytes.Contains(ath.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+		t.Fatalf("MSNP24 ssl-compact-ticket auth failed args=%#v payload=%q", ath.Args, ath.Payload)
+	}
+
+	raw := dialTestClient(t, cfg.NotificationAddr)
+	raw.sendPayload("CNT", []string{"1", "CON"}, msnp24Payload(nil, connectBody))
+	raw.expect("CNT")
+	raw.sendPayload("ATH", []string{"2", `CON\USER`}, msnp24Payload(nil, athBody))
+	if rawATH := raw.expect("ATH"); len(rawATH.Args) != 2 {
+		t.Fatalf("raw MSNP24 ssl-compact-ticket auth failed %#v", rawATH.Args)
 	}
 }
 

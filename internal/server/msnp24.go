@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -93,17 +94,29 @@ func (n *notificationSession) handleATH(trid string, args []string, payload []by
 	if n.dialect != 24 || len(args) != 1 || args[0] != `CON\USER` {
 		return false
 	}
+	var root *xmlNode
 	if len(payload) == 0 {
 		if n.msnp24Version != 1 {
 			return false
 		}
 	} else {
-		root, ok := msnp24XMLRoot(payload)
+		var ok bool
+		root, ok = msnp24XMLRoot(payload)
 		if !ok || root.name != "user" {
 			return false
 		}
 	}
-	user, token, err := n.authenticateGatewayWeb()
+	var user *User
+	var token string
+	var err error
+	if len(payload) == 0 || xmlChild(root, "web-compact-ticket") != nil {
+		user, token, err = n.authenticateGatewayWeb()
+	} else if compactTicket := xmlText(xmlChild(root, "ssl-compact-ticket")); compactTicket != "" {
+		token = passportTicket(compactTicket)
+		user, err = n.server.store.AuthenticateTokenIdentity(token, tokenDomainChatService, tokenDomainLiveSSL)
+	} else {
+		err = errors.New("missing MSNP24 credentials")
+	}
 	if err != nil {
 		_ = n.sendPayload("911", []string{trid, "CON", "23"}, msnp24Payload(nil, "Authentication failed"))
 		return false

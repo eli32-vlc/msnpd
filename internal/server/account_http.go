@@ -1,11 +1,13 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"html"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -319,7 +321,7 @@ func passportWebLoginForm(message, email string, failed bool, values url.Values)
 		class = "error"
 	}
 	var hidden strings.Builder
-	for _, key := range []string{"wa", "wreply", "wctx", "wp", "id", "uaid", "mkt", "lc"} {
+	for _, key := range []string{"wa", "wreply", "wctx", "wp", "id", "uaid", "mkt", "lc", "client_id", "scope", "response_type", "redirect_uri", "state", "locale", "PPFT"} {
 		if value := values.Get(key); value != "" {
 			hidden.WriteString(`<input type="hidden" name="` + html.EscapeString(key) + `" value="` + html.EscapeString(value) + `">`)
 		}
@@ -383,6 +385,157 @@ func passportWebSigninSuccessHTML(action, token, wctx string) []byte {
 	return []byte(`<!doctype html><html><head><meta charset="utf-8"><title>Continue</title><script>function DoSubmit(){document.fmHF.submit();}</script></head><body onload="DoSubmit()"><form name="fmHF" method="post" action="` + html.EscapeString(action) + `">` + inputs + `<noscript><button type="submit">Continue</button></noscript></form></body></html>`)
 }
 
+func validOAuthScope(scope string) bool {
+	if len(scope) == 0 || len(scope) > 512 {
+		return false
+	}
+	return strings.IndexFunc(scope, func(r rune) bool {
+		return r <= 0x20 || r == 0x7f
+	}) < 0
+}
+
+func allowedOAuthRedirect(raw, configuredBase string) bool {
+	target, err := url.Parse(raw)
+	if err != nil || !target.IsAbs() || target.User != nil || target.Fragment != "" || (target.Scheme != "https" && target.Scheme != "http") {
+		return false
+	}
+	host := strings.ToLower(target.Hostname())
+	if host == "login.live.com" && target.EscapedPath() == "/oauth20_desktop.srf" {
+		return true
+	}
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	if base, err := url.Parse(configuredBase); err == nil && strings.EqualFold(host, base.Hostname()) {
+		return true
+	}
+	return false
+}
+
+func (s *Server) passportCookieUser(r *http.Request) (*User, error) {
+	cookie, err := r.Cookie("MSPAuth")
+	if err != nil {
+		return nil, err
+	}
+	token := passportTicket(unescapeCookieValue(cookie.Value))
+	return s.store.AuthenticateTokenIdentity(token, tokenDomainMessenger)
+}
+
+func (s *Server) createOAuthTokens(user *User, scope string) (accessToken, refreshToken string, err error) {
+	accessToken, err = s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, scope, "")
+	if err != nil {
+		return "", "", err
+	}
+	refreshToken, err = s.store.CreateAuthTokenWithSecret(user.Email, 30*24*time.Hour, tokenDomainOAuthRefresh, "")
+	if err != nil {
+		return "", "", err
+	}
+	return accessToken, refreshToken, nil
+}
+
+func oauthResponseValues(user *User, scope, accessToken, refreshToken, state string) url.Values {
+	values := make(url.Values)
+	values.Set("access_token", accessToken)
+	values.Set("token_type", "bearer")
+	values.Set("expires_in", "86400")
+	values.Set("scope", scope)
+	values.Set("refresh_token", refreshToken)
+	values.Set("user_id", strconv.FormatInt(user.ID, 16))
+	if state != "" {
+		values.Set("state", state)
+	}
+	return values
+}
+
+func (s *Server) redirectOAuthAuthorize(w http.ResponseWriter, redirectURI string, user *User, scope, state string) bool {
+	accessToken, refreshToken, err := s.createOAuthTokens(user, scope)
+	if err != nil {
+		return false
+	}
+	w.Header().Set("Location", redirectURI+"#"+oauthResponseValues(user, scope, accessToken, refreshToken, state).Encode())
+	w.WriteHeader(http.StatusFound)
+	return true
+}
+
+func (s *Server) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	values := r.URL.Query()
+	scope := values.Get("scope")
+	redirectURI := values.Get("redirect_uri")
+	if values.Get("client_id") == "" || values.Get("response_type") != "token" || !validOAuthScope(scope) || !allowedOAuthRedirect(redirectURI, s.notificationHTTPBaseURL()) {
+		writeAccountPage(w, http.StatusBadRequest, "Sign in", `<p class="error">The OAuth sign-in request is invalid.</p>`)
+		return
+	}
+	user, err := s.passportCookieUser(r)
+	if err != nil {
+		formValues := make(url.Values, len(values))
+		for key, value := range values {
+			formValues[key] = append([]string(nil), value...)
+		}
+		if ppft, tokenErr := randomToken(); tokenErr == nil {
+			formValues.Set("PPFT", ppft)
+			cookie := &http.Cookie{Name: "MSPOK", Value: ppft, Path: "/", HttpOnly: true}
+			if domain := passportCookieDomain(r.Host); domain != "" {
+				cookie.Domain = domain
+			}
+			http.SetCookie(w, cookie)
+		}
+		writeAccountPage(w, http.StatusOK, "Sign in", passportWebLoginForm("Sign in with your Messenger account.", "", false, formValues))
+		return
+	}
+	if !s.redirectOAuthAuthorize(w, redirectURI, user, scope, values.Get("state")) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+func (s *Server) handleOAuthDesktop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	writeAccountPage(w, http.StatusOK, "Sign in complete", `<p class="success">Sign-in is complete. You can return to the application.</p>`)
+}
+
+func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	scope := r.PostForm.Get("scope")
+	if r.PostForm.Get("grant_type") != "refresh_token" || !validOAuthScope(scope) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	user, err := s.store.AuthenticateTokenIdentity(r.PostForm.Get("refresh_token"), tokenDomainOAuthRefresh)
+	if err != nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	accessToken, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, scope, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	values := oauthResponseValues(user, scope, accessToken, r.PostForm.Get("refresh_token"), "")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	response := make(map[string]string, len(values))
+	for key, value := range values {
+		response[key] = value[0]
+	}
+	_ = json.NewEncoder(w).Encode(response)
+}
+
 func (s *Server) handlePassportWebLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
@@ -435,6 +588,16 @@ func (s *Server) handlePassportWebLogin(w http.ResponseWriter, r *http.Request) 
 	setPassportCookie(w, r, "MSPSec", messengerToken, expiry)
 	setPassportCookie(w, r, "WLSSC", messengerToken, expiry)
 	setPassportCookie(w, r, "RPSTAuth", rpstToken, expiry)
+	if values.Get("response_type") == "token" && values.Get("redirect_uri") != "" {
+		if !validOAuthScope(values.Get("scope")) || !allowedOAuthRedirect(values.Get("redirect_uri"), s.notificationHTTPBaseURL()) {
+			writeAccountPage(w, http.StatusBadRequest, "Sign in", `<p class="error">The OAuth sign-in request is invalid.</p>`)
+			return
+		}
+		if !s.redirectOAuthAuthorize(w, values.Get("redirect_uri"), user, values.Get("scope"), values.Get("state")) {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+		return
+	}
 	if target := allowedPassportWReply(values.Get("wreply"), s.notificationHTTPBaseURL()); target != "" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
