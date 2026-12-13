@@ -42,6 +42,8 @@ type notificationSession struct {
 	circleAuthenticated bool
 	notificationOrder   uint64
 	msnp24Version       int
+	msnp24Registration  string
+	msnp24Context       string
 	xfrCount            int
 	chatEnabled         atomic.Bool
 
@@ -532,10 +534,19 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return n.handleUUM(trid, args[1], args[2], args[3], payload)
 
 	case "PUT":
+		if n.dialect == 24 {
+			return n.handleMSNP24PUT(trid, args[1:], payload)
+		}
 		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
 		n.handlePUT(trid, payload)
+
+	case "GET":
+		if n.dialect != 24 {
+			return false
+		}
+		return n.handleMSNP24GET(trid, args[1:], payload)
 
 	case "SDG":
 		if n.user == nil || n.dialect < 18 || len(payload) == 0 {

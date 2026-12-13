@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"strconv"
@@ -27,10 +28,37 @@ func msnp24Payload(headers []msnp24Header, body string) []byte {
 	return []byte(out.String())
 }
 
+func msnp24SplitPayload(payload []byte) (map[string]string, []byte) {
+	headers := make(map[string]string)
+	if bytes.HasPrefix(payload, []byte("\r\n")) {
+		return headers, payload[2:]
+	}
+	if bytes.HasPrefix(payload, []byte("\n")) {
+		return headers, payload[1:]
+	}
+	separator := bytes.Index(payload, []byte("\r\n\r\n"))
+	separatorLength := 4
+	lineEnding := "\r\n"
+	if separator < 0 {
+		separator = bytes.Index(payload, []byte("\n\n"))
+		separatorLength = 2
+		lineEnding = "\n"
+	}
+	if separator < 0 {
+		return headers, payload
+	}
+	for _, line := range strings.Split(string(payload[:separator]), lineEnding) {
+		name, value, ok := strings.Cut(line, ":")
+		if ok {
+			headers[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(value)
+		}
+	}
+	return headers, payload[separator+separatorLength:]
+}
+
 func msnp24XMLBody(payload []byte) []byte {
-	payload = bytes.TrimPrefix(payload, []byte("\r\n"))
-	payload = bytes.TrimPrefix(payload, []byte("\n"))
-	return payload
+	_, body := msnp24SplitPayload(payload)
+	return body
 }
 
 func msnp24XMLRoot(payload []byte) (*xmlNode, bool) {
@@ -62,7 +90,7 @@ func (n *notificationSession) handleCNT(trid string, args []string, payload []by
 }
 
 func (n *notificationSession) handleATH(trid string, args []string, payload []byte) bool {
-	if n.dialect != 24 || n.user != nil || len(args) != 1 || args[0] != `CON\USER` {
+	if n.dialect != 24 || len(args) != 1 || args[0] != `CON\USER` {
 		return false
 	}
 	if len(payload) == 0 {
@@ -80,7 +108,12 @@ func (n *notificationSession) handleATH(trid string, args []string, payload []by
 		_ = n.sendPayload("911", []string{trid, "CON", "23"}, msnp24Payload(nil, "Authentication failed"))
 		return false
 	}
-	n.pendingEmail = user.Email
+	if n.user != nil && NormalizeEmail(n.user.Email) != NormalizeEmail(user.Email) {
+		return false
+	}
+	if n.user == nil {
+		n.pendingEmail = user.Email
+	}
 	n.authToken = token
 	response := `<auth-response><new-thread-allowed>false</new-thread-allowed><p2p-migration-allowed>false</p2p-migration-allowed></auth-response>`
 	return n.sendPayload("ATH", []string{trid, "CON"}, msnp24Payload(nil, response)) == nil
@@ -98,11 +131,12 @@ func (n *notificationSession) handleBND(trid string, args []string, payload []by
 	if !ok {
 		return false
 	}
-	n.machineGUID = machineGUID
-	user, err := n.server.store.GetUser(n.pendingEmail)
-	if err != nil || !n.registerAuthenticatedUser(user) {
+	challenge, err := randomChallenge()
+	if err != nil {
 		return false
 	}
+	n.machineGUID = machineGUID
+	n.challenge = challenge
 	now := time.Now().UTC().Unix()
 	expiry := time.Now().UTC().Add(24 * time.Hour).Unix()
 	registration, err := randomTokenBytes(32)
@@ -118,13 +152,122 @@ func (n *notificationSession) handleBND(trid string, args []string, payload []by
 	if err != nil {
 		return false
 	}
+	n.msnp24Registration = registration
+	n.msnp24Context = strings.ToUpper(contextValue)
 	nowText := strconv.FormatInt(now, 10)
 	headers := []msnp24Header{
 		{name: "UtcTime", value: nowText},
 		{name: "Set-Registration", value: registration},
 		{name: "Registration-Token-Expiry", value: strconv.FormatInt(expiry, 10)},
-		{name: "Context", value: contextValue},
+		{name: "Context", value: n.msnp24Context},
 	}
-	body := `<msgr-response><ver>2</ver><utctime>` + nowText + `</utctime><nonce>` + randomUUID() + `</nonce><sample-window>0</sample-window></msgr-response>`
+	body := `<msgr-response><ver>2</ver><utctime>` + nowText + `</utctime><nonce>` + challenge + `</nonce><sample-window>0</sample-window></msgr-response>`
 	return n.sendPayload("BND", []string{trid, "CON"}, msnp24Payload(headers, body)) == nil
+}
+
+func (n *notificationSession) validMSNP24Registration(headers map[string]string) bool {
+	if n.msnp24Registration == "" {
+		return true
+	}
+	provided := headers["registration"]
+	return provided == "" || subtle.ConstantTimeCompare([]byte(provided), []byte(n.msnp24Registration)) == 1
+}
+
+func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payload []byte) bool {
+	if len(args) != 1 {
+		return false
+	}
+	headers, body := msnp24SplitPayload(payload)
+	if !n.validMSNP24Registration(headers) {
+		return false
+	}
+	root, err := parseXMLTree(body)
+	if err != nil || root == nil {
+		return false
+	}
+	switch args[0] {
+	case `MSGR\CHALLENGE`:
+		if n.registered || n.pendingEmail == "" || n.challenge == "" || root.name != "challenge" {
+			return false
+		}
+		appID := xmlText(xmlChild(root, "appId"))
+		privateKey, ok := msnp6ChallengeKeys[appID]
+		if !ok {
+			return false
+		}
+		expected := solveMSNP11Challenge(appID, privateKey, n.challenge)
+		provided := strings.ToLower(xmlText(xmlChild(root, "response")))
+		if len(provided) != len(expected) || subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+			_ = n.sendPayload("911", []string{trid, "CON", "23"}, msnp24Payload(nil, "Authentication failed"))
+			return false
+		}
+		email := n.pendingEmail
+		user, err := n.server.store.GetUser(email)
+		if err != nil || !n.registerAuthenticatedUser(user) {
+			return false
+		}
+		n.challenge = ""
+		response := `<auth-response><new-thread-allowed>false</new-thread-allowed><p2p-migration-allowed>false</p2p-migration-allowed></auth-response>`
+		headers := []msnp24Header{{name: "Context", value: n.msnp24Context}}
+		return n.sendPayload("ATH", []string{"0", "CON"}, msnp24Payload(headers, response)) == nil
+
+	case `MSGR\ACTIVEENDPOINT`:
+		if n.user == nil || root.name != "activeendpoint" {
+			return false
+		}
+		timeout := xmlText(xmlChild(root, "timeout"))
+		if timeout != "" {
+			value, err := strconv.Atoi(timeout)
+			if err != nil || value < 0 {
+				return false
+			}
+			n.statusMu.Lock()
+			n.endpointIdle = value == 0
+			n.endpointIdleSet = true
+			n.statusMu.Unlock()
+		}
+		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
+
+	case `MSGR\CONTACTS`, `MSGR\SUBSCRIPTIONS`, `MSGR\PARTNERS`, `MSGR\OPTIONS`, `MSGR\NETWORKS`, `MSGR\REPORTSPAM`:
+		if n.user == nil {
+			return false
+		}
+		return n.sendPayload("PUT", []string{trid, args[0]}, msnp24Payload(nil, "")) == nil
+	}
+	if len(args) == 0 && n.user != nil {
+		n.handlePUT(trid, payload)
+		return true
+	}
+	return false
+}
+
+func (n *notificationSession) handleMSNP24GET(trid string, args []string, payload []byte) bool {
+	if n.user == nil || len(args) != 1 {
+		return false
+	}
+	headers, body := msnp24SplitPayload(payload)
+	if !n.validMSNP24Registration(headers) {
+		return false
+	}
+	root, err := parseXMLTree(body)
+	if err != nil || root == nil {
+		return false
+	}
+	var response string
+	switch args[0] {
+	case `MSGR\RECENTCONVERSATIONS`:
+		if root.name != "recentconversations" {
+			return false
+		}
+		response = `<recentconversations-response><conversations></conversations><syncstate></syncstate><hasmore>False</hasmore></recentconversations-response>`
+	case `MSGR\MESSAGESBYCONVERSATION`:
+		if root.name != "messagesbyconversation" || xmlText(xmlChild(root, "id")) == "" {
+			return false
+		}
+		response = `<messagesbyconversation-response><id>` + xmlEscape(xmlText(xmlChild(root, "id"))) + `</id><messages></messages><messagessyncstate></messagessyncstate><hasmore>False</hasmore></messagesbyconversation-response>`
+	default:
+		return false
+	}
+	responseHeaders := []msnp24Header{{name: "Context", value: n.msnp24Context}}
+	return n.sendPayload("GET", []string{trid, args[0]}, msnp24Payload(responseHeaders, response)) == nil
 }

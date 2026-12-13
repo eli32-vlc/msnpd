@@ -6794,12 +6794,47 @@ func TestHTTPGatewayMSNP24ConnectAuthAndBind(t *testing.T) {
 		}
 	}
 
-	presenceBody := `<user><s n="IM"><Status>NLN</Status></s><s n="PE"><FriendlyName>Alice</FriendlyName><PSM></PSM></s></user>`
-	presence := []byte("Routing: 1.0\r\nTo: 1:alice@example.com\r\nFrom: 1:alice@example.com;epid=" + strings.ToLower(endpoint) + "\r\n\r\nReliability: 1.0\r\nFlags: ACK\r\nStream: 1\r\n\r\nPublication: 1.0\r\nUri: /user\r\nContent-Type: application/user+xml\r\nContent-Length: " + fmt.Sprint(len(presenceBody)) + "\r\n\r\n" + presenceBody)
-	client.sendPayload("PUT", []string{"4"}, presence)
-	put := client.expect("PUT")
-	if len(put.Args) != 2 || put.Args[0] != "4" || put.Args[1] != "OK" {
-		t.Fatalf("MSNP24 endpoint did not accept MSNP21-style presence PUT %#v", put.Args)
+	bndHeaders, bndBody := msnp24SplitPayload(bnd.Payload)
+	registration := bndHeaders["set-registration"]
+	if registration == "" {
+		t.Fatalf("MSNP24 BND response missing registration header %q", bnd.Payload)
+	}
+	bindResponse, err := parseXMLTree(bndBody)
+	if err != nil {
+		t.Fatalf("MSNP24 BND response XML invalid: %v", err)
+	}
+	nonce := xmlText(xmlChild(bindResponse, "nonce"))
+	if nonce == "" {
+		t.Fatalf("MSNP24 BND response missing nonce %q", bnd.Payload)
+	}
+	challengeResponse := solveMSNP11Challenge("PROD0090YUAUV{2B", msnp6ChallengeKeys["PROD0090YUAUV{2B"], nonce)
+	challengeBody := `<challenge><appId>PROD0090YUAUV{2B</appId><response>` + challengeResponse + `</response></challenge>`
+	registrationHeaders := []msnp24Header{{name: "Registration", value: registration}}
+	client.sendPayload("PUT", []string{"4", `MSGR\CHALLENGE`}, msnp24Payload(registrationHeaders, challengeBody))
+	bound := client.expect("ATH")
+	if len(bound.Args) != 2 || bound.Args[0] != "0" || bound.Args[1] != "CON" || !bytes.Contains(bound.Payload, []byte("<new-thread-allowed>false</new-thread-allowed>")) {
+		t.Fatalf("MSNP24 challenge did not complete bind args=%#v payload=%q", bound.Args, bound.Payload)
+	}
+
+	client.sendPayload("PUT", []string{"5", `MSGR\ACTIVEENDPOINT`}, msnp24Payload(registrationHeaders, `<activeendpoint><timeout>135</timeout></activeendpoint>`))
+	active := client.expect("PUT")
+	if len(active.Args) != 2 || active.Args[0] != "5" || active.Args[1] != `MSGR\ACTIVEENDPOINT` {
+		t.Fatalf("unexpected MSNP24 ACTIVEENDPOINT response %#v", active.Args)
+	}
+
+	client.sendPayload("GET", []string{"6", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(registrationHeaders, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
+	recent := client.expect("GET")
+	if len(recent.Args) != 2 || recent.Args[0] != "6" || !bytes.Contains(recent.Payload, []byte("<hasmore>False</hasmore>")) {
+		t.Fatalf("unexpected MSNP24 recent-conversations response args=%#v payload=%q", recent.Args, recent.Payload)
+	}
+
+	client.sendPayloadWithHeaders("ATH", []string{"7", `CON\USER`}, msnp24Payload(nil, `<user><web-compact-ticket /></user>`), map[string]string{
+		"X-MSN-Auth": "Use-Cookie",
+		"Cookie":     cookie,
+	})
+	refreshed := client.expect("ATH")
+	if len(refreshed.Args) != 2 || refreshed.Args[0] != "7" {
+		t.Fatalf("MSNP24 ATH refresh failed %#v", refreshed.Args)
 	}
 
 	versionOne := openGatewayTestClient(t, cfg, "NS")
