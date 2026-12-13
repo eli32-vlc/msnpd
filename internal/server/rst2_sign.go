@@ -154,6 +154,24 @@ func rst2ResponseKey(serverNonce string) ([]byte, error) {
 	return rst2DeriveKey(secret, seed), nil
 }
 
+func rst2RemoveXMLSection(fragment, startPrefix, endTag string) string {
+	start := strings.Index(fragment, startPrefix)
+	if start < 0 {
+		return fragment
+	}
+	end := strings.Index(fragment[start:], endTag)
+	if end < 0 {
+		return fragment
+	}
+	return fragment[:start] + fragment[start+end+len(endTag):]
+}
+
+func rst2PublicPP(pp string) string {
+	pp = rst2RemoveXMLSection(pp, "<psf:browserCookies>", "</psf:browserCookies>")
+	pp = rst2RemoveXMLSection(pp, "<psf:credProperties>", "</psf:credProperties>")
+	return rst2RemoveXMLSection(pp, "<psf:extProperties>", "</psf:extProperties>")
+}
+
 func rst2EncryptedDataXML(id, cipherValue string) string {
 	return `<xenc:EncryptedData xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:xenc="http://www.w3.org/2001/04/xmlenc#" Id="` + id + `" Type="http://www.w3.org/2001/04/xmlenc#Element" wsu:Id="` + id + `"><xenc:EncryptionMethod Algorithm="http://www.w3.org/2001/04/xmlenc#tripledes-cbc"></xenc:EncryptionMethod><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><wsse:SecurityTokenReference xmlns:wsse="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd"><wsse:Reference URI="#EncKey"></wsse:Reference></wsse:SecurityTokenReference></ds:KeyInfo><xenc:CipherData><xenc:CipherValue>` + cipherValue + `</xenc:CipherValue></xenc:CipherData></xenc:EncryptedData>`
 }
@@ -211,7 +229,8 @@ func signRST2Response(document string) string {
 	encryptedPP := rst2EncryptedDataXML("EncryptedPP", ppCipherValue)
 	encryptedBody := rst2EncryptedDataXML("RSTR", bodyCipherValue)
 	// IdentityCRL parses the plaintext status header and validates the encrypted copy.
-	document = strings.Replace(document, ppPlaintext, ppPlaintext+`<psf:EncryptedPP xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="EncryptedPP">`+encryptedPP+`</psf:EncryptedPP>`, 1)
+	// Keep account properties confined to the encrypted copy.
+	document = strings.Replace(document, ppPlaintext, rst2PublicPP(ppPlaintext)+`<psf:EncryptedPP xmlns:psf="http://schemas.microsoft.com/Passport/SoapServices/SOAPFault" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" wsu:Id="EncryptedPP">`+encryptedPP+`</psf:EncryptedPP>`, 1)
 	document = strings.Replace(document, bodyPlaintext, encryptedBody, 1)
 
 	timestamp := rst2CanonicalReference(document, "Timestamp")

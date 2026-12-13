@@ -42,6 +42,12 @@ func TestSignedRST2ResponseUsesEncryptedRenewalBody(t *testing.T) {
 	if strings.Contains(rst2XMLFragment(rendered, "<S:Body", "</S:Body>"), "<wst:RequestSecurityTokenResponse") {
 		t.Fatalf("renewal body remained plaintext")
 	}
+	publicPP := rst2XMLFragment(rendered, "<psf:pp", "</psf:pp>")
+	for _, privateSection := range []string{"<psf:browserCookies>", "<psf:credProperties>", "<psf:extProperties>"} {
+		if strings.Contains(publicPP, privateSection) {
+			t.Fatalf("plaintext renewal header contains %s", privateSection)
+		}
+	}
 
 	body := rst2XMLFragment(rendered, "<S:Body", "</S:Body>")
 	cipherText := rst2TestRegexp(t, `<xenc:CipherValue>([^<]+)</xenc:CipherValue>`, body)[1]
