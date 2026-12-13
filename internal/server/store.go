@@ -4091,7 +4091,16 @@ func threadCloudConversationID(threadID string) string {
 }
 
 func validCloudMessageType(messageType string) bool {
-	return messageType == "Text" || messageType == "RichText" || strings.HasPrefix(messageType, "ThreadActivity/")
+	if messageType == "Text" || messageType == "RichText" {
+		return true
+	}
+	if strings.HasPrefix(messageType, "ThreadActivity/") {
+		return len(messageType) > len("ThreadActivity/") && len(messageType) <= 128
+	}
+	if strings.HasPrefix(messageType, "Text/") || strings.HasPrefix(messageType, "RichText/") {
+		return len(messageType) <= 128
+	}
+	return false
 }
 
 func validCloudMessageInput(senderEmail, messageType, body, clientMessageID string) bool {

@@ -298,7 +298,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 			return
 		}
 		messageType := inner["message-type"]
-		if messageType == "Text" || messageType == "RichText" {
+		if validCloudMessageType(messageType) && !strings.HasPrefix(messageType, "ThreadActivity/") {
 			var err error
 			cloudMessage, err = n.server.store.SaveCloudMessage(n.user.Email, recipient.Email, messageType, string(body), inner["client-message-id"], n.machineGUID)
 			if err != nil {

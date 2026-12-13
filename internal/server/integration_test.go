@@ -7170,15 +7170,26 @@ func TestHTTPGatewayMSNP24PresenceAndMessaging(t *testing.T) {
 		t.Fatalf("unexpected MSNP24 message payload %q", delivered.Payload)
 	}
 
+	uriBody := `<URIObject type="Picture.1" uri="https://api.asm.skype.com/v1/objects/0-neu-d3-c00e2b95a2f4a0e8d99570be75395bfc"><OriginalName v="ducky.jpg"/></URIObject>`
+	uriMessage := []byte("Routing: 1.0\r\nTo: 8:live:bob\r\nFrom: 8:live:alice;epid=" + aliceEndpoint + "\r\n\r\nReliability: 1.0\r\n\r\nMessaging: 2.0\r\nContent-Type: application/user+xml\r\nMessage-Type: RichText/UriObject\r\nContent-Length: " + fmt.Sprint(len(uriBody)) + "\r\n\r\n" + uriBody)
+	alice.sendPayload("SDG", []string{"7", "MSGR"}, msnp24Payload(aliceRegistration, string(uriMessage)))
+	uriDelivered := bob.expect("SDG")
+	if !bytes.Contains(uriDelivered.Payload, []byte("Message-Type: RichText/UriObject")) {
+		t.Fatalf("unexpected MSNP24 uriobject delivery %q", uriDelivered.Payload)
+	}
+
 	bob.sendPayload("GET", []string{"6", `MSGR\MESSAGESBYCONVERSATION`}, msnp24Payload(bobRegistration, `<messagesbyconversation><id>8:live:alice</id><start>0</start><pagesize>100</pagesize></messagesbyconversation>`))
 	history := bob.expect("GET")
 	if !bytes.Contains(history.Payload, []byte("<content>hello from msnp24</content>")) || !bytes.Contains(history.Payload, []byte("<from>8:live:alice;epid={aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}</from>")) || !bytes.Contains(history.Payload, []byte("<hasmore>False</hasmore>")) {
 		t.Fatalf("unexpected MSNP24 conversation history %q", history.Payload)
 	}
+	if !bytes.Contains(history.Payload, []byte("<messagetype>RichText/UriObject</messagetype>")) || !bytes.Contains(history.Payload, []byte("ducky.jpg")) {
+		t.Fatalf("MSNP24 conversation history missing cloud media message %q", history.Payload)
+	}
 
 	alice.sendPayload("GET", []string{"7", `MSGR\RECENTCONVERSATIONS`}, msnp24Payload(aliceRegistration, `<recentconversations><start>0</start><pagesize>100</pagesize></recentconversations>`))
 	recent := alice.expect("GET")
-	if !bytes.Contains(recent.Payload, []byte("<id>8:live:bob</id>")) || !bytes.Contains(recent.Payload, []byte("<content>hello from msnp24</content>")) {
+	if !bytes.Contains(recent.Payload, []byte("<id>8:live:bob</id>")) || !bytes.Contains(recent.Payload, []byte("<messagetype>RichText/UriObject</messagetype>")) {
 		t.Fatalf("unexpected MSNP24 recent conversations %q", recent.Payload)
 	}
 

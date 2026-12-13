@@ -375,7 +375,7 @@ func (n *notificationSession) handleMSNP24ThreadSDG(trid string, payload []byte)
 	}
 	var cloudMessage *CloudMessage
 	messageType := inner["message-type"]
-	if messageType == "Text" || messageType == "RichText" {
+	if validCloudMessageType(messageType) && !strings.HasPrefix(messageType, "ThreadActivity/") {
 		cloudMessage, err = n.server.store.SaveCloudThreadMessage(n.user.Email, thread.ID, msnp24ThreadMemberEmails(thread), messageType, string(body), inner["client-message-id"], n.machineGUID)
 		if err != nil {
 			n.send("500", trid)
