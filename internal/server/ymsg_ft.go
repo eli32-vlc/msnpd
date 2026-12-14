@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -75,6 +76,16 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	token := parseYmsgCookieToken(r.Header.Get("Cookie"), "T")
+	if token == "" {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	user, err := s.store.AuthenticateTokenIdentity(token, tokenDomainYmsgCookie)
+	if err != nil || user == nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, ymsgFTMaxSize+4096))
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -91,7 +102,7 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 	pos := 20
 	tokenIndex := 0
 	for pos+4 <= len(body) {
-		sep := strings.Index(string(body[pos:]), "\xc0\x80")
+		sep := bytes.Index(body[pos:], ymsgSeparator)
 		if sep < 0 {
 			break
 		}
@@ -127,16 +138,6 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kv := frame.kv
-	token := parseYmsgCookieToken(r.Header.Get("Cookie"), "T")
-	if token == "" {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	user, err := s.store.AuthenticateTokenIdentity(token, tokenDomainYmsgCookie)
-	if err != nil || user == nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
 	senderID := yahooUsernameForEmail(user.Email)
 	if senderID == "" {
 		senderID = kv.get("0")
