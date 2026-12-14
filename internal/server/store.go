@@ -248,6 +248,7 @@ const (
 	tokenDomainRPST           = "rpstauth.live.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
 	tokenDomainReplacement    = "replacementclient.msnpd.local"
+	tokenDomainYmsgCookie     = "ymsg-cookie.msnpd.local"
 	tokenDomainOAuthRefresh   = "oauth-refresh.live.com"
 	tokenDomainLiveSSL        = "service::ssl.live.com::MBI_SSL"
 	tokenDomainChatService    = "service::chatservice.live.com::MBI_SSL"
@@ -544,6 +545,12 @@ func (s *Store) migrate() error {
 			username TEXT PRIMARY KEY,
 			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
 			verifier TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS yahoo_login_verifiers (
+			username TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			md5_unsalted TEXT NOT NULL,
+			md5crypt TEXT NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
@@ -970,6 +977,70 @@ func writeSkypeLoginVerifiers(tx *sql.Tx, userID int64, email, password string) 
 	return nil
 }
 
+// yahooLoginSalt is the fixed MD5-crypt salt baked into the official Yahoo
+// Messenger client for the YMSG v1 challenge-response algorithm.
+const yahooLoginSalt = "_2S43d5f"
+
+func yahooUsernameForEmail(email string) string {
+	localPart, _, _ := strings.Cut(NormalizeEmail(email), "@")
+	return localPart
+}
+
+func writeYahooLoginVerifier(tx *sql.Tx, userID int64, email, password string) error {
+	username := yahooUsernameForEmail(email)
+	if username == "" {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM yahoo_login_verifiers WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	sum := md5.Sum([]byte(password))
+	_, err := tx.Exec(
+		`INSERT OR REPLACE INTO yahoo_login_verifiers (username, user_id, md5_unsalted, md5crypt) VALUES (?, ?, ?, ?)`,
+		username, userID, hex.EncodeToString(sum[:]), unixMD5Crypt(password, yahooLoginSalt),
+	)
+	return err
+}
+
+func (s *Store) backfillYahooLoginVerifier(userID int64, email, password string) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM yahoo_login_verifiers WHERE user_id = ?`, userID).Scan(&count); err != nil || count > 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if err := writeYahooLoginVerifier(tx, userID, email, password); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
+// yahooLoginMaterial returns the user and the secret material needed to
+// verify a YMSG v1 challenge response for the given Yahoo ID.
+func (s *Store) yahooLoginMaterial(username string) (*User, []byte, string, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" || len(username) > 256 {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	var userID int64
+	var md5Hex, md5crypt string
+	if err := s.db.QueryRow(`SELECT user_id, md5_unsalted, md5crypt FROM yahoo_login_verifiers WHERE username = ?`, username).Scan(&userID, &md5Hex, &md5crypt); err != nil {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	decoded, err := hex.DecodeString(md5Hex)
+	if err != nil || len(decoded) != md5.Size {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	u, err := scanUser(s.db.QueryRow(`SELECT id, email, display_name, salt, md5_hash, revision, gtc, blp FROM users WHERE id = ?`, userID))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return u, decoded, md5crypt, nil
+}
+
 func (s *Store) authenticateSkypeLogin(username, passwordHash string) (*User, error) {
 	username = strings.ToLower(strings.TrimSpace(username))
 	if username == "" || len(username) > 256 || len(passwordHash) == 0 || len(passwordHash) > 64 {
@@ -1025,6 +1096,9 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if err := writeSkypeLoginVerifiers(tx, id, email, password); err != nil {
 		return nil, err
 	}
+	if err := writeYahooLoginVerifier(tx, id, email, password); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1050,6 +1124,9 @@ func (s *Store) UpdatePassword(email, password string) error {
 		return err
 	}
 	if err := writeSkypeLoginVerifiers(tx, user.ID, user.Email, password); err != nil {
+		return err
+	}
+	if err := writeYahooLoginVerifier(tx, user.ID, user.Email, password); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, user.ID); err != nil {
@@ -1086,6 +1163,9 @@ func (s *Store) UpdatePasswordWithCurrent(email, currentPassword, newPassword st
 		return err
 	}
 	if err := writeSkypeLoginVerifiers(tx, userID, email, newPassword); err != nil {
+		return err
+	}
+	if err := writeYahooLoginVerifier(tx, userID, email, newPassword); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, userID); err != nil {
@@ -1155,7 +1235,12 @@ func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.Authenticate(email, LegacyMD5(u.Salt, password))
+	authenticated, err := s.Authenticate(email, LegacyMD5(u.Salt, password))
+	if err != nil {
+		return nil, err
+	}
+	s.backfillYahooLoginVerifier(u.ID, u.Email, password)
+	return authenticated, nil
 }
 
 func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {

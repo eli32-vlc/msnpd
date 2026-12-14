@@ -22,6 +22,7 @@ type Server struct {
 	hub     *hub
 	gateway *gatewayManager
 	irc     *ircState
+	ymsg    *ymsgState
 
 	boundMu    sync.RWMutex
 	boundAddrs map[string]string
@@ -39,7 +40,7 @@ type Server struct {
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 }
 
 func (s *Server) setBoundAddr(name, addr string) {
@@ -127,6 +128,16 @@ func (s *Server) Run(ctx context.Context) error {
 			defer wg.Done()
 			if err := s.listenIRC(ctx); err != nil {
 				errCh <- fmt.Errorf("IRC listener %s: %w", s.cfg.IRCAddr, err)
+				cancel()
+			}
+		}()
+	}
+	if s.cfg.YMSGAddr != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.listenYMSG(ctx); err != nil {
+				errCh <- fmt.Errorf("YMSG listener %s: %w", s.cfg.YMSGAddr, err)
 				cancel()
 			}
 		}()

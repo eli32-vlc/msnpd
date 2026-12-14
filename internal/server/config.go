@@ -31,6 +31,7 @@ type Config struct {
 	SignupEnabled          bool   `yaml:"signup_enabled"`
 	MPOPEndpointLimit      int    `yaml:"mpop_endpoint_limit"`
 	IRCAddr                string `yaml:"irc_addr,omitempty"`
+	YMSGAddr               string `yaml:"ymsg_addr,omitempty"`
 }
 
 func DefaultConfig() Config {
