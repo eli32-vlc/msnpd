@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"sort"
@@ -539,6 +540,11 @@ func (s *Store) migrate() error {
 			data BLOB NOT NULL,
 			PRIMARY KEY (object_id, content_key)
 		)`,
+		`CREATE TABLE IF NOT EXISTS skype_login_verifiers (
+			username TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			verifier TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
 			sender_email TEXT NOT NULL COLLATE NOCASE,
@@ -939,6 +945,48 @@ func randomSalt() (string, error) {
 	return hex.EncodeToString(buf)[:15], nil
 }
 
+func skypeLoginVerifier(username, password string) string {
+	sum := md5.Sum([]byte(username + "\nskyper\n" + password))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func skypeLoginUsernames(email string) []string {
+	localPart, _, _ := strings.Cut(NormalizeEmail(email), "@")
+	if localPart == "" {
+		return nil
+	}
+	return []string{localPart, "live:" + localPart}
+}
+
+func writeSkypeLoginVerifiers(tx *sql.Tx, userID int64, email, password string) error {
+	if _, err := tx.Exec(`DELETE FROM skype_login_verifiers WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	for _, username := range skypeLoginUsernames(email) {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO skype_login_verifiers (username, user_id, verifier) VALUES (?, ?, ?)`, username, userID, skypeLoginVerifier(username, password)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) authenticateSkypeLogin(username, passwordHash string) (*User, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" || len(username) > 256 || len(passwordHash) == 0 || len(passwordHash) > 64 {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	var userID int64
+	var verifier string
+	err := s.db.QueryRow(`SELECT user_id, verifier FROM skype_login_verifiers WHERE username = ?`, username).Scan(&userID, &verifier)
+	if err != nil {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	if subtle.ConstantTimeCompare([]byte(verifier), []byte(passwordHash)) != 1 {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	return scanUser(s.db.QueryRow(`SELECT id, email, display_name, salt, md5_hash, revision, gtc, blp FROM users WHERE id = ?`, userID))
+}
+
 func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	email = NormalizeEmail(email)
 	if !ValidEmail(email) {
@@ -974,6 +1022,9 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, 0, ?, 'Other Contacts', 0, ?)`, id, randomUUID(), s.nextSyncTime()); err != nil {
 		return nil, err
 	}
+	if err := writeSkypeLoginVerifiers(tx, id, email, password); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -996,6 +1047,9 @@ func (s *Store) UpdatePassword(email, password string) error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, salt, LegacyMD5(salt, password), user.ID); err != nil {
+		return err
+	}
+	if err := writeSkypeLoginVerifiers(tx, user.ID, user.Email, password); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, user.ID); err != nil {
@@ -1029,6 +1083,9 @@ func (s *Store) UpdatePasswordWithCurrent(email, currentPassword, newPassword st
 		return ErrInvalidCredentials
 	}
 	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, newSalt, LegacyMD5(newSalt, newPassword), userID); err != nil {
+		return err
+	}
+	if err := writeSkypeLoginVerifiers(tx, userID, email, newPassword); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, userID); err != nil {

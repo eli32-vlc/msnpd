@@ -104,6 +104,31 @@ func (s *Server) resolveSkypeWebUser(entity string) (*User, error) {
 	return s.store.GetUser(emails[0])
 }
 
+func (s *Server) handleSkypeLegacyLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeSkypeWebError(w, http.StatusBadRequest, "The token request could not be read")
+		return
+	}
+	user, err := s.store.authenticateSkypeLogin(r.PostForm.Get("username"), r.PostForm.Get("passwordHash"))
+	if err != nil {
+		writeSkypeWebError(w, http.StatusUnauthorized, "The Skype credentials are invalid")
+		return
+	}
+	token, err := s.store.CreateAuthTokenWithSecret(user.Email, 24*time.Hour, tokenDomainSkypeWeb, "")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	writeSkypeWebJSON(w, http.StatusOK, map[string]any{
+		"skypetoken": token,
+		"expiresIn":  86400,
+	})
+}
+
 func (s *Server) handleSkypeWebUsers(w http.ResponseWriter, r *http.Request) {
 	user, ok := s.skypeWebUser(r)
 	if !ok {

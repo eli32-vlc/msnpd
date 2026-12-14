@@ -6922,6 +6922,79 @@ func TestSkypeWebTokenProfilesAndContacts(t *testing.T) {
 	}
 }
 
+func TestSkypeLegacyLoginToken(t *testing.T) {
+	cfg, store := startTestServer(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	verifier := skypeLoginVerifier("alice", "secret")
+	for _, username := range []string{"alice", "live:alice"} {
+		if username == "live:alice" {
+			verifier = skypeLoginVerifier("live:alice", "secret")
+		}
+		resp, err := http.PostForm("http://"+cfg.HTTPAuthAddr+"/login/skypetoken", url.Values{
+			"username":     {username},
+			"passwordHash": {verifier},
+			"scopes":       {"client"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tokenResponse struct {
+			SkypeToken string `json:"skypetoken"`
+			ExpiresIn  int    `json:"expiresIn"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&tokenResponse); err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || tokenResponse.SkypeToken == "" {
+			t.Fatalf("legacy Skype login for %s failed status=%d body=%+v", username, resp.StatusCode, tokenResponse)
+		}
+		if _, err := store.AuthenticateTokenIdentity(tokenResponse.SkypeToken, tokenDomainSkypeWeb); err != nil {
+			t.Fatalf("legacy Skype token not accepted for %s: %v", username, err)
+		}
+	}
+	wrongVerifier := skypeLoginVerifier("alice", "wrong-password")
+	resp, err := http.PostForm("http://"+cfg.HTTPAuthAddr+"/login/skypetoken", url.Values{
+		"username":     {"alice"},
+		"passwordHash": {wrongVerifier},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("wrong Skype password status %d", resp.StatusCode)
+	}
+
+	if err := store.UpdatePassword("alice@example.com", "rotated"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.PostForm("http://"+cfg.HTTPAuthAddr+"/login/skypetoken", url.Values{
+		"username":     {"alice"},
+		"passwordHash": {skypeLoginVerifier("alice", "rotated")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rotated Skype password status %d", resp.StatusCode)
+	}
+	resp, err = http.PostForm("http://"+cfg.HTTPAuthAddr+"/login/skypetoken", url.Values{
+		"username":     {"alice"},
+		"passwordHash": {skypeLoginVerifier("alice", "secret")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("stale Skype verifier accepted after password rotation, status %d", resp.StatusCode)
+	}
+}
+
 func TestSkypeWebContactMutations(t *testing.T) {
 	cfg, store := startTestServer(t)
 	for _, user := range []struct{ email, name string }{
