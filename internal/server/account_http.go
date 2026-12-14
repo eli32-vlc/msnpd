@@ -429,7 +429,7 @@ func (s *Server) createOAuthTokens(user *User, scope string) (accessToken, refre
 	if err != nil {
 		return "", "", err
 	}
-	refreshToken, err = s.store.CreateAuthTokenWithSecret(user.Email, 30*24*time.Hour, tokenDomainOAuthRefresh, "")
+	refreshToken, err = s.store.CreateAuthTokenWithSecret(user.Email, 30*24*time.Hour, tokenDomainOAuthRefresh+":"+scope, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -516,7 +516,9 @@ func (s *Server) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	user, err := s.store.AuthenticateTokenIdentity(r.PostForm.Get("refresh_token"), tokenDomainOAuthRefresh)
+	// The refresh token is bound to the audience it was issued for; a token
+	// granted for one service cannot mint access tokens for another.
+	user, err := s.store.AuthenticateTokenIdentity(r.PostForm.Get("refresh_token"), tokenDomainOAuthRefresh+":"+scope)
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
