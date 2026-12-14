@@ -497,17 +497,30 @@ func decodeGatewayBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 			return nil, err
 		}
 		defer gz.Close()
-		return io.ReadAll(io.LimitReader(gz, gatewayMaxRequestBody))
+		return readGatewayDecompressed(gz)
 	case "deflate":
 		zr, err := zlib.NewReader(reader)
 		if err != nil {
 			return nil, err
 		}
 		defer zr.Close()
-		return io.ReadAll(io.LimitReader(zr, gatewayMaxRequestBody))
+		return readGatewayDecompressed(zr)
 	default:
 		return nil, errors.New("unsupported content encoding")
 	}
+}
+
+// readGatewayDecompressed reads one byte past the cap so an oversized
+// payload is rejected outright instead of silently truncated mid-frame.
+func readGatewayDecompressed(reader io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, gatewayMaxRequestBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > gatewayMaxRequestBody {
+		return nil, errors.New("gateway request body too large")
+	}
+	return data, nil
 }
 
 func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
