@@ -210,7 +210,11 @@ func (n *notificationSession) handleMSNP24ThreadPUT(trid string, root *xmlNode) 
 		return n.sendMSNP24ThreadError(trid, request.id, "404", "member not found", "")
 	}
 	if request.id == "" {
-		thread, err := n.server.store.CreateMSNP24Thread(n.user.Email, members)
+		threadTopic := ""
+		if request.topic != nil {
+			threadTopic = *request.topic
+		}
+		thread, err := n.server.store.CreateMSNP24Thread(n.user.Email, members, threadTopic)
 		if err != nil {
 			return n.sendMSNP24ThreadError(trid, "", "500", "thread creation failed", "")
 		}

@@ -374,6 +374,9 @@ func (n *notificationSession) handleMSNP24PUT(trid string, args []string, payloa
 	}
 	switch args[0] {
 	case `MSGR\THREAD`:
+		if !n.registered {
+			return false
+		}
 		return n.handleMSNP24ThreadPUT(trid, root)
 	case `MSGR\CHALLENGE`:
 		if n.registered || n.pendingEmail == "" || n.challenge == "" || root.name != "challenge" {

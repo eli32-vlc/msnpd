@@ -247,7 +247,9 @@ func (s *Server) deliverLegacyMessageToMSNP21(recipientEmail, senderEmail string
 	}
 	delivered := false
 	for _, viewer := range s.hub.notificationSessions(recipientEmail) {
-		if viewer.dialect < 21 {
+		// MSNP24/25 Skype sessions use a different message envelope; routing
+		// MSNP21-format frames to them produces noise the client cannot parse.
+		if viewer.dialect < 21 || viewer.dialect >= 24 {
 			continue
 		}
 		if err := viewer.sendPayload("SDG", []string{"0"}, converted); err == nil {

@@ -153,7 +153,7 @@ func msnp24ThreadCountTx(tx *sql.Tx, userID int64) (int, error) {
 	return count, err
 }
 
-func (s *Store) CreateMSNP24Thread(creatorEmail string, input []MSNP24ThreadMember) (*MSNP24Thread, error) {
+func (s *Store) CreateMSNP24Thread(creatorEmail string, input []MSNP24ThreadMember, topic ...string) (*MSNP24Thread, error) {
 	creatorEmail = NormalizeEmail(creatorEmail)
 	members, err := normalizeMSNP24ThreadMembers(input)
 	if err != nil {
@@ -202,7 +202,11 @@ func (s *Store) CreateMSNP24Thread(creatorEmail string, input []MSNP24ThreadMemb
 	if threadCount >= maxMSNP24ThreadsPerMember {
 		return nil, ErrMSNP24ThreadInvalid
 	}
-	if _, err := tx.Exec(`INSERT INTO msnp24_threads (id, creator_user_id, topic, created_at_ms, version_ms) VALUES (?, ?, '', ?, ?)`, threadID, creatorID, now, now); err != nil {
+	initialTopic := ""
+	if len(topic) > 0 {
+		initialTopic = topic[0]
+	}
+	if _, err := tx.Exec(`INSERT INTO msnp24_threads (id, creator_user_id, topic, created_at_ms, version_ms) VALUES (?, ?, ?, ?, ?)`, threadID, creatorID, initialTopic, now, now); err != nil {
 		return nil, err
 	}
 	for _, member := range members {
