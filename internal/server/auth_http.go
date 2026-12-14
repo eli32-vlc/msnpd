@@ -46,6 +46,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/uploaddata.aspx", s.handleUploadData)
 	mux.HandleFunc("/api/stats/", s.handleAPIStats)
 	mux.HandleFunc("/notifyft", s.handleYmsgFTNotify)
+	mux.HandleFunc("/ycontent/", s.handleYmsgYcontent)
 	mux.HandleFunc("/storage/file/", s.handleYmsgFileDownload)
 	mux.HandleFunc("/api/ircChats", s.handleAPIIRCChats)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
