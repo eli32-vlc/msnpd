@@ -82,8 +82,11 @@ func (s *Server) publicServiceAddr(name, configured string) string {
 
 func (s *Server) publicServiceAddrWithOverride(name, configured, override string) string {
 	if override != "" {
-		configured = override
-	} else if addr := s.boundAddr(name); addr != "" {
+		// An explicit public override is a complete address; use it verbatim
+		// so referrals honor the configured hostname.
+		return override
+	}
+	if addr := s.boundAddr(name); addr != "" {
 		configured = addr
 	}
 	return publicAddress(s.cfg.PublicHost, configured)

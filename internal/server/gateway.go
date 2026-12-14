@@ -497,14 +497,14 @@ func decodeGatewayBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 			return nil, err
 		}
 		defer gz.Close()
-		return io.ReadAll(gz)
+		return io.ReadAll(io.LimitReader(gz, gatewayMaxRequestBody))
 	case "deflate":
 		zr, err := zlib.NewReader(reader)
 		if err != nil {
 			return nil, err
 		}
 		defer zr.Close()
-		return io.ReadAll(zr)
+		return io.ReadAll(io.LimitReader(zr, gatewayMaxRequestBody))
 	default:
 		return nil, errors.New("unsupported content encoding")
 	}

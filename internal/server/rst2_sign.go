@@ -32,6 +32,19 @@ func rst2DeriveKey(secret, seed []byte) []byte {
 
 func rst2XMLFragment(document, startPrefix, endTag string) string {
 	start := strings.Index(document, startPrefix)
+	for start >= 0 {
+		// The prefix must end at a tag boundary so that, for example,
+		// RequestSecurityTokenResponse never matches the Collection element.
+		after := start + len(startPrefix)
+		if strings.HasSuffix(startPrefix, ">") || after >= len(document) || document[after] == '>' || document[after] == ' ' || document[after] == '\t' || document[after] == '\n' {
+			break
+		}
+		next := strings.Index(document[after:], startPrefix)
+		if next < 0 {
+			return ""
+		}
+		start = after + next
+	}
 	if start < 0 {
 		return ""
 	}
