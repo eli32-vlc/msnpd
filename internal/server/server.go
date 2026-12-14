@@ -21,6 +21,7 @@ type Server struct {
 	store   *Store
 	hub     *hub
 	gateway *gatewayManager
+	irc     *ircState
 
 	boundMu    sync.RWMutex
 	boundAddrs map[string]string
@@ -38,7 +39,7 @@ type Server struct {
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 }
 
 func (s *Server) setBoundAddr(name, addr string) {
@@ -116,6 +117,16 @@ func (s *Server) Run(ctx context.Context) error {
 			defer wg.Done()
 			if err := s.listenMSNP24TLS(ctx); err != nil {
 				errCh <- fmt.Errorf("MSNP24 TLS listener %s: %w", s.cfg.MSNP24TLSAddr, err)
+				cancel()
+			}
+		}()
+	}
+	if s.cfg.IRCAddr != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.listenIRC(ctx); err != nil {
+				errCh <- fmt.Errorf("IRC listener %s: %w", s.cfg.IRCAddr, err)
 				cancel()
 			}
 		}()

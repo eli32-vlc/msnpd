@@ -30,6 +30,7 @@ type Config struct {
 	DatabasePath           string `yaml:"database_path"`
 	SignupEnabled          bool   `yaml:"signup_enabled"`
 	MPOPEndpointLimit      int    `yaml:"mpop_endpoint_limit"`
+	IRCAddr                string `yaml:"irc_addr,omitempty"`
 }
 
 func DefaultConfig() Config {
