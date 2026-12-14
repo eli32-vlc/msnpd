@@ -173,13 +173,44 @@ type ymsgPresence struct {
 }
 
 type ymsgState struct {
-	mu       sync.Mutex
-	sessions map[string][]*ymsgSession // keyed by lowercase yahoo id
-	confs    map[string]map[string]*ymsgSession
+	mu          sync.Mutex
+	sessions    map[string][]*ymsgSession // keyed by lowercase yahoo id
+	confs       map[string]map[string]*ymsgSession
+	confInvites map[string]map[string]bool
 }
 
 func newYmsgState() *ymsgState {
-	return &ymsgState{sessions: make(map[string][]*ymsgSession), confs: make(map[string]map[string]*ymsgSession)}
+	return &ymsgState{sessions: make(map[string][]*ymsgSession), confs: make(map[string]map[string]*ymsgSession), confInvites: make(map[string]map[string]bool)}
+}
+
+// confAdmit records that id may join the conference. Inviters admit themselves
+// and each invitee when sending invitations.
+func (st *ymsgState) confAdmit(confID, yahooID string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	allowed := st.confInvites[confID]
+	if allowed == nil {
+		allowed = make(map[string]bool)
+		st.confInvites[confID] = allowed
+	}
+	allowed[strings.ToLower(yahooID)] = true
+}
+
+// confJoinable reports whether the session may join: creators of new
+// conferences, admitted users, and existing members rejoining.
+func (st *ymsgState) confJoinable(confID string, session *ymsgSession) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	id := strings.ToLower(session.yahooID)
+	if members := st.confs[confID]; members != nil {
+		if _, ok := members[id]; ok {
+			return true
+		}
+	}
+	if len(st.confs[confID]) == 0 && len(st.confInvites[confID]) == 0 {
+		return true
+	}
+	return st.confInvites[confID][id]
 }
 
 func (st *ymsgState) conf(id string) map[string]*ymsgSession {
@@ -210,6 +241,7 @@ func (st *ymsgState) confLeave(id, yahooID string) {
 		delete(members, strings.ToLower(yahooID))
 		if len(members) == 0 {
 			delete(st.confs, id)
+			delete(st.confInvites, id)
 		}
 	}
 	st.mu.Unlock()
@@ -223,6 +255,7 @@ func (st *ymsgState) confRemoveAll(session *ymsgSession) {
 			delete(members, id)
 			if len(members) == 0 {
 				delete(st.confs, confID)
+				delete(st.confInvites, confID)
 			}
 		}
 	}
@@ -315,7 +348,7 @@ func (s *ymsgSession) setPresence(p ymsgPresence) {
 	s.presenceMu.Unlock()
 }
 
-func (s *ymsgSession) send(service uint16, status uint32, sessionID uint32, kv *ymsgKeyValues) {
+func (s *ymsgSession) send(service uint16, status uint32, sessionID uint32, kv *ymsgKeyValues) error {
 	var payload []byte
 	if kv != nil {
 		payload = kv.encode()
@@ -335,9 +368,10 @@ func (s *ymsgSession) send(service uint16, status uint32, sessionID uint32, kv *
 	buf = append(buf, payload...)
 	s.writeMu.Lock()
 	_ = s.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, _ = s.conn.Write(buf)
+	_, err := s.conn.Write(buf)
 	_ = s.conn.SetWriteDeadline(time.Time{})
 	s.writeMu.Unlock()
+	return err
 }
 
 func (s *ymsgSession) close() {
@@ -712,12 +746,36 @@ func (s *ymsgSession) sendOfflineMessages() {
 	if err != nil || len(messages) == 0 {
 		return
 	}
+	// Pack messages into frames that fit the 16-bit length field and delete
+	// only the ones written successfully; anything unsent stays in the
+	// mailbox for the next sign-in.
 	kv := newYmsgKeyValues()
 	ids := make([]string, 0, len(messages))
+	flush := func() {
+		if len(ids) == 0 {
+			return
+		}
+		if err := s.send(ymsgServiceMessage, ymsgStatusOfflineMsg, s.sessID, kv); err == nil {
+			_, _ = s.server.store.DeleteOfflineMessages(s.user.Email, ids)
+		}
+		kv = newYmsgKeyValues()
+		ids = ids[:0]
+	}
 	for _, message := range messages {
 		senderID := ymsgEmailToID(message.SenderEmail)
 		if senderID == "" {
 			continue
+		}
+		trial := newYmsgKeyValues()
+		trial.add("31", "6")
+		trial.add("32", "6")
+		trial.add("4", senderID)
+		trial.add("5", s.yahooID)
+		trial.add("14", message.Body)
+		trial.add("15", strconv.FormatInt(message.SentAt.Unix(), 10))
+		trial.add("97", "1")
+		if len(kv.encode())+len(trial.encode()) > 0xff00 && len(ids) > 0 {
+			flush()
 		}
 		ids = append(ids, message.ID)
 		kv.add("31", "6")
@@ -728,11 +786,7 @@ func (s *ymsgSession) sendOfflineMessages() {
 		kv.add("15", strconv.FormatInt(message.SentAt.Unix(), 10))
 		kv.add("97", "1")
 	}
-	if len(ids) == 0 {
-		return
-	}
-	s.send(ymsgServiceMessage, ymsgStatusOfflineMsg, s.sessID, kv)
-	_, _ = s.server.store.DeleteOfflineMessages(s.user.Email, ids)
+	flush()
 }
 
 func validYmsgStatus(status uint32) bool {
@@ -804,6 +858,13 @@ func (s *ymsgSession) deliverMessage(targetID, text, utf8 string) {
 	targetEmail := s.emailForYahooID(targetID)
 	if targetEmail == "" {
 		return
+	}
+	if blocked, _ := s.server.store.Contacts(targetEmail, "BL"); len(blocked) > 0 {
+		for _, entry := range blocked {
+			if !entry.Deleted && strings.EqualFold(entry.Email, s.user.Email) {
+				return
+			}
+		}
 	}
 	targetSessions := s.state.lookup(targetID)
 	if len(targetSessions) == 0 {
@@ -943,8 +1004,20 @@ func (s *ymsgSession) handleContactDeny(kv *ymsgKeyValues) {
 	if adderEmail == "" {
 		return
 	}
-	// Revoke the adder's forward relationship on this user.
-	_, _ = s.server.store.RemoveContact(adderEmail, "FL", s.user.Email)
+	// Revoke the adder's forward relationship only while the request is
+	// unanswered: once this user has added them back, the relationship is
+	// established and denial packets no longer affect it.
+	established := false
+	if own, err := s.server.store.Contacts(s.user.Email, "FL"); err == nil {
+		for _, contact := range own {
+			if strings.EqualFold(contact.Email, adderEmail) && !contact.Deleted {
+				established = true
+			}
+		}
+	}
+	if !established {
+		_, _ = s.server.store.RemoveContact(adderEmail, "FL", s.user.Email)
+	}
 	for _, target := range s.state.lookup(adderID) {
 		notify := newYmsgKeyValues()
 		notify.add("1", adderID)
@@ -1076,6 +1149,12 @@ func (s *ymsgSession) handleConfInvite(kv *ymsgKeyValues) {
 	if confID == "" || len(confID) > 64 {
 		return
 	}
+	s.state.confAdmit(confID, s.yahooID)
+	for _, admitted := range append(append([]string(nil), kv.getAll("52")...), strings.Split(kv.get("51"), ",")...) {
+		if strings.TrimSpace(admitted) != "" {
+			s.state.confAdmit(confID, strings.TrimSpace(admitted))
+		}
+	}
 	s.state.confJoin(confID, s)
 	inviteMsg := kv.get("58")
 	voice := kv.get("13")
@@ -1115,6 +1194,9 @@ func (s *ymsgSession) handleConfInvite(kv *ymsgKeyValues) {
 func (s *ymsgSession) handleConfLogon(kv *ymsgKeyValues) {
 	confID := kv.get("57")
 	if confID == "" {
+		return
+	}
+	if !s.state.confJoinable(confID, s) {
 		return
 	}
 	s.state.confJoin(confID, s)

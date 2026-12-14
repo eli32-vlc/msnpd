@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -43,6 +44,11 @@ func (s *Server) ymsgPublicBaseURL() string {
 	if host == "" {
 		host = "127.0.0.1"
 	}
+	if _, port, err := net.SplitHostPort(s.cfg.HTTPAuthAddr); err == nil && port != "" && port != "80" {
+		if !strings.Contains(host, ":") {
+			host = net.JoinHostPort(host, port)
+		}
+	}
 	return "http://" + host
 }
 
@@ -74,8 +80,30 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	streamLoc := strings.Index(string(body), "29\xc0\x80")
-	if streamLoc < 0 || len(body) < 20 {
+	if len(body) < 20 {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	// Locate the empty key-29 marker by walking the key/value stream so a
+	// length or message value containing the bytes "29" is never mistaken
+	// for it. Keys sit at even positions in the separator-split token list.
+	streamLoc := -1
+	pos := 20
+	tokenIndex := 0
+	for pos+4 <= len(body) {
+		sep := strings.Index(string(body[pos:]), "\xc0\x80")
+		if sep < 0 {
+			break
+		}
+		token := string(body[pos : pos+sep])
+		if tokenIndex%2 == 0 && token == "29" {
+			streamLoc = pos
+			break
+		}
+		pos += sep + 2
+		tokenIndex++
+	}
+	if streamLoc < 0 {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -109,7 +137,10 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	senderID := kv.get("0")
+	senderID := yahooUsernameForEmail(user.Email)
+	if senderID == "" {
+		senderID = kv.get("0")
+	}
 	recipientID := kv.get("5")
 	message := kv.get("14")
 	filePathRaw := kv.get("27")
@@ -175,7 +206,7 @@ func (s *Server) handleYmsgFileDownload(w http.ResponseWriter, r *http.Request) 
 		token = key
 		break
 	}
-	if token == "" || len(token) != 30 {
+	if len(token) != 30 || strings.Trim(token, "0123456789abcdef") != "" {
 		http.NotFound(w, r)
 		return
 	}
