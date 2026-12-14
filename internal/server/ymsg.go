@@ -1338,6 +1338,10 @@ func parseYmsgFrame(buf []byte) (ymsgFrame, int, bool) {
 	return frame, 20 + payloadLen, true
 }
 
+// ymsgFallbackPorts are the fallback ports the official clients try when the
+// primary pager port fails, matching the reference implementation's binds.
+var ymsgFallbackPorts = []string{"20", "23", "25", "119", "8001", "8002"}
+
 func (s *Server) listenYMSG(ctx context.Context) error {
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", s.cfg.YMSGAddr)
@@ -1346,6 +1350,31 @@ func (s *Server) listenYMSG(ctx context.Context) error {
 	}
 	s.setBoundAddr("ymsg", ln.Addr().String())
 	defer ln.Close()
+	host, port, splitErr := net.SplitHostPort(s.cfg.YMSGAddr)
+	if splitErr == nil {
+		for _, fallback := range ymsgFallbackPorts {
+			if fallback == port {
+				continue
+			}
+			fln, ferr := lc.Listen(ctx, "tcp", net.JoinHostPort(host, fallback))
+			if ferr != nil {
+				continue
+			}
+			go func(fln net.Listener) {
+				go func() {
+					<-ctx.Done()
+					fln.Close()
+				}()
+				for {
+					nc, aerr := fln.Accept()
+					if aerr != nil {
+						return
+					}
+					go s.serveYMSG(newWireConn(nc))
+				}
+			}(fln)
+		}
+	}
 	go func() {
 		<-ctx.Done()
 		ln.Close()
