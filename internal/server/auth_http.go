@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strings"
 	"time"
 )
@@ -42,6 +44,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/ppcrlconfig600.bin", s.handlePPCRLConfig)
 	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
 	mux.HandleFunc("/uploaddata.aspx", s.handleUploadData)
+	mux.HandleFunc("/api/stats/", s.handleAPIStats)
+	mux.HandleFunc("/api/ircChats", s.handleAPIIRCChats)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
 	mux.HandleFunc("/ppsecure/post.srf", s.handlePassportWebLogin)
 	mux.HandleFunc("/oauth20_authorize.srf", s.handleOAuthAuthorize)
@@ -547,4 +551,66 @@ func parsePassportAuthorization(header string) (string, string, bool) {
 	email := NormalizeEmail(values["sign-in"])
 	password := values["pwd"]
 	return email, password, ValidEmail(email) && password != ""
+}
+
+func (s *Server) onlineUserCount() int {
+	seen := make(map[string]bool)
+	for _, ns := range s.hub.onlineSessions() {
+		if ns.user != nil {
+			seen[strings.ToLower(ns.user.Email)] = true
+		}
+	}
+	s.ymsg.mu.Lock()
+	for id := range s.ymsg.sessions {
+		seen[id] = true
+	}
+	s.ymsg.mu.Unlock()
+	s.irc.mu.Lock()
+	for email := range s.irc.sessions {
+		seen[email] = true
+	}
+	s.irc.mu.Unlock()
+	return len(seen)
+}
+
+func (s *Server) handleAPIStats(w http.ResponseWriter, r *http.Request) {
+	service := strings.TrimPrefix(r.URL.Path, "/api/stats/")
+	w.Header().Set("Content-Type", "application/json")
+	switch service {
+	case "usersActive":
+		fmt.Fprintf(w, `{"users_active":"%d"}`, s.onlineUserCount())
+	case "messages":
+		fmt.Fprintf(w, `{"messages_received":"%d","messages_sent":"%d"}`,
+			s.statsMessagesReceived.Load(), s.statsMessagesSent.Load())
+	default:
+		w.WriteHeader(http.StatusBadRequest)
+	}
+}
+
+func (s *Server) handleAPIIRCChats(w http.ResponseWriter, r *http.Request) {
+	type chatInfo struct {
+		Channel string   `json:"channel"`
+		Users   []string `json:"users"`
+	}
+	s.irc.mu.Lock()
+	out := make([]chatInfo, 0, len(s.irc.channels))
+	for name, channel := range s.irc.channels {
+		users := make([]string, 0, len(channel.members))
+		for member := range channel.members {
+			if member.user != nil {
+				users = append(users, member.user.Email)
+			}
+		}
+		sort.Strings(users)
+		out = append(out, chatInfo{Channel: name, Users: users})
+	}
+	s.irc.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Channel < out[j].Channel })
+	w.Header().Set("Content-Type", "application/json")
+	data, err := json.Marshal(out)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	_, _ = w.Write(data)
 }

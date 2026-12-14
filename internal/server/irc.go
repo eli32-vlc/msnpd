@@ -238,6 +238,7 @@ func (s *ircSession) privmsg(target, text string) {
 		}
 		s.state.mu.Unlock()
 		for _, member := range members {
+			s.server.statsMessagesSent.Add(1)
 			member.send(s.user.Email, "PRIVMSG", name, content)
 		}
 		return
@@ -254,6 +255,7 @@ func (s *ircSession) privmsg(target, text string) {
 		return
 	}
 	for _, session := range targets {
+		s.server.statsMessagesSent.Add(1)
 		session.send(s.user.Email, "PRIVMSG", email, content)
 	}
 }
@@ -322,6 +324,7 @@ func (s *ircSession) handle(tokens []string) {
 		}
 	case "PRIVMSG":
 		if len(args) >= 2 {
+			s.server.statsMessagesReceived.Add(1)
 			s.privmsg(args[0], args[1])
 		}
 	case "LIST":

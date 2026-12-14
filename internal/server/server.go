@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/eli32-vlc/msnpd/internal/msnp"
@@ -37,6 +38,9 @@ type Server struct {
 
 	signupMu       sync.Mutex
 	signupAttempts map[string]signupAttempt
+
+	statsMessagesReceived atomic.Int64
+	statsMessagesSent     atomic.Int64
 }
 
 func New(cfg Config, store *Store) *Server {

@@ -355,6 +355,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 }
 
 func (n *notificationSession) handleSDG(trid string, payload []byte) {
+	n.server.statsMessagesReceived.Add(1)
 	routing, _, _, _, ok := splitCircleMIME(payload)
 	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "9:") {
 		n.handleCircleSDG(trid, payload)
