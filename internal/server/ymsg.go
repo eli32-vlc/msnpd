@@ -1050,6 +1050,7 @@ func (s *ymsgSession) forwardToID(service uint16, kv *ymsgKeyValues) {
 }
 
 func (s *ymsgSession) handleConfInvite(kv *ymsgKeyValues) {
+	s.server.logf("ymsg conf invite from %s: keys=%v", s.yahooID, kv.values)
 	confID := kv.get("57")
 	if confID == "" || len(confID) > 64 {
 		return
@@ -1202,6 +1203,7 @@ func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgK
 		}
 		s.handleMessage(kv)
 	case ymsgServiceConfInvite, ymsgServiceConfAddInvite:
+		s.server.logf("ymsg service %#x from %s keys=%v", service, s.yahooID, kv.values)
 		s.handleConfInvite(kv)
 	case ymsgServiceConfLogon:
 		s.handleConfLogon(kv)

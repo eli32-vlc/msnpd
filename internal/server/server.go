@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"bufio"
 	"context"
 	"crypto/rsa"
@@ -45,6 +46,10 @@ type Server struct {
 
 func New(cfg Config, store *Store) *Server {
 	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
+}
+
+func (s *Server) logf(format string, args ...any) {
+	log.Printf(format, args...)
 }
 
 func (s *Server) countMessageReceived() {
