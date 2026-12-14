@@ -355,14 +355,28 @@ func (s *ymsgSession) close() {
 
 // broadcastPresenceToContacts notifies every signed-in YMSG user whose forward
 // list contains this user about a presence change.
+// broadcastPresenceToContacts mirrors Escargot's presence notification wiring:
+// sign-on uses LogOn, sign-out uses LogOff, and status changes while online
+// use IsAway/IsBack. Real clients key presence rendering off the service id.
 func (s *ymsgSession) broadcastPresenceToContacts(p ymsgPresence, online bool) {
+	broadcastPresenceToWatchers(s, p, online, 0)
+}
+
+func broadcastPresenceToWatchers(s *ymsgSession, p ymsgPresence, online bool, changeService uint16) {
 	for _, watcherID := range s.watchersOf(s.yahooID) {
 		for _, watcher := range s.state.lookup(watcherID) {
 			kv := newYmsgKeyValues()
+			service := changeService
+			if online && service == 0 {
+				service = ymsgServiceLogOn
+				kv.add("0", watcherID)
+			}
 			kv.add("7", s.yahooID)
 			if online {
+				kv.add("13", "1")
 				if p.status == ymsgStatusCustom && p.message != "" {
 					kv.add("10", strconv.Itoa(ymsgStatusCustom))
+					kv.add("11", "0")
 					kv.add("19", p.message)
 					if p.awayMessage {
 						kv.add("47", "1")
@@ -371,12 +385,14 @@ func (s *ymsgSession) broadcastPresenceToContacts(p ymsgPresence, online bool) {
 					}
 				} else {
 					kv.add("10", strconv.Itoa(int(p.status)))
+					kv.add("11", "0")
 				}
 			} else {
-				kv.add("10", strconv.Itoa(ymsgStatusOffline))
+				service = ymsgServiceLogOff
+				kv.add("10", strconv.Itoa(ymsgStatusAvailable))
+				kv.add("11", "0")
 			}
-			kv.add("11", "0")
-			watcher.send(ymsgServiceContactNew, ymsgStatusBRB, watcher.sessID, kv)
+			watcher.send(service, ymsgStatusBRB, watcher.sessID, kv)
 		}
 	}
 }
@@ -664,6 +680,7 @@ func (s *ymsgSession) sendBuddyList() {
 	for _, contactID := range onlineContacts {
 		presence, _ := s.state.presenceOf(contactID)
 		logon.add("7", contactID)
+		logon.add("13", "1")
 		if presence.status == ymsgStatusCustom && presence.message != "" {
 			logon.add("10", strconv.Itoa(ymsgStatusCustom))
 			logon.add("11", "0")
@@ -733,7 +750,11 @@ func (s *ymsgSession) propagatePresence() {
 		s.broadcastPresenceToContacts(p, false)
 		return
 	}
-	s.broadcastPresenceToContacts(p, true)
+	changeService := uint16(ymsgServiceIsBack)
+	if p.status != ymsgStatusAvailable || p.message != "" {
+		changeService = ymsgServiceIsAway
+	}
+	broadcastPresenceToWatchers(s, p, true, changeService)
 }
 
 func (s *ymsgSession) handleIsAway(kv *ymsgKeyValues) {
@@ -885,22 +906,20 @@ func (s *ymsgSession) handleFriendAdd(kv *ymsgKeyValues) {
 		return
 	}
 	// Notify the client of the new contact's current presence.
-	presenceKV := newYmsgKeyValues()
-	presenceKV.add("7", contactID)
 	if presence, online := s.state.presenceOf(contactID); online {
-		presenceKV.add("8", "1")
+		presenceKV := newYmsgKeyValues()
+		presenceKV.add("0", s.yahooID)
+		presenceKV.add("7", contactID)
 		if presence.status == ymsgStatusCustom && presence.message != "" {
 			presenceKV.add("10", strconv.Itoa(ymsgStatusCustom))
+			presenceKV.add("11", "0")
 			presenceKV.add("19", presence.message)
 		} else {
 			presenceKV.add("10", strconv.Itoa(int(presence.status)))
+			presenceKV.add("11", "0")
 		}
-	} else {
-		presenceKV.add("8", "0")
-		presenceKV.add("10", strconv.Itoa(ymsgStatusOffline))
+		s.send(ymsgServiceLogOn, ymsgStatusBRB, s.sessID, presenceKV)
 	}
-	presenceKV.add("11", "0")
-	s.send(ymsgServiceContactNew, ymsgStatusBRB, s.sessID, presenceKV)
 	reply.add("66", "0")
 	s.send(ymsgServiceFriendAdd, ymsgStatusBRB, s.sessID, reply)
 	s.sendBuddyList()
