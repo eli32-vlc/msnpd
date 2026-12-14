@@ -723,10 +723,12 @@ func (s *ymsgSession) deliverMessage(targetID, text, utf8 string) {
 	}
 	for _, target := range targetSessions {
 		kv := newYmsgKeyValues()
-		kv.add("4", s.yahooID)
 		kv.add("5", targetID)
+		kv.add("4", s.yahooID)
 		kv.add("14", text)
-		kv.add("15", strconv.FormatInt(time.Now().Unix(), 10))
+		// IMVironment keys the official client needs to render the text.
+		kv.add("63", ";0")
+		kv.add("64", "0")
 		kv.add("97", utf8)
 		target.send(ymsgServiceMessage, ymsgStatusBRB, target.sessID, kv)
 	}
