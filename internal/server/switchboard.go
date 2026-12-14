@@ -56,7 +56,7 @@ func (s *switchboardSession) sendPayload(command string, args []string, payload 
 		return nil
 	}
 	if command == "MSG" || command == "SDG" {
-		s.server.statsMessagesSent.Add(1)
+		s.server.countMessageSent()
 	}
 	if err := s.conn.sendPayload(command, args, payload); err != nil {
 		s.conn.close()
@@ -202,7 +202,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		if s.chat == nil || s.user == nil || len(args) < 2 {
 			return false
 		}
-		s.server.statsMessagesReceived.Add(1)
+		s.server.countMessageReceived()
 		s.handleMsg(trid, strings.ToUpper(args[1]), payload)
 		return true
 

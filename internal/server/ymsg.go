@@ -757,7 +757,7 @@ func (s *ymsgSession) handleIsBack(status uint32) {
 }
 
 func (s *ymsgSession) handleMessage(kv *ymsgKeyValues) {
-	s.server.statsMessagesReceived.Add(1)
+	s.server.countMessageReceived()
 	targets := kv.getAll("5")
 	if len(targets) == 0 {
 		if target := kv.get("5"); target != "" {
@@ -788,7 +788,7 @@ func (s *ymsgSession) deliverMessage(targetID, text, utf8 string) {
 		return
 	}
 	for _, target := range targetSessions {
-		s.server.statsMessagesSent.Add(1)
+		s.server.countMessageSent()
 		kv := newYmsgKeyValues()
 		kv.add("5", targetID)
 		kv.add("4", s.yahooID)
@@ -1141,7 +1141,7 @@ func (s *ymsgSession) handleConfLogoff(kv *ymsgKeyValues) {
 }
 
 func (s *ymsgSession) handleConfMsg(kv *ymsgKeyValues) {
-	s.server.statsMessagesReceived.Add(1)
+	s.server.countMessageReceived()
 	confID := kv.get("57")
 	text := kv.get("14")
 	if confID == "" || text == "" || len(text) > 4000 {
@@ -1161,7 +1161,7 @@ func (s *ymsgSession) handleConfMsg(kv *ymsgKeyValues) {
 		msg.add("3", s.yahooID)
 		msg.add("14", text)
 		msg.add("97", utf8)
-		s.server.statsMessagesSent.Add(1)
+		s.server.countMessageSent()
 		member.send(ymsgServiceConfMsg, ymsgStatusBRB, member.sessID, msg)
 	}
 }

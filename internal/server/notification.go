@@ -157,7 +157,7 @@ func (n *notificationSession) send(command string, args ...string) {
 
 func (n *notificationSession) sendPayload(command string, args []string, payload []byte) error {
 	if command == "MSG" || command == "SDG" || command == "UUM" {
-		n.server.statsMessagesSent.Add(1)
+		n.server.countMessageSent()
 	}
 	if err := n.conn.sendPayload(command, args, payload); err != nil {
 		n.conn.close()

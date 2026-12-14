@@ -47,6 +47,18 @@ func New(cfg Config, store *Store) *Server {
 	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 }
 
+func (s *Server) countMessageReceived() {
+	if s != nil {
+		s.statsMessagesReceived.Add(1)
+	}
+}
+
+func (s *Server) countMessageSent() {
+	if s != nil {
+		s.statsMessagesSent.Add(1)
+	}
+}
+
 func (s *Server) setBoundAddr(name, addr string) {
 	s.boundMu.Lock()
 	s.boundAddrs[name] = addr
