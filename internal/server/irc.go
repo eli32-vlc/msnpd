@@ -365,6 +365,29 @@ func (s *ircSession) handle(tokens []string) {
 		s.sendNumeric(315, s.user.Email, name, "End of /WHO list")
 	case "MODE":
 		// Channel modes are not meaningful for server-local rooms.
+	case "WHOIS":
+		if len(args) >= 1 {
+			target := strings.ToLower(strings.TrimPrefix(args[0], ":"))
+			email := strings.ToLower(s.user.Email)
+			nick := email
+			if target != "" && target != email {
+				if target == strings.SplitN(email, "@", 2)[0] {
+					nick = email
+				} else if strings.Contains(target, "@") {
+					if _, err := s.server.store.GetUser(target); err != nil {
+						s.sendNumeric(401, s.user.Email, args[0], "No such nick/channel")
+						return
+					}
+					nick = target
+				} else {
+					s.sendNumeric(401, s.user.Email, args[0], "No such nick/channel")
+					return
+				}
+			}
+			s.sendNumeric(311, s.user.Email, nick, nick, "msnpd", "*", nick)
+			s.sendNumeric(312, s.user.Email, nick, "msnpd", "msnpd IRC frontend")
+			s.sendNumeric(318, s.user.Email, nick, "End of /WHOIS")
+		}
 	case "NICK", "USERHOST", "CAP", "ISON":
 		// Accepted and ignored: identity is fixed to the account email.
 	case "INVITE":
