@@ -1,18 +1,23 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/binary"
+	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
 )
 
 type ymsgTestClient struct {
-	conn net.Conn
-	buf  []byte
+	conn     net.Conn
+	buf      []byte
+	lastList ymsgFrame
 }
 
 func dialYMSG(t *testing.T, addr string) *ymsgTestClient {
@@ -170,6 +175,7 @@ func ymsgLogin(t *testing.T, c *ymsgTestClient, yahooID, password string) {
 	if frame.service != ymsgServiceList {
 		t.Fatalf("expected buddy list, got service %x", frame.service)
 	}
+	c.lastList = frame
 }
 
 func TestYMSGLoginListAndMessaging(t *testing.T) {
@@ -449,4 +455,140 @@ func TestYMSGConferenceAndContactRequest(t *testing.T) {
 		}
 	}
 	t.Fatal("first session was not booted")
+}
+
+func TestYMSGHTTPFileTransfer(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var yaddr, haddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		yaddr = srv.boundAddr("ymsg")
+		haddr = srv.boundAddr("httpauth")
+		if yaddr != "" && haddr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if yaddr == "" || haddr == "" {
+		t.Fatal("listeners did not start")
+	}
+
+	alice := dialYMSG(t, yaddr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := dialYMSG(t, yaddr)
+	ymsgLogin(t, bob, "bob", "hunter2")
+
+	// extract alice's T token from her buddy list cookies
+	token := ""
+	for i := 0; i < 1; i++ {
+		f := alice.lastList
+		for _, cookie := range f.kv.getAll("59") {
+			if !strings.HasPrefix(cookie, "T\t") {
+				continue
+			}
+			for _, field := range strings.Split(strings.TrimPrefix(cookie, "T\t"), "&") {
+				if strings.HasPrefix(field, "z=") {
+					token = strings.TrimPrefix(field, "z=")
+				}
+			}
+		}
+		if token != "" {
+			break
+		}
+	}
+	if token == "" {
+		t.Fatal("no T cookie in buddy list")
+	}
+
+	// upload a file as alice for bob
+	fileContent := bytes.Repeat([]byte("hello file "), 100)
+	kv := ymsgTestKV("0", "alice", "5", "bob", "14", "a file for you", "27", "C:\\temp\\notes.txt", "28", fmt.Sprintf("%d", len(fileContent)))
+	payload := kv.encode()
+	hdr := make([]byte, 20)
+	copy(hdr, []byte("YMSG"))
+	binary.BigEndian.PutUint16(hdr[8:10], uint16(len(payload)+4))
+	binary.BigEndian.PutUint16(hdr[10:12], ymsgServiceFileTransfer)
+	binary.BigEndian.PutUint32(hdr[16:20], 1)
+	// truncated packet: payload, then the incomplete key-29 marker, then the raw stream
+	body := append(append(hdr, payload...), []byte{0x32, 0x39, 0xc0, 0x80}...)
+	body = append(body, fileContent...)
+	req, err := http.NewRequest("POST", "http://"+haddr+"/notifyft", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", "Y=x; T=z="+token+"&a=&sk="+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("upload status %d", resp.StatusCode)
+	}
+
+	// bob receives a FileTransfer notification with the download URL
+	url := ""
+	confirmed := false
+	for i := 0; i < 12; i++ {
+		f := bob.readFrame(t)
+		if f.service == ymsgServiceFileTransfer && f.kv.get("20") != "" {
+			url = f.kv.get("20")
+			if f.kv.get("5") != "alice" || f.kv.get("14") != "a file for you" {
+				t.Fatalf("wrong ft keys: %v", f.kv.values)
+			}
+			break
+		}
+	}
+	if url == "" {
+		t.Fatal("bob did not receive file transfer notification")
+	}
+	// alice receives the upload confirmation
+	for i := 0; i < 12; i++ {
+		f := alice.readFrame(t)
+		if f.service == ymsgServiceFileTransfer && f.kv.get("5") == "bob" {
+			confirmed = true
+			break
+		}
+	}
+	if !confirmed {
+		t.Fatal("alice did not receive upload confirmation")
+	}
+	// download the file through the URL path
+	parts := strings.SplitN(url, "/storage/file/", 2)
+	if len(parts) != 2 {
+		t.Fatalf("unexpected url %s", url)
+	}
+	dl, err := http.Get("http://" + haddr + "/storage/file/" + parts[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(dl.Body)
+	dl.Body.Close()
+	if !bytes.Equal(data, fileContent) {
+		t.Fatal("downloaded content mismatch")
+	}
+	// second download is gone
+	dl2, _ := http.Get("http://" + haddr + "/storage/file/" + parts[1])
+	if dl2 != nil {
+		dl2.Body.Close()
+		if dl2.StatusCode != 404 {
+			t.Fatalf("expected 404 after download, got %d", dl2.StatusCode)
+		}
+	}
 }

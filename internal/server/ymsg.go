@@ -50,6 +50,7 @@ const (
 	ymsgServiceConfMsg           = 0x1d
 	ymsgServiceIDActivate        = 0x07
 	ymsgServiceIDDeactivate      = 0x08
+	ymsgServiceFileTransfer      = 0x46
 	ymsgServiceP2PFileXfer       = 0x4d
 	ymsgServicePeerToPeer        = 0x4f
 	ymsgServiceContactDeny       = 0x86
@@ -60,6 +61,7 @@ const (
 	ymsgStatusBRB        = 0x00000001
 	ymsgStatusBusy       = 0x00000002
 	ymsgStatusNotAtHome  = 0x00000003
+	ymsgStatusNotAtDesk  = 0x00000004
 	ymsgStatusOfflineMsg = 0x00000005
 	ymsgStatusInvisible  = 0x0000000c
 	ymsgStatusBad        = 0x0000000d

@@ -45,6 +45,8 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/ppsecure/deviceaddcredential.srf", s.handleDeviceAddCredential)
 	mux.HandleFunc("/uploaddata.aspx", s.handleUploadData)
 	mux.HandleFunc("/api/stats/", s.handleAPIStats)
+	mux.HandleFunc("/notifyft", s.handleYmsgFTNotify)
+	mux.HandleFunc("/storage/file/", s.handleYmsgFileDownload)
 	mux.HandleFunc("/api/ircChats", s.handleAPIIRCChats)
 	mux.HandleFunc("/ca.crl", s.handleCertificateRevocationList)
 	mux.HandleFunc("/ppsecure/post.srf", s.handlePassportWebLogin)
