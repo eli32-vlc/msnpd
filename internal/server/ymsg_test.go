@@ -317,3 +317,136 @@ func TestYMSGChallengeVectors(t *testing.T) {
 		t.Fatal("invalid responses must not verify")
 	}
 }
+
+func TestYMSGConferenceAndContactRequest(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("carol@example.com", "Carol", "pw3"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr = srv.boundAddr("ymsg"); addr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("YMSG listener did not start")
+	}
+
+	alice := dialYMSG(t, addr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := dialYMSG(t, addr)
+	ymsgLogin(t, bob, "bob", "hunter2")
+	carol := dialYMSG(t, addr)
+	ymsgLogin(t, carol, "carol", "pw3")
+
+	// alice invites bob to a conference; bob gets ConfInvite with inviter key 50.
+	alice.send(ymsgServiceConfInvite, 0, 0, ymsgTestKV("1", "alice", "52", "bob", "57", "conf-1", "58", "join me"))
+	found := false
+	for i := 0; i < 10; i++ {
+		f := bob.readFrame(t)
+		if f.service == ymsgServiceConfInvite && f.kv.get("50") == "alice" && f.kv.get("57") == "conf-1" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("bob did not receive conference invite")
+	}
+
+	// bob joins; alice gets ConfLogon with key 53=bob.
+	bob.send(ymsgServiceConfLogon, 0, 0, ymsgTestKV("1", "bob", "57", "conf-1"))
+	found = false
+	for i := 0; i < 10; i++ {
+		f := alice.readFrame(t)
+		if f.service == ymsgServiceConfLogon && f.kv.get("53") == "bob" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("alice did not receive bob join notification")
+	}
+
+	// bob messages the conference; alice gets ConfMsg with sender key 3.
+	bob.send(ymsgServiceConfMsg, 0, 0, ymsgTestKV("1", "bob", "57", "conf-1", "14", "hi conference", "97", "1"))
+	found = false
+	for i := 0; i < 10; i++ {
+		f := alice.readFrame(t)
+		if f.service == ymsgServiceConfMsg && f.kv.get("3") == "bob" && f.kv.get("14") == "hi conference" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("alice did not receive conference message")
+	}
+
+	// contact-request notification: carol adds alice, alice gets ContactNew NotAtHome.
+	carol.send(ymsgServiceFriendAdd, 0, 0, ymsgTestKV("1", "carol", "7", "alice", "65", "Friends", "14", "please add me"))
+	found = false
+	for i := 0; i < 10; i++ {
+		f := alice.readFrame(t)
+		if f.service == ymsgServiceContactNew && f.status == ymsgStatusNotAtHome && f.kv.get("3") == "carol" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("alice did not receive contact-request notification")
+	}
+
+	// alice denies: carol gets ContactNew OnVacation and carol's FL entry is removed.
+	alice.send(ymsgServiceContactDeny, 0, 0, ymsgTestKV("1", "alice", "7", "carol", "14", "no thanks"))
+	found = false
+	for i := 0; i < 10; i++ {
+		f := carol.readFrame(t)
+		if f.service == ymsgServiceContactNew && f.status == ymsgStatusOnVacation && f.kv.get("3") == "alice" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("carol did not receive deny notification")
+	}
+	remaining, _ := store.Contacts("carol@example.com", "FL")
+	for _, c := range remaining {
+		if c.Email == "alice@example.com" && !c.Deleted {
+			t.Fatal("denied contact still on carol's FL")
+		}
+	}
+
+	// second session for the same id boots the first
+	alice2 := dialYMSG(t, addr)
+	alice2.send(ymsgServiceHandshake, 0, 0, nil)
+	alice2.readFrame(t)
+	alice2.send(ymsgServiceAuth, 0, 0, ymsgTestKV("1", "alice"))
+	authF := alice2.readFrame(t)
+	r6, r96 := clientComputeResponses("alice", "secret", []byte(authF.kv.get("94")))
+	alice2.send(ymsgServiceAuthResp, 0, 0, ymsgTestKV("0", "alice", "1", "alice", "6", r6, "96", r96))
+	for i := 0; i < 10; i++ {
+		f := alice.readFrame(t)
+		if f.service == ymsgServiceLogOff {
+			return
+		}
+	}
+	t.Fatal("first session was not booted")
+}

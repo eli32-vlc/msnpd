@@ -42,6 +42,17 @@ const (
 	ymsgServiceIgnore            = 0x85
 	ymsgServiceGroupRename       = 0x89
 	ymsgServicePing              = 0x8a
+	ymsgServiceConfInvite        = 0x18
+	ymsgServiceConfLogon         = 0x19
+	ymsgServiceConfDecline       = 0x1a
+	ymsgServiceConfLogoff        = 0x1b
+	ymsgServiceConfAddInvite     = 0x1c
+	ymsgServiceConfMsg           = 0x1d
+	ymsgServiceIDActivate        = 0x07
+	ymsgServiceIDDeactivate      = 0x08
+	ymsgServiceP2PFileXfer       = 0x4d
+	ymsgServicePeerToPeer        = 0x4f
+	ymsgServiceContactDeny       = 0x86
 )
 
 const (
@@ -53,6 +64,7 @@ const (
 	ymsgStatusInvisible  = 0x0000000c
 	ymsgStatusBad        = 0x0000000d
 	ymsgStatusCustom     = 0x00000063
+	ymsgStatusOnVacation = 0x00000007
 	ymsgStatusWebLogin   = 0x5a55aa55
 	ymsgStatusOffline    = 0x5a55aa56
 	ymsgStatusLoginError = 0xffffffff
@@ -161,10 +173,58 @@ type ymsgPresence struct {
 type ymsgState struct {
 	mu       sync.Mutex
 	sessions map[string][]*ymsgSession // keyed by lowercase yahoo id
+	confs    map[string]map[string]*ymsgSession
 }
 
 func newYmsgState() *ymsgState {
-	return &ymsgState{sessions: make(map[string][]*ymsgSession)}
+	return &ymsgState{sessions: make(map[string][]*ymsgSession), confs: make(map[string]map[string]*ymsgSession)}
+}
+
+func (st *ymsgState) conf(id string) map[string]*ymsgSession {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	members := st.confs[id]
+	out := make(map[string]*ymsgSession, len(members))
+	for k, v := range members {
+		out[k] = v
+	}
+	return out
+}
+
+func (st *ymsgState) confJoin(id string, session *ymsgSession) {
+	st.mu.Lock()
+	members := st.confs[id]
+	if members == nil {
+		members = make(map[string]*ymsgSession)
+		st.confs[id] = members
+	}
+	members[strings.ToLower(session.yahooID)] = session
+	st.mu.Unlock()
+}
+
+func (st *ymsgState) confLeave(id, yahooID string) {
+	st.mu.Lock()
+	if members := st.confs[id]; members != nil {
+		delete(members, strings.ToLower(yahooID))
+		if len(members) == 0 {
+			delete(st.confs, id)
+		}
+	}
+	st.mu.Unlock()
+}
+
+func (st *ymsgState) confRemoveAll(session *ymsgSession) {
+	st.mu.Lock()
+	id := strings.ToLower(session.yahooID)
+	for confID, members := range st.confs {
+		if _, ok := members[id]; ok {
+			delete(members, id)
+			if len(members) == 0 {
+				delete(st.confs, confID)
+			}
+		}
+	}
+	st.mu.Unlock()
 }
 
 func (st *ymsgState) add(id string, session *ymsgSession) {
@@ -282,6 +342,7 @@ func (s *ymsgSession) close() {
 	s.closeOnce.Do(func() {
 		_ = s.conn.Close()
 		if s.yahooID != "" {
+			s.state.confRemoveAll(s)
 			s.state.remove(strings.ToLower(s.yahooID), s)
 			if len(s.state.lookup(s.yahooID)) == 0 {
 				s.broadcastPresenceToContacts(ymsgPresence{status: ymsgStatusOffline}, false)
@@ -483,6 +544,10 @@ func (s *ymsgSession) handleAuthResp(kv *ymsgKeyValues) {
 		s.yahooID = yahooID
 	}
 	s.setPresence(ymsgPresence{status: ymsgStatusAvailable})
+	for _, previous := range s.state.lookup(s.yahooID) {
+		previous.send(ymsgServiceLogOff, ymsgStatusLoginError, previous.sessID, nil)
+		previous.close()
+	}
 	s.state.add(strings.ToLower(s.yahooID), s)
 	s.sendBuddyList()
 	if s.dialect >= 10 {
@@ -835,6 +900,37 @@ func (s *ymsgSession) handleFriendAdd(kv *ymsgKeyValues) {
 	reply.add("66", "0")
 	s.send(ymsgServiceFriendAdd, ymsgStatusBRB, s.sessID, reply)
 	s.sendBuddyList()
+	// The added party gets a contact-request notification when online.
+	for _, target := range s.state.lookup(contactID) {
+		notify := newYmsgKeyValues()
+		notify.add("1", contactID)
+		notify.add("3", s.yahooID)
+		if msg := kv.get("14"); msg != "" {
+			notify.add("14", msg)
+		}
+		notify.add("15", strconv.FormatInt(time.Now().Unix(), 10))
+		target.send(ymsgServiceContactNew, ymsgStatusNotAtHome, target.sessID, notify)
+	}
+}
+
+func (s *ymsgSession) handleContactDeny(kv *ymsgKeyValues) {
+	adderID := kv.get("7")
+	denyMessage := kv.get("14")
+	adderEmail := s.emailForYahooID(adderID)
+	if adderEmail == "" {
+		return
+	}
+	// Revoke the adder's forward relationship on this user.
+	_, _ = s.server.store.RemoveContact(adderEmail, "FL", s.user.Email)
+	for _, target := range s.state.lookup(adderID) {
+		notify := newYmsgKeyValues()
+		notify.add("1", adderID)
+		notify.add("3", s.yahooID)
+		if denyMessage != "" {
+			notify.add("14", denyMessage)
+		}
+		target.send(ymsgServiceContactNew, ymsgStatusOnVacation, target.sessID, notify)
+	}
 }
 
 func (s *ymsgSession) handleFriendRemove(kv *ymsgKeyValues) {
@@ -939,6 +1035,133 @@ func (s *ymsgSession) handlePing() {
 	s.send(ymsgServicePing, ymsgStatusAvailable, s.sessID, kv)
 }
 
+const ymsgHelperReply = "This is the msnpd Yahoo! Messenger server. I cannot help you with account issues, but you can message other users on this server normally."
+
+func (s *ymsgSession) forwardToID(service uint16, kv *ymsgKeyValues) {
+	targetID := kv.get("5")
+	if targetID == "" {
+		return
+	}
+	for _, target := range s.state.lookup(targetID) {
+		target.send(service, ymsgStatusBRB, target.sessID, kv)
+	}
+}
+
+func (s *ymsgSession) handleConfInvite(kv *ymsgKeyValues) {
+	confID := kv.get("57")
+	if confID == "" || len(confID) > 64 {
+		return
+	}
+	s.state.confJoin(confID, s)
+	inviteMsg := kv.get("58")
+	voice := kv.get("13")
+	if voice == "" {
+		voice = "0"
+	}
+	invitees := append([]string(nil), kv.getAll("52")...)
+	if extra := kv.get("51"); extra != "" {
+		invitees = append(invitees, strings.Split(extra, ",")...)
+	}
+	members := s.state.conf(confID)
+	for _, inviteeID := range invitees {
+		inviteeID = strings.TrimSpace(inviteeID)
+		if inviteeID == "" || strings.EqualFold(inviteeID, s.yahooID) {
+			continue
+		}
+		for _, target := range s.state.lookup(inviteeID) {
+			invite := newYmsgKeyValues()
+			invite.add("1", inviteeID)
+			invite.add("57", confID)
+			invite.add("50", s.yahooID)
+			invite.add("58", inviteMsg)
+			for memberID := range members {
+				invite.add("52", memberID)
+				invite.add("53", memberID)
+			}
+			invite.add("13", voice)
+			service := uint16(ymsgServiceConfInvite)
+			if len(members) > 1 {
+				service = ymsgServiceConfAddInvite
+			}
+			target.send(service, ymsgStatusBRB, target.sessID, invite)
+		}
+	}
+}
+
+func (s *ymsgSession) handleConfLogon(kv *ymsgKeyValues) {
+	confID := kv.get("57")
+	if confID == "" {
+		return
+	}
+	s.state.confJoin(confID, s)
+	for memberID, member := range s.state.conf(confID) {
+		if member == s {
+			continue
+		}
+		notify := newYmsgKeyValues()
+		notify.add("1", memberID)
+		notify.add("57", confID)
+		notify.add("53", s.yahooID)
+		member.send(ymsgServiceConfLogon, ymsgStatusBRB, member.sessID, notify)
+	}
+}
+
+func (s *ymsgSession) handleConfDecline(kv *ymsgKeyValues) {
+	confID := kv.get("57")
+	denyMsg := kv.get("14")
+	for _, inviterID := range kv.getAll("3") {
+		for _, target := range s.state.lookup(inviterID) {
+			notify := newYmsgKeyValues()
+			notify.add("1", inviterID)
+			notify.add("57", confID)
+			notify.add("54", s.yahooID)
+			if denyMsg != "" {
+				notify.add("14", denyMsg)
+			}
+			target.send(ymsgServiceConfDecline, ymsgStatusBRB, target.sessID, notify)
+		}
+	}
+}
+
+func (s *ymsgSession) handleConfLogoff(kv *ymsgKeyValues) {
+	confID := kv.get("57")
+	if confID == "" {
+		return
+	}
+	s.state.confLeave(confID, s.yahooID)
+	for memberID, member := range s.state.conf(confID) {
+		notify := newYmsgKeyValues()
+		notify.add("1", memberID)
+		notify.add("57", confID)
+		notify.add("56", s.yahooID)
+		member.send(ymsgServiceConfLogoff, ymsgStatusBRB, member.sessID, notify)
+	}
+}
+
+func (s *ymsgSession) handleConfMsg(kv *ymsgKeyValues) {
+	confID := kv.get("57")
+	text := kv.get("14")
+	if confID == "" || text == "" || len(text) > 4000 {
+		return
+	}
+	utf8 := kv.get("97")
+	if utf8 == "" {
+		utf8 = "1"
+	}
+	for memberID, member := range s.state.conf(confID) {
+		if member == s {
+			continue
+		}
+		msg := newYmsgKeyValues()
+		msg.add("1", memberID)
+		msg.add("57", confID)
+		msg.add("3", s.yahooID)
+		msg.add("14", text)
+		msg.add("97", utf8)
+		member.send(ymsgServiceConfMsg, ymsgStatusBRB, member.sessID, msg)
+	}
+}
+
 func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgKeyValues) {
 	if s.user == nil {
 		switch service {
@@ -962,7 +1185,34 @@ func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgK
 	case ymsgServiceIsBack:
 		s.handleIsBack(status)
 	case ymsgServiceMessage, ymsgServiceMassMessage:
+		if strings.EqualFold(kv.get("5"), "yahoohelper") {
+			reply := newYmsgKeyValues()
+			reply.add("5", s.yahooID)
+			reply.add("4", "YahooHelper")
+			reply.add("14", ymsgHelperReply)
+			reply.add("63", ";0")
+			reply.add("64", "0")
+			reply.add("97", "1")
+			s.send(ymsgServiceMessage, ymsgStatusBRB, s.sessID, reply)
+			return
+		}
 		s.handleMessage(kv)
+	case ymsgServiceConfInvite, ymsgServiceConfAddInvite:
+		s.handleConfInvite(kv)
+	case ymsgServiceConfLogon:
+		s.handleConfLogon(kv)
+	case ymsgServiceConfDecline:
+		s.handleConfDecline(kv)
+	case ymsgServiceConfLogoff:
+		s.handleConfLogoff(kv)
+	case ymsgServiceConfMsg:
+		s.handleConfMsg(kv)
+	case ymsgServiceContactDeny:
+		s.handleContactDeny(kv)
+	case ymsgServicePeerToPeer, ymsgServiceP2PFileXfer:
+		s.forwardToID(service, kv)
+	case ymsgServiceIDActivate, ymsgServiceIDDeactivate:
+		// aliases are not supported; accept and ignore
 	case ymsgServiceNotify:
 		s.handleNotify(kv)
 	case ymsgServiceList:
