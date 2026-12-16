@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,16 +40,11 @@ func (s *Server) ymsgPublicBaseURL() string {
 			return scheme + "://" + u.Host
 		}
 	}
-	host := s.cfg.PublicHost
-	if host == "" {
-		host = "127.0.0.1"
+	scheme := "http"
+	if s.cfg.HTTPAuthTLSCert != "" {
+		scheme = "https"
 	}
-	if _, port, err := net.SplitHostPort(s.cfg.HTTPAuthAddr); err == nil && port != "" && port != "80" {
-		if !strings.Contains(host, ":") {
-			host = net.JoinHostPort(host, port)
-		}
-	}
-	return "http://" + host
+	return scheme + "://" + s.publicServiceAddr("httpauth", s.cfg.HTTPAuthAddr)
 }
 
 func parseYmsgCookieToken(cookieHeader, name string) string {
