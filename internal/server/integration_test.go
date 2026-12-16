@@ -6203,10 +6203,8 @@ func TestMSNP18CircleCreationRosterAndPresence(t *testing.T) {
 	if len(leftOffline.Args) != 2 || leftOffline.Args[0] != circleAddress {
 		t.Fatalf("unexpected circle leave FLN %#v", leftOffline.Args)
 	}
-	leftNotification := alice.expect("NFY")
-	if len(leftNotification.Args) != 1 || leftNotification.Args[0] != "DEL" || !strings.Contains(string(leftNotification.Payload), "Uri: /circle/roster(IM)/user(1:bob@example.com)") {
-		t.Fatalf("unexpected circle leave NFY %#v %q", leftNotification.Args, leftNotification.Payload)
-	}
+	leftNotification := expectNFYDELContaining(t, alice, "9:"+guid+"@live.com", "Uri: /circle/roster(IM)/user(1:bob@example.com)")
+	_ = leftNotification
 	leftRoster := alice.expect("NFY")
 	if strings.Contains(string(leftRoster.Payload), "<id>1:bob@example.com</id>") {
 		t.Fatalf("circle leave roster still contains bob: %q", leftRoster.Payload)
