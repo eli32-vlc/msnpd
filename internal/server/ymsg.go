@@ -664,6 +664,7 @@ func (s *ymsgSession) handleAuthResp(kv *ymsgKeyValues) {
 		previous.close()
 	}
 	s.state.add(strings.ToLower(s.yahooID), s)
+	defer s.server.hub.broadcastPresence(s.user.Email)
 	s.sendBuddyList()
 	if s.dialect >= 10 {
 		pingConfig := newYmsgKeyValues()
@@ -672,6 +673,27 @@ func (s *ymsgSession) handleAuthResp(kv *ymsgKeyValues) {
 		s.send(ymsgServicePingConfiguration, ymsgStatusAvailable, s.sessID, pingConfig)
 	}
 	s.sendOfflineMessages()
+}
+
+// federatedPresenceOf reports a contact's effective presence across both
+// frontends: Yahoo sessions first, then Messenger presence mapped into the
+// pager status space, so federated contacts render online in the roster.
+func (s *ymsgSession) federatedPresenceOf(contactEmail, contactID string) (ymsgPresence, bool) {
+	if p, online := s.state.presenceOf(contactID); online {
+		return p, true
+	}
+	status, online := s.server.hub.presence(contactEmail)
+	if !online {
+		return ymsgPresence{}, false
+	}
+	switch status {
+	case "NLN":
+		return ymsgPresence{status: ymsgStatusAvailable}, true
+	case "BSY":
+		return ymsgPresence{status: ymsgStatusBusy}, true
+	default:
+		return ymsgPresence{status: ymsgStatusBRB, awayMessage: true}, true
+	}
 }
 
 func (s *ymsgSession) sendBuddyList() {
@@ -768,14 +790,15 @@ func (s *ymsgSession) sendBuddyList() {
 		if contactID == "" {
 			continue
 		}
-		if _, ok := s.state.presenceOf(contactID); ok {
+		if _, ok := s.federatedPresenceOf(contact.Email, contactID); ok {
 			onlineContacts = append(onlineContacts, contactID)
 		}
 	}
 	sort.Strings(onlineContacts)
 	logon.add("8", strconv.Itoa(len(onlineContacts)))
 	for _, contactID := range onlineContacts {
-		presence, _ := s.state.presenceOf(contactID)
+		contactEmail := s.emailForYahooID(contactID)
+		presence, _ := s.federatedPresenceOf(contactEmail, contactID)
 		logon.add("7", contactID)
 		logon.add("13", "1")
 		if presence.status == ymsgStatusCustom && presence.message != "" {
