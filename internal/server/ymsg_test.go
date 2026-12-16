@@ -653,6 +653,11 @@ func TestYMSGAudibleAndAuthReq15(t *testing.T) {
 		t.Fatalf("filetrans15 not relayed: %+v", ftFrame)
 	}
 
+	// Alice adds bob first — the authorization response only takes effect
+	// against a real pending request.
+	alice.send(ymsgServiceFriendAdd, 0, 0, ymsgTestKV("1", "alice", "7", "bob", "65", "Friends", "14", ""))
+	alice.readUntilService(t, ymsgServiceFriendAdd, 8)
+
 	// Bob authorizes alice's add request: alice receives a status-1
 	// response keyed 4=bob, 13=1, and both become contacts.
 	auth := newYmsgKeyValues()
@@ -685,6 +690,91 @@ func TestYMSGAudibleAndAuthReq15(t *testing.T) {
 	resp = alice.readUntilService(t, ymsgServiceAuthReq15, 8)
 	if resp == nil || resp.kv.get("13") != "2" || resp.kv.get("14") != "no thanks" {
 		t.Fatalf("decline not relayed correctly: %+v", resp)
+	}
+}
+
+// TestYmsgMSNPFederation exercises the cross-network bridge both ways: a
+// Yahoo-only user and an MSNP-only user exchange messages, with the server
+// translating between the pager protocol and the switchboard.
+func TestYmsgMSNPFederation(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "FL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("alice@example.com", "AL", "bob@example.com", "Bob"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "FL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AddContact("bob@example.com", "AL", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	ymsgAddr := waitForServerListener(t, srv, "ymsg")
+	cfg.DispatchAddr = waitForServerListener(t, srv, "dispatch")
+	cfg.NotificationAddr = waitForServerListener(t, srv, "notification")
+	cfg.SwitchboardAddr = waitForServerListener(t, srv, "switchboard")
+	cfg.HTTPAuthAddr = waitForServerListener(t, srv, "httpauth")
+
+	// alice is on the Yahoo frontend only; bob is on MSNP only.
+	alice := dialYMSG(t, ymsgAddr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := loginMSNPTWN(t, cfg, "MSNP8", "bob@example.com", "hunter2")
+	defer bob.conn.Close()
+
+	// Yahoo -> MSNP: alice's message produces an RNG invite for bob, and
+	// the text arrives once he joins the switchboard.
+	im := newYmsgKeyValues()
+	im.add("1", "alice")
+	im.add("5", "bob")
+	im.add("14", "hello federation")
+	im.add("97", "1")
+	alice.send(ymsgServiceMessage, ymsgStatusAvailable, 1, im)
+	rng := bob.expect("RNG")
+	if len(rng.Args) < 6 || rng.Args[4] != "alice@example.com" {
+		t.Fatalf("unexpected federation RNG args %#v", rng.Args)
+	}
+	bobSB := dialTestClient(t, cfg.SwitchboardAddr)
+	defer bobSB.conn.Close()
+	bobSB.send("ANS", "1", "bob@example.com", rng.Args[3], rng.Args[0])
+	bobSB.expect("ANS")
+	msg := bobSB.expect("MSG")
+	if !strings.Contains(string(msg.Payload), "hello federation") {
+		t.Fatalf("federated message missing in switchboard: %q", msg.Payload)
+	}
+
+	// MSNP -> Yahoo: bob's reply arrives on alice's pager connection.
+	reply := []byte("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nfederated reply")
+	bobSB.sendPayload("MSG", []string{"2", "A"}, reply)
+	bobSB.expect("ACK")
+	frame := alice.readUntilService(t, ymsgServiceMessage, 8)
+	if frame == nil || frame.kv.get("4") != "bob" || frame.kv.get("14") != "federated reply" {
+		t.Fatalf("federated reply did not reach the pager: %+v", frame)
+	}
+
+	// Typing notifications translate too.
+	typing := []byte("MIME-Version: 1.0\r\nContent-Type: text/x-msmsgscontrol\r\nTypingUser: bob@example.com\r\n\r\n\r\n")
+	bobSB.sendPayload("MSG", []string{"3", "A"}, typing)
+	bobSB.expect("ACK")
+	notify := alice.readUntilService(t, ymsgServiceNotify, 8)
+	if notify == nil || notify.kv.get("49") != "TYPING" || notify.kv.get("4") != "bob" {
+		t.Fatalf("typing notification did not bridge: %+v", notify)
 	}
 }
 

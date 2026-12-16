@@ -1286,6 +1286,10 @@ func (h *hub) outstandingInviteEmails(c *chat) []string {
 }
 
 func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
+	return c.joinBridgeKind(server, user, "msnp21")
+}
+
+func (c *chat) joinBridgeKind(server *Server, user *User, kind string) *switchboardSession {
 	email := NormalizeEmail(user.Email)
 	c.mu.Lock()
 	for participant := range c.participants {
@@ -1294,7 +1298,7 @@ func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
 			return participant
 		}
 	}
-	participant := &switchboardSession{server: server, user: user, chat: c, bridge: true}
+	participant := &switchboardSession{server: server, user: user, chat: c, bridge: true, bridgeKind: kind}
 	participant.joinOrder = c.nextJoinOrder
 	c.nextJoinOrder++
 	c.participants[participant] = struct{}{}

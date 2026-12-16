@@ -928,6 +928,12 @@ func (s *ymsgSession) deliverMessage(targetID, text, utf8 string) {
 	}
 	targetSessions := s.state.lookup(targetID)
 	if len(targetSessions) == 0 {
+		// Federation: the account may be online on the MSNP frontend — the
+		// 2006-2009 Yahoo/Windows Live interoperability made cross-network
+		// messaging real, and msnpd hosts both sides of it.
+		if s.server.deliverYmsgMessageToMSNP(s.user, targetEmail, text) {
+			return
+		}
 		_, _ = s.server.store.SaveOfflineMessage(s.user.Email, s.user.DisplayName, targetEmail, text, "ymsg", 1)
 		return
 	}
@@ -1249,10 +1255,39 @@ func (s *ymsgSession) handleAuthReq15(service uint16, kv *ymsgKeyValues) {
 		}
 		out.add("14", kv.get("14"))
 	}
-	if response == "1" {
-		if targetUser, _, _, err := s.server.store.yahooLoginMaterial(who); err == nil && targetUser != nil {
+	// Bind the response to a real pending request: the requester must
+	// already carry the responder on their forward list, or anyone could
+	// mint mutual contacts with accounts that never asked. On a decline
+	// the pending edge comes out again so it cannot reappear at the
+	// requester's next sign-in.
+	if targetUser, _, _, err := s.server.store.yahooLoginMaterial(who); err == nil && targetUser != nil {
+		pending := false
+		if forward, ferr := s.server.store.Contacts(targetUser.Email, "FL"); ferr == nil {
+			for _, entry := range forward {
+				if !entry.Deleted && strings.EqualFold(entry.Email, s.user.Email) {
+					pending = true
+					break
+				}
+			}
+		}
+		switch {
+		case response == "1" && pending:
 			_, _ = s.server.store.AddContact(s.user.Email, "FL", targetUser.Email, "")
-			_, _ = s.server.store.AddContact(targetUser.Email, "FL", s.user.Email, "")
+		case response == "2" && pending:
+			// A decline only revokes the pending edge while the responder
+			// has not independently added the requester.
+			mutual := false
+			if reverse, rerr := s.server.store.Contacts(s.user.Email, "FL"); rerr == nil {
+				for _, entry := range reverse {
+					if !entry.Deleted && strings.EqualFold(entry.Email, targetUser.Email) {
+						mutual = true
+						break
+					}
+				}
+			}
+			if !mutual {
+				_, _ = s.server.store.RemoveContact(targetUser.Email, "FL", s.user.Email)
+			}
 		}
 	}
 	for _, target := range s.state.lookup(who) {
@@ -1265,8 +1300,23 @@ func (s *ymsgSession) forwardToID(service uint16, kv *ymsgKeyValues) {
 	if targetID == "" {
 		return
 	}
+	// Server-to-client frames identify the sender in key 4 — clients
+	// transmit with key 1 and read key 4, so an unmodified relay both
+	// drops in pidgin and lets a forger impersonate anyone. Rewrite the
+	// sender keys, bound to the authenticated session identity.
+	out := newYmsgKeyValues()
+	for _, key := range kv.keys {
+		if key == "1" || key == "4" {
+			continue
+		}
+		for _, value := range kv.values[key] {
+			out.add(key, value)
+		}
+	}
+	out.add("1", kv.get("5"))
+	out.add("4", s.yahooID)
 	for _, target := range s.state.lookup(targetID) {
-		target.send(service, ymsgStatusBRB, target.sessID, kv)
+		target.send(service, ymsgStatusBRB, target.sessID, out)
 	}
 }
 

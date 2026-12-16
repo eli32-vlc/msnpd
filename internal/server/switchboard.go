@@ -13,6 +13,7 @@ type switchboardSession struct {
 	machineGUID string
 	joinOrder   uint64
 	bridge      bool
+	bridgeKind  string
 	joining     bool
 }
 
@@ -48,6 +49,9 @@ func (s *switchboardSession) send(command string, args ...string) {
 func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) error {
 	if s.bridge {
 		if command == "MSG" && len(args) > 0 {
+			if s.bridgeKind == "ymsg" {
+				return s.server.deliverLegacyMessageToYmsg(s.user.Email, args[0], args[1], payload)
+			}
 			if s.chat != nil && s.chat.multipartyGroupID() != "" {
 				return s.server.deliverLegacyMessageToMSNP21Multiparty(s.chat.multipartyGroupID(), s.user.Email, args[0], payload)
 			}
@@ -284,7 +288,9 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 			}
 		}
 	}
-	if _, online := s.server.hub.presence(invitee.Email); !online {
+	_, msnpOnline := s.server.hub.presence(invitee.Email)
+	ymsgOnline := s.server.ymsgOnlineEmail(invitee.Email)
+	if !msnpOnline && !ymsgOnline {
 		s.send("217", trid)
 		return
 	}
@@ -309,7 +315,10 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		}
 		recipients = append(recipients, ns)
 	}
-	if len(recipients) == 0 && !hasMSNP21Endpoint {
+	// Federation: a Yahoo-frontend invitee joins as a phantom participant —
+	// the pager has no invitation ceremony, messages simply arrive.
+	hasYmsgEndpoint := ymsgOnline && len(recipients) == 0 && !hasMSNP21Endpoint
+	if len(recipients) == 0 && !hasMSNP21Endpoint && !hasYmsgEndpoint {
 		s.send("217", trid)
 		return
 	}
@@ -337,6 +346,9 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		multipartyInvite = true
 	} else if hasMSNP21Endpoint {
 		s.chat.joinBridge(s.server, invitee)
+	}
+	if hasYmsgEndpoint {
+		s.chat.joinBridgeKind(s.server, invitee, "ymsg")
 	}
 	if multipartyInvite && hasMSNP21Endpoint {
 		recipients = nil
