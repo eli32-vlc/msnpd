@@ -75,6 +75,17 @@ const (
 	ymsgServiceAvatarUpdate    = 0xc7
 	ymsgServicePeerToPeer      = 0x4f
 	ymsgServiceContactDeny     = 0x86
+	// Era-15 services per the pidgin evidence: audibles are pure
+	// peer-to-peer relays (keys 4/5=from/to, 230=id, 231=text, 232=swf
+	// hash); the v15 file-transfer family is signaling the server relays
+	// between peers (265=transfer id, 222=action 1send/2cancel/3accept/
+	// 4reject, 27/28=filename/size, one 27 per file); AUTH_REQ_15 is the
+	// v15 buddy-authorization flow.
+	ymsgServiceAudible         = 0xd0
+	ymsgServiceAuthReq15       = 0xd6
+	ymsgServiceFileTrans15     = 0xdc
+	ymsgServiceFileTransInfo15 = 0xdd
+	ymsgServiceFileTransAcc15  = 0xde
 )
 
 const (
@@ -1207,6 +1218,48 @@ func (s *ymsgSession) handlePing() {
 
 const ymsgHelperReply = "This is the msnpd Yahoo! Messenger server. I cannot help you with account issues, but you can message other users on this server normally."
 
+// handleAuthReq15 implements the v15 buddy-authorization flow (service
+// 0xd6) from the pidgin evidence:
+//
+//   - A client answers an add request with keys 1=me, 5=who, 13=1
+//     (authorize) or 13=2 (decline, with optional 97/14 message), 334=0.
+//     The server rewrites the frame to the response shape — status 1,
+//     key 4 carrying the responder — and relays it to the requester.
+//   - When the response is an authorization, both sides become contacts
+//     (mirroring the era's mutual-add semantics), as with the legacy
+//     authorization flow.
+func (s *ymsgSession) handleAuthReq15(service uint16, kv *ymsgKeyValues) {
+	if s.user == nil {
+		return
+	}
+	who := kv.get("5")
+	if who == "" {
+		return
+	}
+	response := kv.get("13")
+	yahooID := yahooUsernameForEmail(s.user.Email)
+	out := newYmsgKeyValues()
+	// Response frames carry key 4 = the responding party, key 13 = the
+	// answer, and the decline message in 14 with 97=utf8.
+	out.add("4", yahooID)
+	out.add("13", response)
+	if response == "2" {
+		if v := kv.get("97"); v != "" {
+			out.add("97", v)
+		}
+		out.add("14", kv.get("14"))
+	}
+	if response == "1" {
+		if targetUser, _, _, err := s.server.store.yahooLoginMaterial(who); err == nil && targetUser != nil {
+			_, _ = s.server.store.AddContact(s.user.Email, "FL", targetUser.Email, "")
+			_, _ = s.server.store.AddContact(targetUser.Email, "FL", s.user.Email, "")
+		}
+	}
+	for _, target := range s.state.lookup(who) {
+		target.send(service, 1, target.sessID, out)
+	}
+}
+
 func (s *ymsgSession) forwardToID(service uint16, kv *ymsgKeyValues) {
 	targetID := kv.get("5")
 	if targetID == "" {
@@ -1398,6 +1451,10 @@ func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgK
 		s.handleVideoChat(kv)
 	case ymsgServicePicture:
 		s.forwardToID(service, kv)
+	case ymsgServiceAudible, ymsgServiceFileTrans15, ymsgServiceFileTransInfo15, ymsgServiceFileTransAcc15:
+		s.forwardToID(service, kv)
+	case ymsgServiceAuthReq15:
+		s.handleAuthReq15(service, kv)
 	case ymsgServicePictureUpdate, ymsgServiceAvatarUpdate:
 		s.relayYmsgAvatarUpdate(service, kv)
 	case ymsgServicePictureChecksum:

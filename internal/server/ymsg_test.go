@@ -71,6 +71,19 @@ func (c *ymsgTestClient) readFrame(t *testing.T) ymsgFrame {
 	}
 }
 
+// readUntilService drains frames until one carries the wanted service,
+// tolerating interleaved presence/notify traffic.
+func (c *ymsgTestClient) readUntilService(t *testing.T, service uint16, maxFrames int) *ymsgFrame {
+	t.Helper()
+	for i := 0; i < maxFrames; i++ {
+		frame := c.readFrame(t)
+		if frame.service == service {
+			return &frame
+		}
+	}
+	return nil
+}
+
 func ymsgTestKV(pairs ...string) *ymsgKeyValues {
 	kv := newYmsgKeyValues()
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -575,6 +588,103 @@ func TestYMSGChatRooms(t *testing.T) {
 	}
 	if !left {
 		t.Fatal("departure not announced")
+	}
+}
+
+func TestYMSGAudibleAndAuthReq15(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr = srv.boundAddr("ymsg"); addr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("YMSG listener did not start")
+	}
+
+	alice := dialYMSG(t, addr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := dialYMSG(t, addr)
+	ymsgLogin(t, bob, "bob", "hunter2")
+
+	// Audibles relay peer-to-peer with the sender's keys intact.
+	aud := newYmsgKeyValues()
+	aud.add("1", "alice")
+	aud.add("5", "bob")
+	aud.add("230", "cheer.en.us.cheer")
+	aud.add("231", "Cheer!")
+	aud.add("232", "4e8691499d9c0fb8374478ff9720f4a9ea4a4915")
+	alice.send(ymsgServiceAudible, ymsgStatusAvailable, 1, aud)
+	relayed := bob.readUntilService(t, ymsgServiceAudible, 8)
+	if relayed == nil || relayed.kv.get("230") != "cheer.en.us.cheer" || relayed.kv.get("232") == "" {
+		t.Fatalf("audible not relayed: %+v", relayed)
+	}
+
+	// v15 file-transfer signaling relays peer-to-peer.
+	ft := newYmsgKeyValues()
+	ft.add("1", "alice")
+	ft.add("5", "bob")
+	ft.add("265", "xfer-id-1")
+	ft.add("222", "1")
+	ft.add("27", "photo.jpg")
+	ft.add("28", "12345")
+	alice.send(ymsgServiceFileTrans15, ymsgStatusAvailable, 1, ft)
+	ftFrame := bob.readUntilService(t, ymsgServiceFileTrans15, 8)
+	if ftFrame == nil || ftFrame.kv.get("265") != "xfer-id-1" || ftFrame.kv.get("27") != "photo.jpg" {
+		t.Fatalf("filetrans15 not relayed: %+v", ftFrame)
+	}
+
+	// Bob authorizes alice's add request: alice receives a status-1
+	// response keyed 4=bob, 13=1, and both become contacts.
+	auth := newYmsgKeyValues()
+	auth.add("1", "bob")
+	auth.add("5", "alice")
+	auth.add("13", "1")
+	auth.add("334", "0")
+	bob.send(ymsgServiceAuthReq15, ymsgStatusAvailable, 1, auth)
+	resp := alice.readUntilService(t, ymsgServiceAuthReq15, 8)
+	if resp == nil || resp.status != 1 || resp.kv.get("4") != "bob" || resp.kv.get("13") != "1" {
+		t.Fatalf("auth response not relayed correctly: %+v", resp)
+	}
+	contacts, err := store.Contacts("alice@example.com", "FL")
+	if err != nil || len(contacts) == 0 {
+		t.Fatalf("alice missing mutual contact after authorization: %v", err)
+	}
+	rev, err := store.Contacts("bob@example.com", "FL")
+	if err != nil || len(rev) == 0 {
+		t.Fatalf("bob missing mutual contact after authorization: %v", err)
+	}
+
+	// A decline carries the message through.
+	deny := newYmsgKeyValues()
+	deny.add("1", "bob")
+	deny.add("5", "alice")
+	deny.add("13", "2")
+	deny.add("97", "1")
+	deny.add("14", "no thanks")
+	bob.send(ymsgServiceAuthReq15, ymsgStatusAvailable, 1, deny)
+	resp = alice.readUntilService(t, ymsgServiceAuthReq15, 8)
+	if resp == nil || resp.kv.get("13") != "2" || resp.kv.get("14") != "no thanks" {
+		t.Fatalf("decline not relayed correctly: %+v", resp)
 	}
 }
 
