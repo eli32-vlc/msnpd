@@ -918,6 +918,9 @@ func (s *ymsgSession) handleChatLogon(kv *ymsgKeyValues) {
 		return
 	}
 	yahooID := yahooUsernameForEmail(s.user.Email)
+	if s.chatRoomName != "" && s.chatRoomName != room {
+		s.leaveChatRoom()
+	}
 	s.state.mu.Lock()
 	if s.state.chatRooms[room] == nil {
 		s.state.chatRooms[room] = make(map[*ymsgSession]bool)
@@ -975,6 +978,10 @@ func (s *ymsgSession) handleChatMsg(kv *ymsgKeyValues) {
 	}
 	yahooID := yahooUsernameForEmail(s.user.Email)
 	s.state.mu.Lock()
+	if !s.state.chatRooms[room][s] {
+		s.state.mu.Unlock()
+		return
+	}
 	members := make([]*ymsgSession, 0, len(s.state.chatRooms[room]))
 	for member := range s.state.chatRooms[room] {
 		members = append(members, member)
@@ -1648,7 +1655,14 @@ func (s *Server) listenYMSG(ctx context.Context) error {
 					if aerr != nil {
 						return
 					}
-					go io.Copy(io.Discard, nc)
+					go func(nc net.Conn) {
+						go func() {
+							<-ctx.Done()
+							nc.Close()
+						}()
+						_, _ = io.Copy(io.Discard, nc)
+						nc.Close()
+					}(nc)
 				}
 			}(mln)
 		}
