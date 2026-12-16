@@ -133,7 +133,7 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 	fixed = append(fixed, payloadLen...)
 	fixed = append(fixed, rawYmsg[10:]...)
 	frame, _, ok := parseYmsgFrame(fixed)
-	if !ok || frame.version > 16 || frame.service != ymsgServiceFileTransfer {
+	if !ok || frame.version > 16 || (frame.service != ymsgServiceFileTransfer && frame.service != ymsgServicePictureUpload) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -141,6 +141,23 @@ func (s *Server) handleYmsgFTNotify(w http.ResponseWriter, r *http.Request) {
 	senderID := yahooUsernameForEmail(user.Email)
 	if senderID == "" {
 		senderID = kv.get("0")
+	}
+	if frame.service == ymsgServicePictureUpload {
+		// Display-picture upload: no recipient, keyed by the uploader. The
+		// server stores the image, hosts it over HTTP and pushes the URL
+		// back over the pager connection (pidgin yahoo_picture.c evidence).
+		if len(stream) == 0 || len(stream) > ymsgFTMaxSize {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		url, storeErr := s.storeYmsgPicture(senderID, stream)
+		if storeErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		s.pushYmsgPictureUploadResult(senderID, kv.get("27"), url, kv.get("38"))
+		return
 	}
 	recipientID := kv.get("5")
 	message := kv.get("14")

@@ -47,6 +47,7 @@ func (s *Server) listenHTTPAuth(ctx context.Context) error {
 	mux.HandleFunc("/api/stats/", s.handleAPIStats)
 	mux.HandleFunc("/notifyft", s.handleYmsgFTNotify)
 	mux.HandleFunc("/ycontent/", s.handleYmsgYcontent)
+	mux.HandleFunc("/ymsgpic/", s.handleYmsgPictureDownload)
 	mux.HandleFunc("/us.yimg.com/i/msgr/chat/conf-banner.html", s.handleYmsgChatBanad)
 	mux.HandleFunc("/c/msg/tabs.html", s.handleYmsgChatTabad)
 	mux.HandleFunc("/etc/yahoo-tab-ad", s.handleYmsgChatTabad)

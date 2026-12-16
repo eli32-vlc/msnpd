@@ -50,16 +50,31 @@ const (
 	ymsgServiceConfLogoff        = 0x1b
 	ymsgServiceConfAddInvite     = 0x1c
 	ymsgServiceConfMsg           = 0x1d
-	ymsgServiceChatLogon         = 0x1e
-	ymsgServiceChatLogoff        = 0x1f
 	ymsgServiceChatMsg           = 0x20
-	ymsgServiceIDActivate        = 0x07
-	ymsgServiceIDDeactivate      = 0x08
-	ymsgServiceFileTransfer      = 0x46
-	ymsgServiceP2PFileXfer       = 0x4d
-	ymsgServiceVideoChat         = 0x50
-	ymsgServicePeerToPeer        = 0x4f
-	ymsgServiceContactDeny       = 0x86
+	// Chat-room services per the pidgin Yahoo implementation. 0x1e/0x1f
+	// (ChatLogon/ChatLogoff in early documentation) are buddy-status
+	// notification services, NOT room join/part — the real room flow uses
+	// the 0x96-0xa1 range.
+	ymsgServiceChatOnline      = 0x96
+	ymsgServiceChatGoto        = 0x97
+	ymsgServiceChatJoin        = 0x98
+	ymsgServiceChatLeave       = 0x99
+	ymsgServiceChatExit        = 0x9b
+	ymsgServiceChatAddInvite   = 0x9d
+	ymsgServiceChatLogout      = 0xa0
+	ymsgServiceChatPing        = 0xa1
+	ymsgServiceIDActivate      = 0x07
+	ymsgServiceIDDeactivate    = 0x08
+	ymsgServiceFileTransfer    = 0x46
+	ymsgServiceP2PFileXfer     = 0x4d
+	ymsgServiceVideoChat       = 0x50
+	ymsgServicePictureChecksum = 0xbd
+	ymsgServicePicture         = 0xbe
+	ymsgServicePictureUpdate   = 0xc1
+	ymsgServicePictureUpload   = 0xc2
+	ymsgServiceAvatarUpdate    = 0xc7
+	ymsgServicePeerToPeer      = 0x4f
+	ymsgServiceContactDeny     = 0x86
 )
 
 const (
@@ -184,6 +199,7 @@ type ymsgState struct {
 	confs       map[string]map[string]*ymsgSession
 	confInvites map[string]map[string]bool
 	chatRooms   map[string]map[*ymsgSession]bool
+	picChecksum map[string]string
 }
 
 func newYmsgState() *ymsgState {
@@ -192,6 +208,7 @@ func newYmsgState() *ymsgState {
 		confs:       make(map[string]map[string]*ymsgSession),
 		confInvites: make(map[string]map[string]bool),
 		chatRooms:   make(map[string]map[*ymsgSession]bool),
+		picChecksum: make(map[string]string),
 	}
 }
 
@@ -312,6 +329,18 @@ func (st *ymsgState) onlineIDs() map[string]bool {
 	return out
 }
 
+func (st *ymsgState) setPictureChecksum(yahooID, checksum string) {
+	st.mu.Lock()
+	st.picChecksum[strings.ToLower(yahooID)] = checksum
+	st.mu.Unlock()
+}
+
+func (st *ymsgState) pictureChecksum(yahooID string) string {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.picChecksum[strings.ToLower(yahooID)]
+}
+
 func (st *ymsgState) presenceOf(id string) (ymsgPresence, bool) {
 	sessions := st.lookup(id)
 	if len(sessions) == 0 {
@@ -344,9 +373,10 @@ type ymsgSession struct {
 	user      *User
 	yahooID   string
 
-	presenceMu   sync.RWMutex
-	pres         ymsgPresence
-	chatRoomName string
+	presenceMu      sync.RWMutex
+	pres            ymsgPresence
+	roomsMu         sync.Mutex
+	chatRoomsJoined map[string]bool
 }
 
 func (s *ymsgSession) presence() ymsgPresence {
@@ -388,7 +418,7 @@ func (s *ymsgSession) send(service uint16, status uint32, sessionID uint32, kv *
 }
 
 func (s *ymsgSession) close() {
-	s.leaveChatRoom()
+	s.leaveAllChatRooms()
 	s.closeOnce.Do(func() {
 		_ = s.conn.Close()
 		if s.yahooID != "" {
@@ -422,6 +452,11 @@ func broadcastPresenceToWatchers(s *ymsgSession, p ymsgPresence, online bool, ch
 			kv.add("7", s.yahooID)
 			if online {
 				kv.add("13", "1")
+				// Display-picture checksum, so watchers re-fetch when it
+				// changes (pidgin reads key 192 out of status frames).
+				if checksum := s.state.pictureChecksum(s.yahooID); checksum != "" {
+					kv.add("192", checksum)
+				}
 				if p.status == ymsgStatusCustom && p.message != "" {
 					kv.add("10", strconv.Itoa(ymsgStatusCustom))
 					kv.add("11", "0")
@@ -899,135 +934,6 @@ func (s *ymsgSession) deliverMessage(targetID, text, utf8 string) {
 	}
 }
 
-// Yahoo chat rooms (services 0x1e/0x1f/0x20, documented in the libyahoo2
-// protocol notes). The original key layout is only partially documented;
-// this reconstruction uses the conventions pidgin's Yahoo plugin followed:
-// key 1 is the sender's Yahoo ID, 109 the room name and 117 the message
-// text. Room membership is server-local; logon/logoff/departure notices
-// fan out to everyone in the room.
-func (s *ymsgSession) chatRoom() string {
-	return s.chatRoomName
-}
-
-func (s *ymsgSession) handleChatLogon(kv *ymsgKeyValues) {
-	if s.user == nil {
-		return
-	}
-	room := kv.get("109")
-	if room == "" || len(room) > 200 {
-		return
-	}
-	yahooID := yahooUsernameForEmail(s.user.Email)
-	if s.chatRoomName != "" && s.chatRoomName != room {
-		s.leaveChatRoom()
-	}
-	s.state.mu.Lock()
-	if s.state.chatRooms[room] == nil {
-		s.state.chatRooms[room] = make(map[*ymsgSession]bool)
-	}
-	s.state.chatRooms[room][s] = true
-	members := make([]*ymsgSession, 0, len(s.state.chatRooms[room]))
-	for member := range s.state.chatRooms[room] {
-		members = append(members, member)
-	}
-	s.state.mu.Unlock()
-	s.chatRoomName = room
-	// Tell the joining session who is already inside, then announce the join.
-	roster := newYmsgKeyValues()
-	roster.add("1", yahooID)
-	roster.add("109", room)
-	count := 0
-	for _, member := range members {
-		if member == s || member.user == nil {
-			continue
-		}
-		roster.add("104", yahooUsernameForEmail(member.user.Email))
-		count++
-	}
-	roster.add("108", strconv.Itoa(count))
-	s.send(ymsgServiceChatLogon, ymsgStatusBRB, s.sessID, roster)
-	notice := newYmsgKeyValues()
-	notice.add("1", yahooID)
-	notice.add("109", room)
-	notice.add("117", yahooID+" has joined")
-	for _, member := range members {
-		if member != s {
-			member.send(ymsgServiceChatMsg, ymsgStatusBRB, member.sessID, notice)
-		}
-	}
-}
-
-func (s *ymsgSession) handleChatLogoff(kv *ymsgKeyValues) {
-	s.leaveChatRoom()
-}
-
-func (s *ymsgSession) handleChatMsg(kv *ymsgKeyValues) {
-	if s.user == nil {
-		return
-	}
-	room := kv.get("109")
-	if room == "" {
-		room = s.chatRoomName
-	}
-	text := kv.get("117")
-	if text == "" {
-		text = kv.get("14")
-	}
-	if room == "" || text == "" || len(text) > 2000 {
-		return
-	}
-	yahooID := yahooUsernameForEmail(s.user.Email)
-	s.state.mu.Lock()
-	if !s.state.chatRooms[room][s] {
-		s.state.mu.Unlock()
-		return
-	}
-	members := make([]*ymsgSession, 0, len(s.state.chatRooms[room]))
-	for member := range s.state.chatRooms[room] {
-		members = append(members, member)
-	}
-	s.state.mu.Unlock()
-	if len(members) == 0 {
-		return
-	}
-	out := newYmsgKeyValues()
-	out.add("1", yahooID)
-	out.add("109", room)
-	out.add("117", text)
-	for _, member := range members {
-		member.send(ymsgServiceChatMsg, ymsgStatusBRB, member.sessID, out)
-	}
-}
-
-func (s *ymsgSession) leaveChatRoom() {
-	room := s.chatRoomName
-	if room == "" {
-		return
-	}
-	s.chatRoomName = ""
-	yahooID := yahooUsernameForEmail(s.user.Email)
-	s.state.mu.Lock()
-	delete(s.state.chatRooms[room], s)
-	if len(s.state.chatRooms[room]) == 0 {
-		delete(s.state.chatRooms, room)
-	}
-	members := make([]*ymsgSession, 0, len(s.state.chatRooms[room]))
-	for member := range s.state.chatRooms[room] {
-		members = append(members, member)
-	}
-	s.state.mu.Unlock()
-	if len(members) == 0 {
-		return
-	}
-	notice := newYmsgKeyValues()
-	notice.add("1", yahooID)
-	notice.add("109", room)
-	notice.add("117", yahooID+" has left")
-	for _, member := range members {
-		member.send(ymsgServiceChatMsg, ymsgStatusBRB, member.sessID, notice)
-	}
-}
-
 // handleVideoChat answers service 0x50 with a webcam authentication token,
 // reconstructing the flow documented in Escargot's (disabled) reference
 // implementation: keys 1 and 5 echo the local Yahoo ID and key 61 carries a
@@ -1490,6 +1396,12 @@ func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgK
 		s.forwardToID(service, kv)
 	case ymsgServiceVideoChat:
 		s.handleVideoChat(kv)
+	case ymsgServicePicture:
+		s.forwardToID(service, kv)
+	case ymsgServicePictureUpdate, ymsgServiceAvatarUpdate:
+		s.relayYmsgAvatarUpdate(service, kv)
+	case ymsgServicePictureChecksum:
+		s.server.distributeYmsgPictureChecksum(s, kv)
 	case ymsgServiceIDActivate, ymsgServiceIDDeactivate:
 		// aliases are not supported; accept and ignore
 	case ymsgServiceNotify:
@@ -1513,10 +1425,16 @@ func (s *ymsgSession) dispatch(version, service uint16, status uint32, kv *ymsgK
 		pingConfig.add("143", "60")
 		pingConfig.add("144", "13")
 		s.send(ymsgServicePingConfiguration, ymsgStatusAvailable, s.sessID, pingConfig)
-	case ymsgServiceChatLogon:
-		s.handleChatLogon(kv)
-	case ymsgServiceChatLogoff:
-		s.handleChatLogoff(kv)
+	case ymsgServiceChatOnline:
+		s.handleChatOnline(kv)
+	case ymsgServiceChatJoin:
+		s.handleChatJoin(kv)
+	case ymsgServiceChatLeave:
+		s.handleChatLeave(kv)
+	case ymsgServiceChatLogout:
+		s.leaveAllChatRooms()
+	case ymsgServiceChatGoto, ymsgServiceChatPing:
+		// keepalive/navigation services; accept and ignore
 	case ymsgServiceChatMsg:
 		s.handleChatMsg(kv)
 	case ymsgServiceLogOff:
@@ -1628,7 +1546,7 @@ func (s *Server) listenYMSG(ctx context.Context) error {
 					if aerr != nil {
 						return
 					}
-					go s.serveYMSG(newWireConn(nc))
+					go s.serveYMSGorYCHT(nc)
 				}
 			}(fln)
 		}
@@ -1640,7 +1558,32 @@ func (s *Server) listenYMSG(ctx context.Context) error {
 	// deploys. Non-fatal: ports that cannot be bound are skipped.
 	host, _, splitErr2 := net.SplitHostPort(s.cfg.YMSGAddr)
 	if splitErr2 == nil {
-		for _, mediaPort := range []string{"5000", "5001", "5100"} {
+		// Voice control/audio probing historically used TCP 5000-5001 with
+		// UDP 5000-5010 for the media itself (imfreedom network notes);
+		// 5100 is the webcam relay and 5101 the peer-to-peer chat port.
+		for udpPort := 5000; udpPort <= 5010; udpPort++ {
+			addr, aerr := net.ResolveUDPAddr("udp", net.JoinHostPort(host, strconv.Itoa(udpPort)))
+			if aerr != nil {
+				continue
+			}
+			uc, uerr := net.ListenUDP("udp", addr)
+			if uerr != nil {
+				continue
+			}
+			go func(uc *net.UDPConn) {
+				go func() {
+					<-ctx.Done()
+					uc.Close()
+				}()
+				buf := make([]byte, 2048)
+				for {
+					if _, _, err := uc.ReadFromUDP(buf); err != nil {
+						return
+					}
+				}
+			}(uc)
+		}
+		for _, mediaPort := range []string{"5000", "5001", "5100", "5101"} {
 			mln, merr := lc.Listen(ctx, "tcp", net.JoinHostPort(host, mediaPort))
 			if merr != nil {
 				continue
@@ -1679,7 +1622,6 @@ func (s *Server) listenYMSG(ctx context.Context) error {
 			}
 			return err
 		}
-		wc := newWireConn(nc)
-		go s.serveYMSG(wc)
+		go s.serveYMSGorYCHT(nc)
 	}
 }

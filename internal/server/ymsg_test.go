@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -492,35 +493,56 @@ func TestYMSGChatRooms(t *testing.T) {
 	bob := dialYMSG(t, addr)
 	ymsgLogin(t, bob, "bob", "hunter2")
 
-	alice.send(ymsgServiceChatLogon, 1, 0, ymsgTestKV("1", "alice", "109", "testroom"))
-	// Drain until alice's own chat-logon reply so her membership is synchronized.
+	// Chat-online handshake first, as the real client does.
+	alice.send(ymsgServiceChatOnline, 0, 0, ymsgTestKV("109", "alice", "1", "alice", "6", "abcde"))
+	onlineConfirmed := false
 	for i := 0; i < 8; i++ {
-		if alice.readFrame(t).service == ymsgServiceChatLogon {
+		frame := alice.readFrame(t)
+		if frame.service == ymsgServiceChatOnline {
+			onlineConfirmed = true
+			break
+		}
+	}
+	if !onlineConfirmed {
+		t.Fatal("chat-online handshake not confirmed")
+	}
+
+	alice.send(ymsgServiceChatJoin, 0, 0, ymsgTestKV("1", "alice", "104", "testroom", "62", "2", "129", "0"))
+	for i := 0; i < 8; i++ {
+		if alice.readFrame(t).service == ymsgServiceChatJoin {
 			break
 		}
 	}
 
-	bob.send(ymsgServiceChatLogon, 1, 0, ymsgTestKV("1", "bob", "109", "testroom"))
+	bob.send(ymsgServiceChatOnline, 0, 0, ymsgTestKV("109", "bob", "1", "bob", "6", "abcde"))
+	bob.send(ymsgServiceChatJoin, 0, 0, ymsgTestKV("1", "bob", "104", "testroom", "62", "2", "129", "0"))
 	var roster ymsgFrame
 	for i := 0; i < 8; i++ {
 		roster = bob.readFrame(t)
-		if roster.service == ymsgServiceChatLogon {
+		if roster.service == ymsgServiceChatJoin {
 			break
 		}
 	}
-	if roster.service != ymsgServiceChatLogon {
-		t.Fatalf("expected chat logon reply, got service %x", roster.service)
+	if roster.service != ymsgServiceChatJoin {
+		t.Fatalf("expected chat join reply, got service %x", roster.service)
 	}
-	if len(roster.kv.getAll("104")) == 0 {
-		t.Fatalf("joining member did not learn existing roster")
+	if roster.kv.get("104") != "testroom" {
+		t.Fatalf("join reply missing room key 104: %v", roster.kv)
+	}
+	foundAlice := false
+	for _, id := range roster.kv.getAll("109") {
+		if id == "alice" {
+			foundAlice = true
+		}
+	}
+	if !foundAlice {
+		t.Fatalf("joining member did not learn existing roster, 109s=%v", roster.kv.getAll("109"))
 	}
 
-	// Alice should learn about the join. Frames may interleave with presence;
-	// scan a few frames for the chat one.
 	joined := false
 	for i := 0; i < 8; i++ {
 		frame := alice.readFrame(t)
-		if frame.service == ymsgServiceChatMsg && strings.Contains(frame.kv.get("117"), "bob") {
+		if frame.service == ymsgServiceChatJoin && frame.kv.get("109") == "bob" {
 			joined = true
 			break
 		}
@@ -529,11 +551,11 @@ func TestYMSGChatRooms(t *testing.T) {
 		t.Fatal("existing member not notified of join")
 	}
 
-	bob.send(ymsgServiceChatMsg, 1, 0, ymsgTestKV("1", "bob", "109", "testroom", "117", "hi room"))
+	bob.send(ymsgServiceChatMsg, 0, 0, ymsgTestKV("1", "bob", "104", "testroom", "117", "hi room"))
 	delivered := false
 	for i := 0; i < 8; i++ {
 		frame := alice.readFrame(t)
-		if frame.service == ymsgServiceChatMsg && frame.kv.get("117") == "hi room" {
+		if frame.service == ymsgServiceChatMsg && frame.kv.get("117") == "hi room" && frame.kv.get("109") == "bob" {
 			delivered = true
 			break
 		}
@@ -542,11 +564,11 @@ func TestYMSGChatRooms(t *testing.T) {
 		t.Fatal("room message not fanned out")
 	}
 
-	bob.send(ymsgServiceChatLogoff, 1, 0, ymsgTestKV("1", "bob"))
+	bob.send(ymsgServiceChatLeave, 0, 0, ymsgTestKV("1", "bob", "104", "testroom"))
 	left := false
 	for i := 0; i < 8; i++ {
 		frame := alice.readFrame(t)
-		if frame.service == ymsgServiceChatMsg && strings.Contains(frame.kv.get("117"), "left") {
+		if frame.service == ymsgServiceChatExit && frame.kv.get("109") == "bob" {
 			left = true
 			break
 		}
@@ -554,6 +576,109 @@ func TestYMSGChatRooms(t *testing.T) {
 	if !left {
 		t.Fatal("departure not announced")
 	}
+}
+
+func TestYCHTChatRooms(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	// YCHT rides the same listener as YMSG through protocol sniffing.
+	_ = cfg
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr = srv.boundAddr("ymsg"); addr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("YMSG listener did not start")
+	}
+
+	join := func(t *testing.T, id string) net.Conn {
+		conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		loginPayload := id + "\x01Y=fake; T=fake"
+		if _, err := conn.Write(encodeYchtPacket(ychtServiceLogin, 0, []string{loginPayload})); err != nil {
+			t.Fatal(err)
+		}
+		readYcht(t, conn) // login ack
+		if _, err := conn.Write(encodeYchtPacket(ychtServiceChatJoin, 0, []string{"testroom"})); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	aliceConn := join(t, "alice")
+	rosterA := readYcht(t, aliceConn)
+	if rosterA.service != ychtServiceChatJoin {
+		t.Fatalf("expected join ack, got service %x", rosterA.service)
+	}
+	bobConn := join(t, "bob")
+	rosterB := readYcht(t, bobConn)
+	if len(rosterB.fields) < 5 || !strings.Contains(rosterB.fields[4], "alice") {
+		t.Fatalf("ycht roster missing existing member: %v", rosterB.fields)
+	}
+	notice := readYcht(t, aliceConn)
+	if len(notice.fields) < 5 || !strings.Contains(notice.fields[4], "bob") {
+		t.Fatalf("join notice missing new member: %v", notice.fields)
+	}
+
+	if _, err := bobConn.Write(encodeYchtPacket(ychtServiceChatMsg, 0, []string{"testroom\x01hello ycht"})); err != nil {
+		t.Fatal(err)
+	}
+	msg := readYcht(t, aliceConn)
+	if msg.service != ychtServiceChatMsg || len(msg.fields) < 3 || msg.fields[1] != "bob" || msg.fields[2] != "hello ycht" {
+		t.Fatalf("ycht message not fanned out correctly: %v", msg.fields)
+	}
+
+	bobConn.Close()
+	part := readYcht(t, aliceConn)
+	if part.service != ychtServiceChatPart || len(part.fields) < 2 || part.fields[1] != "bob" {
+		t.Fatalf("ycht part notice wrong: %v", part.fields)
+	}
+}
+
+type ychtTestPacket struct {
+	service uint32
+	fields  []string
+}
+
+func readYcht(t *testing.T, conn net.Conn) ychtTestPacket {
+	t.Helper()
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	header := make([]byte, ychtHeaderLen)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		t.Fatal(err)
+	}
+	if string(header[:4]) != "YCHT" {
+		t.Fatalf("bad ycht magic %q", header[:4])
+	}
+	service := binary.BigEndian.Uint32(header[8:12])
+	payloadLen := int(binary.BigEndian.Uint16(header[14:16]))
+	payload := make([]byte, payloadLen)
+	if _, err := io.ReadFull(conn, payload); err != nil {
+		t.Fatal(err)
+	}
+	return ychtTestPacket{service: service, fields: strings.Split(string(payload), string(ychtSeparator))}
 }
 
 func TestYMSGVideoChatToken(t *testing.T) {
@@ -600,6 +725,120 @@ func TestYMSGVideoChatToken(t *testing.T) {
 	}
 	if frame.kv.get("1") != "alice" || frame.kv.get("5") != "alice" {
 		t.Fatalf("videochat reply keys wrong: 1=%q 5=%q", frame.kv.get("1"), frame.kv.get("5"))
+	}
+}
+
+func TestYMSGPictureUploadFlow(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var ymsgAddr, httpAddr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ymsgAddr = srv.boundAddr("ymsg")
+		httpAddr = srv.boundAddr("httpauth")
+		if ymsgAddr != "" && httpAddr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ymsgAddr == "" || httpAddr == "" {
+		t.Fatal("listeners did not start")
+	}
+
+	alice := dialYMSG(t, ymsgAddr)
+	ymsgLogin(t, alice, "alice", "secret")
+
+	// Grab alice's T-cookie token: the server exposes it during login in key
+	// 59's cookie block; for the test, mint one through the store instead.
+	token, err := store.CreateAuthTokenWithSecret("alice@example.com", time.Hour, tokenDomainYmsgCookie, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a PICTURE_UPLOAD (0xc2) packet and POST it to /notifyft.
+	png := append([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}, bytes.Repeat([]byte{7}, 64)...)
+	kv := newYmsgKeyValues()
+	kv.add("1", "alice")
+	kv.add("38", "604800")
+	kv.add("0", "alice")
+	kv.add("28", strconv.Itoa(len(png)))
+	kv.add("27", "mypic.png")
+	kv.add("14", "")
+	payload := kv.encode()
+	buf := make([]byte, 0, 20+len(payload))
+	buf = append(buf, 'Y', 'M', 'S', 'G')
+	var version [4]byte
+	binary.BigEndian.PutUint16(version[0:2], 10)
+	buf = append(buf, version[:]...)
+	var header [12]byte
+	binary.BigEndian.PutUint16(header[0:2], uint16(len(payload)))
+	binary.BigEndian.PutUint16(header[2:4], ymsgServicePictureUpload)
+	buf = append(buf, header[:]...)
+	packet := append(buf, payload...)
+	// Truncate the length field like the real client does, append the 29
+	// marker and then the raw image bytes.
+	binary.BigEndian.PutUint16(packet[8:10], 0)
+	body := append(packet, []byte("29\xc0\x80")...)
+	body = append(body, png...)
+
+	req, err := http.NewRequest("POST", "http://"+httpAddr+"/notifyft", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Cookie", "T=z="+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("picture upload rejected with %d", resp.StatusCode)
+	}
+
+	// The pager session must receive the 0xc2 result carrying key 20.
+	var result ymsgFrame
+	for i := 0; i < 8; i++ {
+		result = alice.readFrame(t)
+		if result.service == ymsgServicePictureUpload {
+			break
+		}
+	}
+	if result.service != ymsgServicePictureUpload {
+		t.Fatalf("no upload result frame, last service %x", result.service)
+	}
+	url := result.kv.get("20")
+	if !strings.Contains(url, "/ymsgpic/") {
+		t.Fatalf("upload result missing hosted URL: %q", url)
+	}
+
+	// The hosted URL must serve the exact image bytes back.
+	picResp, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(picResp.Body)
+	picResp.Body.Close()
+	if err != nil || !bytes.Equal(got, png) {
+		t.Fatalf("hosted picture mismatch len=%d err=%v", len(got), err)
+	}
+
+	// A checksum broadcast is redistributed and shows up in presence.
+	alice.send(ymsgServicePictureChecksum, 0, 0, ymsgTestKV("1", "alice", "212", "1", "192", "12345"))
+	time.Sleep(200 * time.Millisecond)
+	if got := srv.ymsg.pictureChecksum("alice"); got != "12345" {
+		t.Fatalf("checksum not recorded: %q", got)
 	}
 }
 

@@ -25,6 +25,7 @@ type Server struct {
 	gateway *gatewayManager
 	irc     *ircState
 	ymsg    *ymsgState
+	ycht    *ychtState
 
 	boundMu    sync.RWMutex
 	boundAddrs map[string]string
@@ -45,7 +46,8 @@ type Server struct {
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
+	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(),
+		ycht: newYchtState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 }
 
 func (s *Server) logf(format string, args ...any) {
