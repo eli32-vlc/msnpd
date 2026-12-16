@@ -81,6 +81,11 @@ func (s *Server) pushPresenceToYmsgWatchers(email string) {
 		away = true
 	}
 	for _, watcherEmail := range s.ymsgWatcherEmails(email) {
+		// The observed user's privacy policy decides who may see them, the
+		// same rule broadcastPresence applies to Messenger-native watchers.
+		if allowed, err := s.store.AllowsContact(email, watcherEmail); err != nil || !allowed {
+			continue
+		}
 		watcherID := yahooUsernameForEmail(watcherEmail)
 		for _, watcher := range s.ymsg.lookup(watcherID) {
 			kv := newYmsgKeyValues()
