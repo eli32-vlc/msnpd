@@ -616,7 +616,11 @@ func TestYCHTChatRooms(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { conn.Close() })
-		loginPayload := id + "\x01Y=fake; T=fake"
+		token, err := store.CreateAuthTokenWithSecret(id+"@example.com", time.Hour, tokenDomainYmsgCookie, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		loginPayload := id + "\x01Y=fake; T=z=" + token
 		if _, err := conn.Write(encodeYchtPacket(ychtServiceLogin, 0, []string{loginPayload})); err != nil {
 			t.Fatal(err)
 		}

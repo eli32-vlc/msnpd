@@ -163,6 +163,13 @@ func (s *ymsgSession) handleChatLeave(kv *ymsgKeyValues) {
 		s.leaveAllChatRooms()
 		return
 	}
+	// Same charset tolerance as handleChatMsg: the departure bytes may not
+	// match the join-time encoding in accented rooms.
+	if !s.isChatMember(room) {
+		if joined := s.currentChatRoom(); joined != "" {
+			room = joined
+		}
+	}
 	s.partChatRoom(room)
 }
 
@@ -217,6 +224,15 @@ func (s *ymsgSession) handleChatMsg(kv *ymsgKeyValues) {
 	if room == "" || text == "" || len(text) > 2000 {
 		return
 	}
+	// Era clients join with the room name in UTF-8 but send messages with
+	// it in their legacy charset, so the raw bytes can differ in accented
+	// rooms. A pager connection is in at most one room, so fall back to the
+	// joined room's canonical name when the exact bytes don't match.
+	if !s.isChatMember(room) {
+		if joined := s.currentChatRoom(); joined != "" {
+			room = joined
+		}
+	}
 	yahooID := yahooUsernameForEmail(s.user.Email)
 	s.state.mu.Lock()
 	member := s.state.chatRooms[room][s]
@@ -263,6 +279,13 @@ func (s *ymsgSession) currentChatRoom() string {
 		return room
 	}
 	return ""
+}
+
+// isChatMember reports whether the session holds a membership in room.
+func (s *ymsgSession) isChatMember(room string) bool {
+	s.state.mu.Lock()
+	defer s.state.mu.Unlock()
+	return s.state.chatRooms[room][s]
 }
 
 // ---- YCHT transport ----------------------------------------------------
@@ -389,15 +412,19 @@ func (s *ychtSession) handle(service uint32, fields []string) bool {
 		if lerr != nil || user == nil {
 			return false
 		}
-		// Validate the T cookie when it carries a token we issued; clients
-		// passing third-party cookies are still admitted, matching the
-		// era's trust model.
-		if len(parts) == 2 {
-			if token := parseYmsgCookieToken("T="+parts[1], "T"); token != "" {
-				if tokUser, err := s.server.store.AuthenticateTokenIdentity(token, tokenDomainYmsgCookie); err == nil && tokUser != nil && !strings.EqualFold(tokUser.Email, user.Email) {
-					return false
-				}
-			}
+		// Require the T cookie the client received at pager login and
+		// bind it to the claimed identity: without it anyone could join
+		// rooms under an existing Yahoo ID.
+		if len(parts) != 2 {
+			return false
+		}
+		token := parseYmsgCookieToken(parts[1], "T")
+		if token == "" {
+			return false
+		}
+		tokUser, err := s.server.store.AuthenticateTokenIdentity(token, tokenDomainYmsgCookie)
+		if err != nil || tokUser == nil || !strings.EqualFold(tokUser.Email, user.Email) {
+			return false
 		}
 		s.yahooID = yahooUsernameForEmail(user.Email)
 		s.loggedIn = true
