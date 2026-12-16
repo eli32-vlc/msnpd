@@ -80,18 +80,31 @@ func (s *Server) pushPresenceToYmsgWatchers(email string) {
 		ymsgStatus = ymsgStatusBRB
 		away = true
 	}
+	// Most-available wins across frontends: when the user is also signed
+	// into the pager, their Yahoo presence outranks the Messenger status
+	// instead of being overridden by it.
+	if p, ymsgOnline := s.ymsg.presenceOf(yahooID); ymsgOnline {
+		online = true
+		away = false
+		ymsgStatus = p.status
+	}
 	for _, watcherEmail := range s.ymsgWatcherEmails(email) {
 		// The observed user's privacy policy decides who may see them, the
 		// same rule broadcastPresence applies to Messenger-native watchers.
-		if allowed, err := s.store.AllowsContact(email, watcherEmail); err != nil || !allowed {
+		allowed, err := s.store.AllowsContact(email, watcherEmail)
+		if err != nil {
 			continue
 		}
+		// Privacy denial presents as offline, never as silence: a watcher
+		// who could see the contact before must still receive the sign-off
+		// or their roster keeps a stale online entry forever.
+		viewerOnline := online && allowed
 		watcherID := yahooUsernameForEmail(watcherEmail)
 		for _, watcher := range s.ymsg.lookup(watcherID) {
 			kv := newYmsgKeyValues()
 			kv.add("7", yahooID)
 			service := uint16(ymsgServiceLogOff)
-			if online {
+			if viewerOnline {
 				kv.add("13", "1")
 				if away || ymsgStatus != ymsgStatusAvailable {
 					service = ymsgServiceIsAway

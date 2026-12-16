@@ -682,6 +682,9 @@ func (s *ymsgSession) federatedPresenceOf(contactEmail, contactID string) (ymsgP
 	if p, online := s.state.presenceOf(contactID); online {
 		return p, true
 	}
+	if allowed, err := s.server.store.AllowsContact(contactEmail, s.user.Email); err != nil || !allowed {
+		return ymsgPresence{}, false
+	}
 	status, online := s.server.hub.presence(contactEmail)
 	if !online {
 		return ymsgPresence{}, false
