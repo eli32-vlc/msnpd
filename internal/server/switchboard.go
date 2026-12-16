@@ -50,7 +50,13 @@ func (s *switchboardSession) sendPayload(command string, args []string, payload 
 	if s.bridge {
 		if command == "MSG" && len(args) > 0 {
 			if s.bridgeKind == "ymsg" {
-				return s.server.deliverLegacyMessageToYmsg(s.user.Email, args[0], args[1], payload)
+				// Frontend migration: the recipient may have moved to a
+				// Messenger client since the bridge was created. Follow
+				// their current frontend rather than stranding the reply
+				// on a dead pager connection.
+				if s.server.ymsgOnlineEmail(s.user.Email) {
+					return s.server.deliverLegacyMessageToYmsg(s.user.Email, args[0], args[1], payload)
+				}
 			}
 			if s.chat != nil && s.chat.multipartyGroupID() != "" {
 				return s.server.deliverLegacyMessageToMSNP21Multiparty(s.chat.multipartyGroupID(), s.user.Email, args[0], payload)

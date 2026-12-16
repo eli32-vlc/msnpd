@@ -37,6 +37,11 @@ func (s *Server) deliverYmsgMessageToMSNP(sender *User, recipientEmail, text str
 	if len(recipients) == 0 {
 		return false
 	}
+	// The recipient's Messenger privacy policy applies on this side of the
+	// bridge exactly as it does for native MSNP invitations.
+	if allowed, err := s.store.AllowsContact(recipientEmail, sender.Email); err != nil || !allowed {
+		return false
+	}
 	c := s.hub.findBridgeChat(sender.Email, recipientEmail)
 	if c == nil {
 		c = s.hub.createBridgeChat()
@@ -85,6 +90,11 @@ func (s *Server) deliverLegacyMessageToYmsg(recipientEmail, senderEmail, senderD
 	switch legacyContentType(headers) {
 	case "text/plain":
 		text := strings.TrimRight(string(body), "\r\n")
+		// The pager wire format cannot carry its own separator inside
+		// values: Messenger clients can type the bytes, Yahoo clients
+		// never could, so they must not survive the crossing or they
+		// would frame-inject extra fields into the delivered packet.
+		text = strings.ReplaceAll(text, "\xc0\x80", "")
 		if text == "" || len(text) > 4000 {
 			return errYmsgBridgeUndeliverable
 		}
