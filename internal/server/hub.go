@@ -20,6 +20,15 @@ var switchboardSweepInterval = 30 * time.Second
 type hub struct {
 	store *Store
 
+	// presenceExtender folds federated frontend presence (the Yahoo pager)
+	// into MSNP presence computation. It returns an MSNP status for an
+	// account with no MSNP sessions but live sessions on another frontend.
+	presenceExtender func(email string) (string, bool)
+
+	// presenceBroadcastHook runs at the end of every broadcastPresence so
+	// federated frontends can mirror the change to their own watchers.
+	presenceBroadcastHook func(email string)
+
 	tileObjectMu sync.RWMutex
 	tileObjects  map[string]userTileObjectCacheEntry
 
@@ -414,6 +423,11 @@ func (h *hub) selectPresenceSession(email string, includeHidden bool) (string, *
 		}
 	}
 	if selected == nil {
+		if h.presenceExtender != nil {
+			if status, online := h.presenceExtender(email); online {
+				return status, nil, true
+			}
+		}
 		return "FLN", nil, false
 	}
 	return selected.currentStatus(), selected, true
@@ -802,6 +816,9 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	for _, userCircle := range h.circleIDsForJoinedUser(changedEmail) {
 		h.broadcastCirclePresence(userCircle, changedEmail)
 		h.broadcastCircleRoster(userCircle)
+	}
+	if h.presenceBroadcastHook != nil {
+		h.presenceBroadcastHook(changedEmail)
 	}
 }
 
@@ -1608,6 +1625,22 @@ func (h *hub) expireSwitchboardState(now time.Time) {
 		for token, entry := range h.tokens {
 			if entry.chat == c {
 				delete(h.tokens, token)
+			}
+		}
+		// Messages still queued for recipients who never joined would
+		// vanish with the chat. Move them to the offline mailbox so they
+		// surface at the recipient's next sign-in instead.
+		c.bridgeMu.Lock()
+		c.mu.Lock()
+		queued := append([]bridgeQueuedMessage(nil), c.bridgeMessages...)
+		c.bridgeMessages = nil
+		c.mu.Unlock()
+		c.bridgeMu.Unlock()
+		for _, message := range queued {
+			if headers, body, ok := parseLegacyMIME(message.payload); ok && legacyContentType(headers) == "text/plain" {
+				if text := strings.TrimRight(string(body), "\r\n"); text != "" {
+					_, _ = h.store.SaveOfflineMessage(message.senderEmail, message.displayName, message.recipientEmail, text, "msnp", 1)
+				}
 			}
 		}
 	}

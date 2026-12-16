@@ -46,8 +46,105 @@ type Server struct {
 }
 
 func New(cfg Config, store *Store) *Server {
-	return &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(),
+	s := &Server{cfg: cfg, store: store, hub: newHub(store), gateway: newGatewayManager(), irc: newIRCState(), ymsg: newYmsgState(),
 		ycht: newYchtState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
+	s.hub.presenceExtender = s.federatedYmsgPresence
+	s.hub.presenceBroadcastHook = s.pushPresenceToYmsgWatchers
+	return s
+}
+
+// pushPresenceToYmsgWatchers mirrors an MSNP presence change onto the Yahoo
+// pager frontend: watchers signed in through YMSG see Messenger-frontend
+// contacts come online, go away, and sign off exactly as the real
+// Yahoo/Windows Live federation presented them.
+func (s *Server) pushPresenceToYmsgWatchers(email string) {
+	yahooID := yahooUsernameForEmail(email)
+	if yahooID == "" {
+		return
+	}
+	status, online := s.hub.presence(email)
+	// MSNP presence maps onto the pager status space: available stays
+	// available, busy stays busy, every away flavor reads as away, and
+	// hidden/offline both sign off.
+	ymsgStatus := uint32(ymsgStatusAvailable)
+	away := false
+	switch status {
+	case "NLN":
+	case "BSY", "HDN":
+		if status == "HDN" {
+			online = false
+		} else {
+			ymsgStatus = ymsgStatusBusy
+		}
+	default:
+		ymsgStatus = ymsgStatusBRB
+		away = true
+	}
+	for _, watcherEmail := range s.ymsgWatcherEmails(email) {
+		watcherID := yahooUsernameForEmail(watcherEmail)
+		for _, watcher := range s.ymsg.lookup(watcherID) {
+			kv := newYmsgKeyValues()
+			kv.add("7", yahooID)
+			service := uint16(ymsgServiceLogOff)
+			if online {
+				kv.add("13", "1")
+				if away || ymsgStatus != ymsgStatusAvailable {
+					service = ymsgServiceIsAway
+					kv.add("10", strconv.Itoa(int(ymsgStatus)))
+				} else {
+					service = ymsgServiceLogOn
+					kv.add("0", watcherID)
+					kv.add("10", "0")
+				}
+			} else {
+				kv.add("10", "0")
+			}
+			kv.add("11", "0")
+			watcher.send(service, ymsgStatusBRB, watcher.sessID, kv)
+		}
+	}
+}
+
+// ymsgWatcherEmails returns the account emails whose forward contact lists
+// contain email — the audience for federated presence pushes.
+func (s *Server) ymsgWatcherEmails(email string) []string {
+	reverse, err := s.store.reverseContacts(email)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(reverse))
+	for _, contact := range reverse {
+		if contact.Block || contact.Deleted {
+			continue
+		}
+		out = append(out, contact.Email)
+	}
+	return out
+}
+
+// federatedYmsgPresence maps Yahoo pager presence onto MSNP statuses for
+// contacts watching the account from the Messenger frontend: anyone online
+// on either network appears online, as the real Yahoo/Windows Live
+// federation presented it.
+func (s *Server) federatedYmsgPresence(email string) (string, bool) {
+	id := yahooUsernameForEmail(email)
+	if id == "" {
+		return "", false
+	}
+	p, online := s.ymsg.presenceOf(id)
+	if !online {
+		return "", false
+	}
+	switch p.status {
+	case ymsgStatusAvailable:
+		return "NLN", true
+	case ymsgStatusBusy:
+		return "BSY", true
+	default:
+		// BRB, not at home/desk, on vacation, stepped out and the custom
+		// away states all read as away on the Messenger side.
+		return "AWY", true
+	}
 }
 
 func (s *Server) logf(format string, args ...any) {

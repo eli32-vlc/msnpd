@@ -437,6 +437,9 @@ func (s *ymsgSession) close() {
 			s.state.remove(strings.ToLower(s.yahooID), s)
 			if len(s.state.lookup(s.yahooID)) == 0 {
 				s.broadcastPresenceToContacts(ymsgPresence{status: ymsgStatusOffline}, false)
+				if s.user != nil {
+					s.server.hub.broadcastPresence(s.user.Email)
+				}
 			}
 		}
 	})
@@ -859,6 +862,9 @@ func validYmsgStatus(status uint32) bool {
 }
 
 func (s *ymsgSession) propagatePresence() {
+	if s.user != nil {
+		defer s.server.hub.broadcastPresence(s.user.Email)
+	}
 	p := s.presence()
 	if p.status == ymsgStatusInvisible {
 		s.broadcastPresenceToContacts(p, false)
@@ -1224,6 +1230,11 @@ func (s *ymsgSession) handlePing() {
 
 const ymsgHelperReply = "This is the msnpd Yahoo! Messenger server. I cannot help you with account issues, but you can message other users on this server normally."
 
+func mustGroups(store *Store, email string) []Group {
+	groups, _ := store.Groups(email)
+	return groups
+}
+
 // handleAuthReq15 implements the v15 buddy-authorization flow (service
 // 0xd6) from the pidgin evidence:
 //
@@ -1286,6 +1297,9 @@ func (s *ymsgSession) handleAuthReq15(service uint16, kv *ymsgKeyValues) {
 				}
 			}
 			if !mutual {
+				for _, group := range mustGroups(s.server.store, targetUser.Email) {
+					_, _ = s.server.store.RemoveContactFromGroup(targetUser.Email, s.user.Email, group.ID)
+				}
 				_, _ = s.server.store.RemoveContact(targetUser.Email, "FL", s.user.Email)
 			}
 		}
