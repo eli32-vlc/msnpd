@@ -778,6 +778,88 @@ func TestYmsgMSNPFederation(t *testing.T) {
 	}
 }
 
+// TestYmsgMSNPPresenceFederation verifies presence crosses the networks in
+// both directions: the Yahoo-only user appears online to the Messenger
+// client, and Messenger sign-in/sign-off reaches the pager.
+func TestYmsgMSNPPresenceFederation(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, membership := range []struct{ owner, email string }{
+		{"alice@example.com", "bob@example.com"},
+		{"bob@example.com", "alice@example.com"},
+	} {
+		if _, err := store.AddContact(membership.owner, "FL", membership.email, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.AddContact(membership.owner, "AL", membership.email, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	ymsgAddr := waitForServerListener(t, srv, "ymsg")
+	cfg.DispatchAddr = waitForServerListener(t, srv, "dispatch")
+	cfg.NotificationAddr = waitForServerListener(t, srv, "notification")
+	cfg.SwitchboardAddr = waitForServerListener(t, srv, "switchboard")
+	cfg.HTTPAuthAddr = waitForServerListener(t, srv, "httpauth")
+
+	// alice signs into the pager first; when bob signs into MSNP his initial
+	// presence sync must already show her online even though she has never
+	// touched a Messenger service.
+	alice := dialYMSG(t, ymsgAddr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := loginMSNPTWN(t, cfg, "MSNP8", "bob@example.com", "hunter2")
+	defer bob.conn.Close()
+	bob.send("CHG", "5", "NLN", "0")
+	bob.expect("CHG")
+	seen := false
+	for i := 0; i < 10; i++ {
+		frame := bob.expectAny()
+		if frame.Command == "ILN" && len(frame.Args) >= 2 && frame.Args[1] == "NLN" && strings.Contains(frame.Args[2], "alice@example.com") {
+			seen = true
+			break
+		}
+		if frame.Command == "NLN" && len(frame.Args) >= 2 && frame.Args[0] == "NLN" && strings.Contains(frame.Args[1], "alice@example.com") {
+			seen = true
+			break
+		}
+	}
+	if !seen {
+		t.Fatal("bob never saw federated alice online")
+	}
+
+	// MSNP -> Yahoo: bob's sign-off reaches alice's pager as a logoff notice.
+	bob.conn.Close()
+	logged := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !logged {
+		frame := alice.readFrame(t)
+		if frame.service == ymsgServiceLogOff {
+			for _, v := range frame.kv.getAll("7") {
+				if v == "bob" {
+					logged = true
+				}
+			}
+		}
+	}
+	if !logged {
+		t.Fatal("alice never saw federated bob sign off")
+	}
+}
+
 func TestYCHTChatRooms(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
