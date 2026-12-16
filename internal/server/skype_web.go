@@ -252,6 +252,14 @@ func (s *Server) handleSkypeWebContactMutation(w http.ResponseWriter, r *http.Re
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	// Privacy mutations must fan the presence transition out to every
+	// frontend: without it the Yahoo side keeps whatever stale state the
+	// viewer had, because routine federated pushes skip them silently.
+	if action == "block" || action == "unblock" {
+		if allowed, err := s.store.AllowsContact(user.Email, target.Email); err == nil {
+			s.hub.notifyPrivacyPresence(user.Email, target.Email, allowed)
+		}
+	}
 	writeSkypeWebJSON(w, http.StatusOK, map[string]any{})
 }
 
