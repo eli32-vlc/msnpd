@@ -267,16 +267,22 @@ func (h *hub) evictMPOPOverflowVictim(ns *notificationSession, limit int) []*not
 	if replacesExisting || len(endpoints) < limit {
 		return nil
 	}
-	victims := make([]*notificationSession, 0)
+	// Evict the oldest endpoint (lowest notificationOrder), not a random one:
+	// the newest device is the one the user is most likely holding.
 	victimGUID := ""
+	victimOrder := uint64(0)
 	for session := range h.notifications[email] {
 		if session == ns || session.machineGUID == ns.machineGUID {
 			continue
 		}
-		if victimGUID == "" {
+		if victimGUID == "" || session.notificationOrder < victimOrder {
 			victimGUID = session.machineGUID
+			victimOrder = session.notificationOrder
 		}
-		if session.machineGUID == victimGUID {
+	}
+	victims := make([]*notificationSession, 0)
+	for session := range h.notifications[email] {
+		if session != ns && session.machineGUID == victimGUID {
 			victims = append(victims, session)
 			delete(h.notifications[email], session)
 		}
