@@ -43,7 +43,30 @@ func (s *Server) storeYmsgPicture(yahooID string, data []byte) (string, error) {
 	}
 	sum := sha1.Sum([]byte("ymsgpic\x00" + yahooID))
 	name := fmt.Sprintf("%x", sum)
-	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+	// Write-then-rename: a direct write truncates the live file first, so a
+	// failure mid-upload would leave the published URL serving a partial
+	// image. The rename keeps the previous picture intact until the new
+	// one is complete.
+	tmp, err := os.CreateTemp(dir, ".upload-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		_ = os.Remove(tmpName)
+		return "", err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+		_ = os.Remove(tmpName)
 		return "", err
 	}
 	return s.ymsgPublicBaseURL() + "/ymsgpic/" + name, nil
