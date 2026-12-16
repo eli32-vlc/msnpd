@@ -32,19 +32,21 @@ func (s *Server) ymsgPictureStoreDir() string {
 }
 
 // storeYmsgPicture writes the image bytes for a user and returns the public
-// URL contacts can fetch it from.
+// URL contacts can fetch it from. The file is keyed by the user rather than
+// the content: a display picture is a current-only resource, so each account
+// occupies exactly one file and re-uploads overwrite it in place — storage
+// stays bounded by the number of accounts no matter how often users upload.
 func (s *Server) storeYmsgPicture(yahooID string, data []byte) (string, error) {
 	dir := s.ymsgPictureStoreDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
-	sum := sha1.Sum(data)
+	sum := sha1.Sum([]byte("ymsgpic\x00" + yahooID))
 	name := fmt.Sprintf("%x", sum)
 	if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
 		return "", err
 	}
-	host := s.publicServiceAddr("httpauth", s.cfg.HTTPAuthAddr)
-	return "http://" + host + "/ymsgpic/" + name, nil
+	return s.ymsgPublicBaseURL() + "/ymsgpic/" + name, nil
 }
 
 func (s *Server) handleYmsgPictureDownload(w http.ResponseWriter, r *http.Request) {
