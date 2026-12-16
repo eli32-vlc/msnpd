@@ -29,6 +29,11 @@ type hub struct {
 	// federated frontends can mirror the change to their own watchers.
 	presenceBroadcastHook func(email string)
 
+	// privacyChangeHook runs when a privacy mutation flips a viewer's
+	// access, so federated frontends can push the one-time presence
+	// transition that routine broadcasts deliberately skip.
+	privacyChangeHook func(observedEmail, viewerEmail string, allowed bool)
+
 	tileObjectMu sync.RWMutex
 	tileObjects  map[string]userTileObjectCacheEntry
 
@@ -1075,6 +1080,9 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 		} else {
 			sendFLN(viewer, observedUser.Email)
 		}
+	}
+	if h.privacyChangeHook != nil {
+		h.privacyChangeHook(observedEmail, viewerEmail, allowed)
 	}
 }
 

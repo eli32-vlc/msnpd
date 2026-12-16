@@ -50,7 +50,46 @@ func New(cfg Config, store *Store) *Server {
 		ycht: newYchtState(), boundAddrs: make(map[string]string), oimChallenges: make(map[string]oimLockKeyChallenge), signupAttempts: make(map[string]signupAttempt)}
 	s.hub.presenceExtender = s.federatedYmsgPresence
 	s.hub.presenceBroadcastHook = s.pushPresenceToYmsgWatchers
+	s.hub.privacyChangeHook = s.pushPrivacyTransitionToYmsg
 	return s
+}
+
+// pushPrivacyTransitionToYmsg delivers the one-time presence transition a
+// privacy mutation causes for a Yahoo-frontend viewer: losing access signs
+// the contact off (so no stale online entry survives), regaining it
+// restores their current presence. Routine broadcasts skip denied watchers
+// entirely, so this is the only frame they ever receive.
+func (s *Server) pushPrivacyTransitionToYmsg(observedEmail, viewerEmail string, allowed bool) {
+	yahooID := yahooUsernameForEmail(observedEmail)
+	viewerID := yahooUsernameForEmail(viewerEmail)
+	if yahooID == "" || viewerID == "" {
+		return
+	}
+	status, online := s.hub.presence(observedEmail)
+	for _, watcher := range s.ymsg.lookup(viewerID) {
+		kv := newYmsgKeyValues()
+		kv.add("7", yahooID)
+		service := uint16(ymsgServiceLogOff)
+		switch {
+		case allowed && online && status == "NLN":
+			service = ymsgServiceLogOn
+			kv.add("0", viewerID)
+			kv.add("13", "1")
+			kv.add("10", "0")
+		case allowed && online:
+			service = ymsgServiceIsAway
+			kv.add("13", "1")
+			ymsgStatus := uint32(ymsgStatusBRB)
+			if status == "BSY" {
+				ymsgStatus = ymsgStatusBusy
+			}
+			kv.add("10", strconv.Itoa(int(ymsgStatus)))
+		default:
+			kv.add("10", "0")
+		}
+		kv.add("11", "0")
+		watcher.send(service, ymsgStatusBRB, watcher.sessID, kv)
+	}
 }
 
 // pushPresenceToYmsgWatchers mirrors an MSNP presence change onto the Yahoo
@@ -80,25 +119,23 @@ func (s *Server) pushPresenceToYmsgWatchers(email string) {
 		ymsgStatus = ymsgStatusBRB
 		away = true
 	}
-	// Most-available wins across frontends: when the user is also signed
-	// into the pager, their Yahoo presence outranks the Messenger status
-	// instead of being overridden by it.
-	if p, ymsgOnline := s.ymsg.presenceOf(yahooID); ymsgOnline {
-		online = true
-		away = false
-		ymsgStatus = p.status
+	// A user signed into the pager itself is owned by the native Yahoo
+	// presence machinery, which already serves their watchers with full
+	// fidelity — federated pushes would only duplicate or degrade them.
+	if _, ymsgOnline := s.ymsg.presenceOf(yahooID); ymsgOnline {
+		return
 	}
 	for _, watcherEmail := range s.ymsgWatcherEmails(email) {
 		// The observed user's privacy policy decides who may see them, the
 		// same rule broadcastPresence applies to Messenger-native watchers.
+		// Routine pushes skip denied watchers silently — anything else
+		// would leak activity timing. The stale-entry transition is
+		// covered exactly once, at the privacy change itself.
 		allowed, err := s.store.AllowsContact(email, watcherEmail)
-		if err != nil {
+		if err != nil || !allowed {
 			continue
 		}
-		// Privacy denial presents as offline, never as silence: a watcher
-		// who could see the contact before must still receive the sign-off
-		// or their roster keeps a stale online entry forever.
-		viewerOnline := online && allowed
+		viewerOnline := online
 		watcherID := yahooUsernameForEmail(watcherEmail)
 		for _, watcher := range s.ymsg.lookup(watcherID) {
 			kv := newYmsgKeyValues()
