@@ -911,6 +911,11 @@ func (h *hub) switchboardCapabilitiesForEndpoint(email, machineGUID string, view
 }
 
 func (h *hub) composedUUXPayload(observed, viewer *notificationSession) []byte {
+	if observed == nil {
+		// Federated presence carries no endpoint state: the account is
+		// online on the Yahoo frontend only, so there is no UUX to compose.
+		return nil
+	}
 	base := h.userUUXPayload(observed.user.Email)
 	if viewer.dialect < 16 {
 		return base
