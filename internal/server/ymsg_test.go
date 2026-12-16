@@ -457,6 +457,152 @@ func TestYMSGConferenceAndContactRequest(t *testing.T) {
 	t.Fatal("first session was not booted")
 }
 
+func TestYMSGChatRooms(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateUser("bob@example.com", "Bob", "hunter2"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr = srv.boundAddr("ymsg"); addr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("YMSG listener did not start")
+	}
+
+	alice := dialYMSG(t, addr)
+	ymsgLogin(t, alice, "alice", "secret")
+	bob := dialYMSG(t, addr)
+	ymsgLogin(t, bob, "bob", "hunter2")
+
+	alice.send(ymsgServiceChatLogon, 1, 0, ymsgTestKV("1", "alice", "109", "testroom"))
+	// Drain until alice's own chat-logon reply so her membership is synchronized.
+	for i := 0; i < 8; i++ {
+		if alice.readFrame(t).service == ymsgServiceChatLogon {
+			break
+		}
+	}
+
+	bob.send(ymsgServiceChatLogon, 1, 0, ymsgTestKV("1", "bob", "109", "testroom"))
+	var roster ymsgFrame
+	for i := 0; i < 8; i++ {
+		roster = bob.readFrame(t)
+		if roster.service == ymsgServiceChatLogon {
+			break
+		}
+	}
+	if roster.service != ymsgServiceChatLogon {
+		t.Fatalf("expected chat logon reply, got service %x", roster.service)
+	}
+	if len(roster.kv.getAll("104")) == 0 {
+		t.Fatalf("joining member did not learn existing roster")
+	}
+
+	// Alice should learn about the join. Frames may interleave with presence;
+	// scan a few frames for the chat one.
+	joined := false
+	for i := 0; i < 8; i++ {
+		frame := alice.readFrame(t)
+		if frame.service == ymsgServiceChatMsg && strings.Contains(frame.kv.get("117"), "bob") {
+			joined = true
+			break
+		}
+	}
+	if !joined {
+		t.Fatal("existing member not notified of join")
+	}
+
+	bob.send(ymsgServiceChatMsg, 1, 0, ymsgTestKV("1", "bob", "109", "testroom", "117", "hi room"))
+	delivered := false
+	for i := 0; i < 8; i++ {
+		frame := alice.readFrame(t)
+		if frame.service == ymsgServiceChatMsg && frame.kv.get("117") == "hi room" {
+			delivered = true
+			break
+		}
+	}
+	if !delivered {
+		t.Fatal("room message not fanned out")
+	}
+
+	bob.send(ymsgServiceChatLogoff, 1, 0, ymsgTestKV("1", "bob"))
+	left := false
+	for i := 0; i < 8; i++ {
+		frame := alice.readFrame(t)
+		if frame.service == ymsgServiceChatMsg && strings.Contains(frame.kv.get("117"), "left") {
+			left = true
+			break
+		}
+	}
+	if !left {
+		t.Fatal("departure not announced")
+	}
+}
+
+func TestYMSGVideoChatToken(t *testing.T) {
+	store := openTestStore(t)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.YMSGAddr = "127.0.0.1:0"
+	cfg.DispatchAddr = "127.0.0.1:0"
+	cfg.NotificationAddr = "127.0.0.1:0"
+	cfg.SwitchboardAddr = "127.0.0.1:0"
+	cfg.HTTPAuthAddr = "127.0.0.1:0"
+	srv := New(cfg, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = srv.Run(ctx) }()
+	var addr string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if addr = srv.boundAddr("ymsg"); addr != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if addr == "" {
+		t.Fatal("YMSG listener did not start")
+	}
+	alice := dialYMSG(t, addr)
+	ymsgLogin(t, alice, "alice", "secret")
+	alice.send(ymsgServiceVideoChat, 1, 0, ymsgTestKV("1", "alice"))
+	var frame ymsgFrame
+	for i := 0; i < 8; i++ {
+		frame = alice.readFrame(t)
+		if frame.service == ymsgServiceVideoChat {
+			break
+		}
+	}
+	if frame.service != ymsgServiceVideoChat {
+		t.Fatalf("expected videochat reply, got service %x", frame.service)
+	}
+	if frame.kv.get("61") == "" {
+		t.Fatal("videochat reply missing webcam token in key 61")
+	}
+	if frame.kv.get("1") != "alice" || frame.kv.get("5") != "alice" {
+		t.Fatalf("videochat reply keys wrong: 1=%q 5=%q", frame.kv.get("1"), frame.kv.get("5"))
+	}
+}
+
 func TestYMSGHTTPFileTransfer(t *testing.T) {
 	store := openTestStore(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {

@@ -237,6 +237,53 @@ func (h *hub) replaceNotification(ns *notificationSession) []*notificationSessio
 	return oldSessions
 }
 
+// evictMPOPOverflowVictim mirrors the endpoint-counting logic of
+// registerMPOPNotificationLimited: when the incoming session would overflow
+// the endpoint limit, it synchronously evicts one existing endpoint's
+// sessions from the hub so registration can proceed, and returns them so
+// the caller can transfer them away with XFR. Returns nil when there is no
+// overflow (nothing to evict).
+func (h *hub) evictMPOPOverflowVictim(ns *notificationSession, limit int) []*notificationSession {
+	if limit <= 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	email := NormalizeEmail(ns.user.Email)
+	endpoints := make(map[string]bool)
+	replacesExisting := false
+	for session := range h.notifications[email] {
+		if session == ns {
+			continue
+		}
+		if session.machineGUID == ns.machineGUID {
+			replacesExisting = true
+			continue
+		}
+		if session.dialect >= 16 && session.machineGUID != "" {
+			endpoints[session.machineGUID] = true
+		}
+	}
+	if replacesExisting || len(endpoints) < limit {
+		return nil
+	}
+	victims := make([]*notificationSession, 0)
+	victimGUID := ""
+	for session := range h.notifications[email] {
+		if session == ns || session.machineGUID == ns.machineGUID {
+			continue
+		}
+		if victimGUID == "" {
+			victimGUID = session.machineGUID
+		}
+		if session.machineGUID == victimGUID {
+			victims = append(victims, session)
+			delete(h.notifications[email], session)
+		}
+	}
+	return victims
+}
+
 func (h *hub) registerMPOPNotificationLimited(ns *notificationSession, limit int) ([]*notificationSession, bool) {
 	if limit <= 0 {
 		return h.registerMPOPNotification(ns), true

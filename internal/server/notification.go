@@ -654,6 +654,31 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 	return true
 }
 
+// sendMPOPTransfer reconstructs the server-initiated MSNP16+ endpoint
+// transfer: "XFR 0 NS <addr> M D <hop-cookie>". The wire format itself is
+// documented (msnp-sharp parses exactly this shape); when the official
+// server chose to send it is not, so msnpd uses it to make room for a new
+// endpoint when the MPOP endpoint limit is reached instead of dropping the
+// new sign-in. The transfer targets this same server — multi-node farms
+// are out of scope — and the hop-count cookie increments on each hop so a
+// client caught in a transfer loop eventually stops retrying.
+func (n *notificationSession) sendMPOPTransfer() {
+	if n.dialect < 16 {
+		return
+	}
+	address := n.server.publicServiceAddrWithOverride("notification", n.server.cfg.NotificationAddr, n.server.cfg.NotificationPublicAddr)
+	if _, gateway := n.conn.conn.(*gatewayConn); gateway {
+		address = n.server.publicServiceAddr("httpauth", n.server.cfg.HTTPAuthAddr)
+	}
+	count := n.xfrCount
+	if count == 0 {
+		count = 1
+	}
+	args := []string{"0", "NS", address, "M", "D", xfrCountCookie(count + 1)}
+	n.send("XFR", args...)
+	n.conn.close()
+}
+
 func (n *notificationSession) handleUSR(trid string, args []string) bool {
 	if len(args) < 2 {
 		n.send("911", trid)
@@ -831,6 +856,11 @@ func (n *notificationSession) registerAuthenticatedUser(user *User) bool {
 	n.user = user
 	n.pendingEmail = ""
 	if n.dialect >= 16 && n.machineGUID != "" && n.server.mpopEnabledForUser(user.Email) {
+		if n.server.cfg.MPOPOverflowTransfer {
+			for _, victim := range n.server.hub.evictMPOPOverflowVictim(n, n.server.cfg.MPOPEndpointLimit) {
+				victim.sendMPOPTransfer()
+			}
+		}
 		superseded, allowed := n.server.hub.registerMPOPNotificationLimited(n, n.server.cfg.MPOPEndpointLimit)
 		if !allowed {
 			n.send("OUT", "TME")

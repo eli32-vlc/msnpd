@@ -1638,6 +1638,32 @@ func TestMPOPEndpointLimitRejectsAdditionalEndpoint(t *testing.T) {
 	}
 }
 
+func TestMPOPOverflowTransferEvictsOldestEndpoint(t *testing.T) {
+	base := DefaultConfig()
+	base.MPOPEndpointLimit = 1
+	base.MPOPOverflowTransfer = true
+	cfg, store := startTestServerWithConfig(t, base)
+	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {
+		t.Fatal(err)
+	}
+	token, binarySecret := rst2TokenAndSecret(t, cfg, "alice@example.com", "secret")
+	first := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, binarySecret, "{AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA}")
+	defer first.conn.Close()
+
+	second := loginMSNPSSO(t, cfg, "MSNP16", "alice@example.com", token, binarySecret, "{BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB}")
+	defer second.conn.Close()
+
+	xfr := first.expect("XFR")
+	if len(xfr.Args) < 5 || xfr.Args[0] != "0" || xfr.Args[1] != "NS" || xfr.Args[3] != "M" || xfr.Args[4] != "D" {
+		t.Fatalf("unexpected MPOP transfer args %#v", xfr.Args)
+	}
+	count, ok := xfrCountFromCookie(xfr.Args[5])
+	if !ok || count < 2 {
+		t.Fatalf("transfer cookie did not carry an incremented hop count: %q", xfr.Args[5])
+	}
+	first.expectClosed()
+}
+
 func TestNotificationXFRNSUsesDialectSyntax(t *testing.T) {
 	cfg, store := startTestServer(t)
 	if _, err := store.CreateUser("alice@example.com", "Alice", "secret"); err != nil {

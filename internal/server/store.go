@@ -249,6 +249,7 @@ const (
 	tokenDomainPassportTB     = "http://passport.net/tb"
 	tokenDomainReplacement    = "replacementclient.msnpd.local"
 	tokenDomainYmsgCookie     = "ymsg-cookie.msnpd.local"
+	tokenDomainYmsgWebcam     = "ymsg-webcam.msnpd.local"
 	tokenDomainOAuthRefresh   = "oauth-refresh.live.com"
 	tokenDomainLiveSSL        = "service::ssl.live.com::MBI_SSL"
 	tokenDomainChatService    = "service::chatservice.live.com::MBI_SSL"

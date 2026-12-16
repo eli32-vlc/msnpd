@@ -30,8 +30,15 @@ type Config struct {
 	DatabasePath           string `yaml:"database_path"`
 	SignupEnabled          bool   `yaml:"signup_enabled"`
 	MPOPEndpointLimit      int    `yaml:"mpop_endpoint_limit"`
-	IRCAddr                string `yaml:"irc_addr,omitempty"`
-	YMSGAddr               string `yaml:"ymsg_addr,omitempty"`
+	// MPOPOverflowTransfer reconstructs the undocumented MSNP16+ endpoint
+	// transfer behavior: instead of rejecting a sign-in beyond the endpoint
+	// limit, the oldest endpoint receives a server-initiated XFR NS transfer
+	// with the M (MPOP) flag. Single-node servers transfer back to the same
+	// notification server address; the hop-count cookie is what keeps a
+	// client from looping forever.
+	MPOPOverflowTransfer bool   `yaml:"mpop_overflow_transfer"`
+	IRCAddr              string `yaml:"irc_addr,omitempty"`
+	YMSGAddr             string `yaml:"ymsg_addr,omitempty"`
 }
 
 func DefaultConfig() Config {
