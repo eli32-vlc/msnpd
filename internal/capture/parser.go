@@ -35,7 +35,7 @@ func (p *Parser) Feed(data []byte) []Frame {
 		}
 
 		payloadLength := 0
-		bareResponse := fields[0] == "VAS" && len(fields) < 6
+		bareResponse := (fields[0] == "VAS" && len(fields) < 6) || (fields[0] == "PNG" && len(fields) == 2)
 		if msnp.HasPayload(fields[0]) && len(fields) > 1 && !bareResponse {
 			last := fields[len(fields)-1]
 			n, err := strconv.Atoi(last)

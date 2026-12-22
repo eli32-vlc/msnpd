@@ -10,6 +10,11 @@ import (
 )
 
 var payloadCommands = map[string]bool{
+	"CNT": true,
+	"ATH": true,
+	"BND": true,
+	"GET": true,
+	"PNG": true,
 	"MSG": true,
 	"QRY": true,
 	"UUX": true,
@@ -65,6 +70,12 @@ func ReadMessage(r *bufio.Reader) (*Message, error) {
 	msg := &Message{Command: fields[0], Args: append([]string(nil), fields[1:]...)}
 	expectPayload := payloadCommands[msg.Command]
 	switch msg.Command {
+	case "CNT", "ATH", "BND", "GET":
+		expectPayload = len(msg.Args) > 0 && numericArgument(msg.Args[len(msg.Args)-1])
+	case "PNG":
+		expectPayload = len(msg.Args) >= 3 && numericArgument(msg.Args[len(msg.Args)-1])
+	case "241":
+		expectPayload = len(msg.Args) >= 3 && numericArgument(msg.Args[len(msg.Args)-1])
 	case "GCF":
 		expectPayload = len(fields) > 3 || (len(fields) == 3 && numericArgument(fields[2]))
 	case "QRY":
@@ -171,6 +182,9 @@ func write(w *bufio.Writer, command string, args []string, payload []byte) error
 }
 
 func Encode(s string) string {
+	if strings.HasPrefix(s, "<msnobj") {
+		return EncodeMSNObject(s)
+	}
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -181,6 +195,31 @@ func Encode(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func EncodeMSNObject(s string) string {
+	const unsafe = " \"#%&+,/:;<=>?@[\\]^`{|}"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c >= 126 || strings.IndexByte(unsafe, c) >= 0 {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func DecodeMSNObject(s string) string {
+	if strings.Contains(s, "<") || !strings.Contains(s, "%") {
+		return s
+	}
+	decoded, err := Decode(s)
+	if err != nil {
+		return s
+	}
+	return decoded
 }
 
 func Decode(s string) (string, error) {

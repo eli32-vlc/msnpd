@@ -43,12 +43,12 @@ func soapEnvelope(soap12 bool, body string) string {
 	return `<?xml version="1.0" encoding="utf-8"?><soap:Envelope xmlns:soap="` + soapEnvelopeNamespace(soap12) + `" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soap:Body>` + body + `</soap:Body></soap:Envelope>`
 }
 
-func (s *Server) authenticateSOAPTicket(body []byte, domain string) (*User, soapRequestInfo, error) {
+func (s *Server) authenticateSOAPTicket(body []byte, domains ...string) (*User, soapRequestInfo, error) {
 	info, err := parseSOAPRequest(body)
 	if err != nil {
 		return nil, info, err
 	}
-	user, err := s.store.AuthenticateTokenIdentity(passportTicket(info.ticketToken), domain)
+	user, err := s.store.AuthenticateTokenIdentity(passportTicket(info.ticketToken), domains...)
 	if err != nil {
 		return nil, info, err
 	}
@@ -197,7 +197,7 @@ func (s *Server) handleDirectoryService(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	soap12 := requestUsesSOAP12(r)
-	user, info, err := s.authenticateSOAPTicket(body, tokenDomainDirectory)
+	user, info, err := s.authenticateSOAPTicket(body, tokenDomainDirectory, tokenDomainMessengerClear)
 	if err != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"compress/gzip"
+	"compress/zlib"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -16,7 +18,7 @@ import (
 )
 
 const (
-	gatewaySessionTimeout = 60 * time.Second
+	gatewaySessionTimeout = 120 * time.Second
 	gatewayMaxRequestBody = 128 * 1024
 	gatewayMaxInputBytes  = 4*1024*1024 + 64*1024
 	gatewayMaxOutputBytes = 4*1024*1024 + 64*1024
@@ -53,6 +55,7 @@ type gatewayCredentials struct {
 	mode         string
 	sslAuthToken string
 	mspAuth      string
+	wlssc        string
 	rpstAuth     string
 }
 
@@ -71,6 +74,9 @@ type gatewayConn struct {
 	authMu        sync.Mutex
 	authenticated bool
 	evicted       bool
+
+	remoteMu sync.RWMutex
+	remote   *net.TCPAddr
 }
 
 func (c *gatewayConn) markAuthenticated() bool {
@@ -265,8 +271,39 @@ func (c *gatewayConn) credentials() gatewayCredentials {
 	return c.creds
 }
 
-func (c *gatewayConn) LocalAddr() net.Addr              { return gatewayAddr("gateway") }
-func (c *gatewayConn) RemoteAddr() net.Addr             { return gatewayAddr("http") }
+func parseTCPRemoteAddr(value string) *net.TCPAddr {
+	host, portText, err := net.SplitHostPort(value)
+	if err != nil {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	port, err := strconv.Atoi(portText)
+	if ip == nil || err != nil || port < 0 || port > 65535 {
+		return nil
+	}
+	return &net.TCPAddr{IP: ip, Port: port}
+}
+
+func (c *gatewayConn) setRemoteAddr(value string) {
+	remote := parseTCPRemoteAddr(value)
+	if remote == nil {
+		return
+	}
+	c.remoteMu.Lock()
+	c.remote = remote
+	c.remoteMu.Unlock()
+}
+
+func (c *gatewayConn) LocalAddr() net.Addr { return gatewayAddr("gateway") }
+func (c *gatewayConn) RemoteAddr() net.Addr {
+	c.remoteMu.RLock()
+	defer c.remoteMu.RUnlock()
+	if c.remote != nil {
+		remote := *c.remote
+		return &remote
+	}
+	return gatewayAddr("http")
+}
 func (c *gatewayConn) SetDeadline(time.Time) error      { return nil }
 func (c *gatewayConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *gatewayConn) SetWriteDeadline(time.Time) error { return nil }
@@ -399,6 +436,9 @@ func gatewayRequestCredentials(r *http.Request) gatewayCredentials {
 	if cookie, err := r.Cookie("MSPAuth"); err == nil {
 		creds.mspAuth = passportTicket(unescapeCookieValue(cookie.Value))
 	}
+	if cookie, err := r.Cookie("WLSSC"); err == nil {
+		creds.wlssc = passportTicket(unescapeCookieValue(cookie.Value))
+	}
 	if cookie, err := r.Cookie("RPSTAuth"); err == nil {
 		creds.rpstAuth = passportTicket(unescapeCookieValue(cookie.Value))
 	}
@@ -420,6 +460,9 @@ func (c gatewayCredentials) token() string {
 		if c.mspAuth != "" {
 			return c.mspAuth
 		}
+		if c.wlssc != "" {
+			return c.wlssc
+		}
 		return c.rpstAuth
 	}
 	if c.sslAuthToken != "" {
@@ -428,7 +471,56 @@ func (c gatewayCredentials) token() string {
 	if c.mspAuth != "" {
 		return c.mspAuth
 	}
+	if c.wlssc != "" {
+		return c.wlssc
+	}
 	return c.rpstAuth
+}
+
+func gatewayQueryValue(query url.Values, keys ...string) string {
+	for _, key := range keys {
+		if value := query.Get(key); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func decodeGatewayBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	reader := http.MaxBytesReader(w, r.Body, gatewayMaxRequestBody)
+	switch encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); encoding {
+	case "", "identity":
+		return io.ReadAll(reader)
+	case "gzip":
+		gz, err := gzip.NewReader(reader)
+		if err != nil {
+			return nil, err
+		}
+		defer gz.Close()
+		return readGatewayDecompressed(gz)
+	case "deflate":
+		zr, err := zlib.NewReader(reader)
+		if err != nil {
+			return nil, err
+		}
+		defer zr.Close()
+		return readGatewayDecompressed(zr)
+	default:
+		return nil, errors.New("unsupported content encoding")
+	}
+}
+
+// readGatewayDecompressed reads one byte past the cap so an oversized
+// payload is rejected outright instead of silently truncated mid-frame.
+func readGatewayDecompressed(reader io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(reader, gatewayMaxRequestBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > gatewayMaxRequestBody {
+		return nil, errors.New("gateway request body too large")
+	}
+	return data, nil
 }
 
 func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
@@ -460,6 +552,7 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		conn := newGatewayConn()
+		conn.setRemoteAddr(r.RemoteAddr)
 		for attempts := 0; attempts < 10; attempts++ {
 			base := strconv.FormatUint(gatewayRandomNumber()%900000000000000000+100000000000000000, 10)
 			candidate := &gatewaySession{id: base, serverType: serverType, conn: conn, lastActivity: time.Now()}
@@ -485,12 +578,13 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, gatewayMaxRequestBody))
+	body, err := decodeGatewayBody(w, r)
 	if err != nil {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	session.conn.setCredentials(gatewayRequestCredentials(r))
+	session.conn.setRemoteAddr(r.RemoteAddr)
 	session.touch()
 	if action != "poll" {
 		if err := session.conn.feed(body); err != nil {
@@ -501,9 +595,9 @@ func (s *Server) handleGateway(w http.ResponseWriter, r *http.Request) {
 	wait := 250 * time.Millisecond
 	if action == "poll" {
 		wait = 0
-		if lifespan, err := strconv.Atoi(query.Get("Lifespan")); err == nil && lifespan > 0 {
-			if lifespan > 30 {
-				lifespan = 30
+		if lifespan, err := strconv.Atoi(gatewayQueryValue(query, "LifeSpan", "Lifespan")); err == nil && lifespan > 0 {
+			if lifespan > 90 {
+				lifespan = 90
 			}
 			wait = time.Duration(lifespan) * time.Second
 		}

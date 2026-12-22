@@ -283,6 +283,41 @@ func (s *Server) removeContactResource(user *User, targetEmail string, breakConn
 	return nil
 }
 
+func (s *Server) handleABDelete(user *User, info soapRequestInfo) (string, error) {
+	if !validSOAPABID(info) {
+		return "", errors.New("invalid address book")
+	}
+	deletion, err := s.store.DeleteAddressBook(user.Email)
+	if err != nil {
+		return "", err
+	}
+	for _, session := range s.hub.notificationSessions(user.Email) {
+		for _, contact := range deletion.Contacts {
+			sendFLN(session, contact.Email)
+		}
+	}
+	for _, contact := range deletion.Contacts {
+		if contact.ForwardRemoved {
+			s.notifyReverseMembership(contact.Email, user, contact.ReverseRevision, false, false)
+		}
+		if contact.AllowRemoved || contact.BlockRemoved {
+			wasAllowed := user.BLP != "BL"
+			if contact.AllowRemoved {
+				wasAllowed = true
+			}
+			if contact.BlockRemoved {
+				wasAllowed = false
+			}
+			allowed, err := s.store.AllowsContact(user.Email, contact.Email)
+			if err == nil && allowed != wasAllowed {
+				s.hub.notifyPrivacyPresence(user.Email, contact.Email, allowed)
+			}
+		}
+	}
+	s.notifyAddressBookChanged(user.Email)
+	return renderSOAPActionResponse(s.cfg.PublicHost, "ABDelete", ""), nil
+}
+
 func (s *Server) handleDeleteContact(user *User, info soapRequestInfo) (string, error) {
 	email, err := s.contactEmailForUUID(user, xmlText(xmlFind(info.actionXML, "contactId")), false)
 	if err != nil {
@@ -1234,6 +1269,9 @@ func (s *Server) handleDynamicItemMutation(user *User, info soapRequestInfo, add
 		}
 		if len(changes) > 128 || len(notifications) > 32*1024 {
 			return "", errors.New("dynamic item is too large")
+		}
+		if err := s.store.EnsurePassportDynamicItem(user.Email); err != nil {
+			return "", err
 		}
 		exists, err := s.store.DynamicItemExists(user.Email, itemType, passportName)
 		if err != nil {

@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 )
 
@@ -14,6 +13,7 @@ type switchboardSession struct {
 	machineGUID string
 	joinOrder   uint64
 	bridge      bool
+	bridgeKind  string
 	joining     bool
 }
 
@@ -49,12 +49,24 @@ func (s *switchboardSession) send(command string, args ...string) {
 func (s *switchboardSession) sendPayload(command string, args []string, payload []byte) error {
 	if s.bridge {
 		if command == "MSG" && len(args) > 0 {
+			if s.bridgeKind == "ymsg" {
+				// Frontend migration: the recipient may have moved to a
+				// Messenger client since the bridge was created. Follow
+				// their current frontend rather than stranding the reply
+				// on a dead pager connection.
+				if s.server.ymsgOnlineEmail(s.user.Email) {
+					return s.server.deliverLegacyMessageToYmsg(s.user.Email, args[0], args[1], payload)
+				}
+			}
 			if s.chat != nil && s.chat.multipartyGroupID() != "" {
 				return s.server.deliverLegacyMessageToMSNP21Multiparty(s.chat.multipartyGroupID(), s.user.Email, args[0], payload)
 			}
 			return s.server.deliverLegacyMessageToMSNP21(s.user.Email, args[0], payload)
 		}
 		return nil
+	}
+	if command == "MSG" || command == "SDG" {
+		s.server.countMessageSent()
 	}
 	if err := s.conn.sendPayload(command, args, payload); err != nil {
 		s.conn.close()
@@ -78,12 +90,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		token := args[2]
-		sessionID, ok := tokenSessionID(token)
-		if !ok {
-			s.send("911", trid)
-			return false
-		}
-		chat, err := s.server.hub.consumeToken(token, email, sessionID)
+		chat, err := s.server.hub.consumeToken(token, email)
 		if err != nil {
 			s.send("911", trid)
 			return false
@@ -120,8 +127,8 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 			return false
 		}
 		token := args[2]
-		sessionID, err := strconv.ParseUint(args[3], 10, 64)
-		if err != nil {
+		sessionID := args[3]
+		if sessionID == "" || len(sessionID) > 64 {
 			return false
 		}
 		chat, err := s.server.hub.consumeToken(token, email, sessionID)
@@ -205,6 +212,7 @@ func (s *switchboardSession) handleMessage(command string, args []string, payloa
 		if s.chat == nil || s.user == nil || len(args) < 2 {
 			return false
 		}
+		s.server.countMessageReceived()
 		s.handleMsg(trid, strings.ToUpper(args[1]), payload)
 		return true
 
@@ -263,15 +271,6 @@ func expandSwitchboardRoster(roster []*switchboardSession, viewerDialect int) []
 	return out
 }
 
-func tokenSessionID(token string) (uint64, bool) {
-	prefix, _, ok := strings.Cut(token, ".")
-	if !ok {
-		return 0, false
-	}
-	id, err := strconv.ParseUint(prefix, 10, 64)
-	return id, err == nil
-}
-
 func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	if !ValidEmail(inviteeEmail) {
 		s.send("208", trid)
@@ -295,7 +294,9 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 			}
 		}
 	}
-	if _, online := s.server.hub.presence(invitee.Email); !online {
+	_, msnpOnline := s.server.hub.presence(invitee.Email)
+	ymsgOnline := s.server.ymsgOnlineEmail(invitee.Email)
+	if !msnpOnline && !ymsgOnline {
 		s.send("217", trid)
 		return
 	}
@@ -320,7 +321,10 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		}
 		recipients = append(recipients, ns)
 	}
-	if len(recipients) == 0 && !hasMSNP21Endpoint {
+	// Federation: a Yahoo-frontend invitee joins as a phantom participant —
+	// the pager has no invitation ceremony, messages simply arrive.
+	hasYmsgEndpoint := ymsgOnline && len(recipients) == 0 && !hasMSNP21Endpoint
+	if len(recipients) == 0 && !hasMSNP21Endpoint && !hasYmsgEndpoint {
 		s.send("217", trid)
 		return
 	}
@@ -349,6 +353,9 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	} else if hasMSNP21Endpoint {
 		s.chat.joinBridge(s.server, invitee)
 	}
+	if hasYmsgEndpoint {
+		s.chat.joinBridgeKind(s.server, invitee, "ymsg")
+	}
 	if multipartyInvite && hasMSNP21Endpoint {
 		recipients = nil
 	}
@@ -362,19 +369,20 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 		tokens = append(tokens, token)
 	}
 	for i, ns := range recipients {
+		s.server.hub.bindInviteRecipient(tokens[i], ns)
 		rngArgs := []string{
-			fmt.Sprint(s.chat.id), s.server.publicServiceAddr("switchboard", s.server.cfg.SwitchboardAddr),
+			s.chat.wireID, s.server.publicServiceAddrWithOverride("switchboard", s.server.cfg.SwitchboardAddr, s.server.cfg.SwitchboardPublicAddr),
 			"CKI", tokens[i], s.user.Email, s.user.DisplayName,
 		}
 		if ns.dialect >= 13 {
-			rngArgs = append(rngArgs, "U", "messenger.msn.com")
+			rngArgs = append(rngArgs, "U", "messenger.hotmail.com")
 		}
 		if ns.dialect >= 14 {
 			rngArgs = append(rngArgs, "1")
 		}
 		ns.send("RNG", rngArgs...)
 	}
-	s.send("CAL", trid, "RINGING", fmt.Sprint(s.chat.id))
+	s.send("CAL", trid, "RINGING", s.chat.wireID)
 	if selfInvite {
 		dialect := s.server.hub.notificationDialectForEndpoint(s.user.Email, s.machineGUID)
 		if dialect >= 16 {
@@ -384,7 +392,24 @@ func (s *switchboardSession) handleCal(trid, inviteeEmail string) {
 	}
 }
 
+func validDataMessagePayload(payload []byte) bool {
+	headers, _, ok := parseLegacyMIME(payload)
+	if !ok || strings.TrimSpace(headers["mime-version"]) != "1.0" {
+		return false
+	}
+	switch legacyContentType(headers) {
+	case "application/x-msnmsgrp2p", "application/octet-stream":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *switchboardSession) handleMsg(trid, ackType string, payload []byte) {
+	if ackType == "D" && !validDataMessagePayload(payload) {
+		s.send("282", trid)
+		return
+	}
 	recipients := s.chat.roster(s)
 	delivered := 0
 	for _, recipient := range recipients {

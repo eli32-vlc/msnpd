@@ -118,16 +118,16 @@ func (s *Server) renderMsgrConfig(r *http.Request, modern bool) string {
 	}
 	out.WriteString(`</Simple><TabConfig><msntabsettings><oemtotallimit>0</oemtotallimit><oemdisplaylimit>0</oemdisplaylimit></msntabsettings><msntabdata></msntabdata></TabConfig><AbchCfg><abchconfig><url>` + xmlEscape(baseURL) + `/abservice/abservice.asmx</url></abchconfig></AbchCfg>`)
 	if !modern {
-		out.WriteString(`<AdMainConfig><AdDownloadTimeInMinutes>120</AdDownloadTimeInMinutes><AdMainCfg>` + xmlEscape(baseURL) + `/</AdMainCfg></AdMainConfig><AdPhoneConfig>` + xmlEscape(baseURL) + `/</AdPhoneConfig>`)
+		out.WriteString(`<AdMainConfig><AdDownloadTimeInMinutes>120</AdDownloadTimeInMinutes><AdMainCfg>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdMainCfg></AdMainConfig><AdPhoneConfig>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdPhoneConfig>`)
 	}
 	if modern {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRotation>0</TextAdRotation><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><TextAdRefresh>1</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	} else {
-		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/</AdBanner20URL><TextAdRefresh>0</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/</TextAdServer></AdMainConfig><AppDirConfig>`)
+		out.WriteString(`<LocalizedConfig Market="en-US"><AdMainConfig><AdBanner20URL>` + xmlEscape(baseURL) + `/etc/text-ad-service</AdBanner20URL><TextAdRefresh>1</TextAdRefresh><TextAdServer>` + xmlEscape(baseURL) + `/etc/text-ad-service</TextAdServer></AdMainConfig><AppDirConfig>`)
 	}
 	out.WriteString(`<AppDirPageURL>` + xmlEscape(baseURL) + `/</AppDirPageURL><AppDirSeviceURL>` + xmlEscape(baseURL) + `/</AppDirSeviceURL><AppDirVersionURL>` + xmlEscape(baseURL) + `/</AppDirVersionURL></AppDirConfig>`)
 	out.WriteString(msgrConfigSearch())
-	out.WriteString(`<MsnTodayConfig><MsnTodaySiteID>6528</MsnTodaySiteID><MsnTodayURL>` + xmlEscape(baseURL) + `/</MsnTodayURL><Flags>2</Flags></MsnTodayConfig><OneCare Enabled="0"/><PE Tracking=""/><PremiumAV Visibility="0"/><PSTNOut Hidden="1"/><ReportAbuse><ReportAbuseSID>0</ReportAbuseSID><ReportAbuseURL>` + xmlEscape(baseURL) + `/</ReportAbuseURL></ReportAbuse><SDrive Enabled="false"/><TermsOfUse><TermsOfUseSID>956</TermsOfUseSID><TermsOfUseURL>` + xmlEscape(baseURL) + `/</TermsOfUseURL></TermsOfUse><VoiceClip Hidden="1"/><VoiceVideo><DisableSipProxyInviteTest>1</DisableSipProxyInviteTest><DisableSipProxyCapability>1</DisableSipProxyCapability><DisableSipProxyInvite>1</DisableSipProxyInvite><DisableSipProxyCapability2>1</DisableSipProxyCapability2><DisableSipProxyInvite2>1</DisableSipProxyInvite2></VoiceVideo></LocalizedConfig></MsgrConfig>`)
+	out.WriteString(`<MsnTodayConfig><MsnTodaySiteID>6528</MsnTodaySiteID><MsnTodayURL>` + xmlEscape(baseURL) + `/</MsnTodayURL><Flags>2</Flags></MsnTodayConfig><OneCare Enabled="0"/><PE Tracking=""/><PremiumAV Visibility="0"/><PSTNOut Hidden="1"/><ReportAbuse><ReportAbuseSID>0</ReportAbuseSID><ReportAbuseURL>` + xmlEscape(baseURL) + `/</ReportAbuseURL></ReportAbuse><SDrive Enabled="false"/><TermsOfUse><TermsOfUseSID>956</TermsOfUseSID><TermsOfUseURL>` + xmlEscape(baseURL) + `/</TermsOfUseURL></TermsOfUse><VoiceClip Hidden="0"/><VoiceVideo><DisableSipProxyInviteTest>0</DisableSipProxyInviteTest><DisableSipProxyCapability>1</DisableSipProxyCapability><DisableSipProxyInvite>1</DisableSipProxyInvite><DisableSipProxyCapability2>0</DisableSipProxyCapability2><DisableSipProxyInvite2>1</DisableSipProxyInvite2></VoiceVideo></LocalizedConfig></MsgrConfig>`)
 	return out.String()
 }
 
@@ -207,4 +207,81 @@ func (s *Server) handleMsgrConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, _ = w.Write([]byte(s.renderMsgrConfig(r, modern)))
+}
+
+func plistXMLString(key, value string) string {
+	return `<key>` + xmlEscape(key) + `</key><string>` + xmlEscape(value) + `</string>`
+}
+
+func (s *Server) renderPSAConfig(r *http.Request) string {
+	baseURL := s.msgrConfigBaseURL(r)
+	var out strings.Builder
+	out.WriteString(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>`)
+	for _, item := range [][2]string{
+		{"AbchApplicationId", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"AbchFindContactsFullSyncFirstPageSize", "50"},
+		{"AbchFindContactsPageSize", "200"},
+		{"AbchServiceDomain", "contacts.msn.com"},
+		{"AbchServiceUrl", "https://contacts.msn.com/abservice/abservice.asmx"},
+		{"ApplicationGuid", "AD79C686-A93B-441F-A701-F67F1EEFB16C"},
+		{"CDPApplicationGuid", "9B0DD013-3C2F-4d69-A4E4-0757FE33B0C7"},
+		{"CDPProfileServiceUrl", "https://directory.services.live.com/profile/profile.asmx"},
+		{"CDPServiceDomain", "directory.services.live.com"},
+		{"DefaultAuthPolicy", "MBI"},
+		{"DefaultServiceDomain", "live.com"},
+		{"LiveFileStoreDomain", "livefilestore.com"},
+		{"MailServiceDomain", "mail.live.com"},
+		{"MessengerApplicationId", "PROD0121MRI8R?C_"},
+		{"MessengerApplicationKey", "R48!JWGWT$G4J74_"},
+		{"MessengerHttpGatewayAddress", "gateway.messenger.hotmail.com"},
+		{"MSNPDomain", "messengerclear.live.com"},
+		{"MSNPPolicy", "MBI_KEY_OLD"},
+		{"MsnDomain", "msn.com"},
+		{"PsaCatalogUrlFormat", baseURL + "/~Live.ConfigServer.PSA/~/~/~/~/~op-GetConfig/~ts-%@/~m-%@/config.xml"},
+		{"SharingApplicationId", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"SharingServiceUrl", "https://contacts.msn.com/abservice/SharingService.asmx"},
+		{"StorageServiceDomain", "storage.msn.com"},
+		{"StorageServiceUrl", "https://storage.msn.com/storageservice/SchematizedStore.asmx"},
+		{"StsServiceMetadataUrl", "https://nexus.passport.com/federationmetadata/2006-12/FederationMetaData.xml"},
+		{"SupApplicationID", "FD9D0BB5-D4B9-4833-8EE7-344690C9BF5F"},
+		{"SupServiceAuthPolicy", "MBI"},
+		{"SupServiceTag", "sup.live.com"},
+		{"SupServiceUrl", "https://sup.live.com/whatsnew/whatsnewservice.asmx"},
+	} {
+		out.WriteString(plistXMLString(item[0], item[1]))
+	}
+	out.WriteString(`<key>WarmUpBackendServiceTags</key><array>`)
+	for _, tag := range []string{
+		"MsnDomain,DefaultAuthPolicy",
+		"LiveFileStoreDomain,DefaultAuthPolicy",
+		"DefaultServiceDomain,DefaultAuthPolicy",
+		"SupServiceTag,SupServiceAuthPolicy",
+		"MailServiceDomain,DefaultAuthPolicy",
+		"StorageServiceDomain,DefaultAuthPolicy",
+		"CDPServiceDomain,DefaultAuthPolicy",
+		"AbchServiceDomain,DefaultAuthPolicy",
+		"MSNPDomain,DefaultAuthPolicy",
+		"MSNPDomain,MSNPPolicy",
+	} {
+		out.WriteString(`<string>` + xmlEscape(tag) + `</string>`)
+	}
+	out.WriteString(`</array></dict></plist>`)
+	return out.String()
+}
+
+func (s *Server) handleLiveConfigServer(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+	if strings.HasPrefix(r.URL.Path, "/~Live.ConfigServer.PSA/") && strings.Contains(r.URL.Path, "~op-GetConfig") {
+		_, _ = w.Write([]byte(s.renderPSAConfig(r)))
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/~Live.ConfigServer/") && strings.Contains(r.URL.Path, "~op-GetClientConfig") {
+		_, _ = w.Write([]byte(s.renderMsgrConfig(r, true)))
+		return
+	}
+	http.NotFound(w, r)
 }

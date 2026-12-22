@@ -3,9 +3,12 @@ package server
 import (
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,24 +29,31 @@ var validStatuses = map[string]bool{
 }
 
 type notificationSession struct {
-	server              *Server
-	conn                *wireConn
-	dialect             int
-	user                *User
-	pendingEmail        string
-	registered          bool
-	challenge           string
-	rpsChallenge        string
-	authToken           string
-	machineGUID         string
-	circleAuthenticated bool
-	notificationOrder   uint64
-	chatEnabled         atomic.Bool
+	server               *Server
+	conn                 *wireConn
+	dialect              int
+	user                 *User
+	pendingEmail         string
+	registered           bool
+	challenge            string
+	rpsChallenge         string
+	authToken            string
+	machineGUID          string
+	circleAuthenticated  bool
+	notificationOrder    uint64
+	msnp24Version        int
+	msnp24Registration   string
+	msnp24Context        string
+	msnp24Hotmail        bool
+	msnp24ThreadsEnabled bool
+	xfrCount             int
+	chatEnabled          atomic.Bool
 
 	statusMu               sync.RWMutex
 	status                 string
 	capabilities           string
 	msnobj                 string
+	msnobjSet              bool
 	endpointCapabilities   string
 	endpointPECapabilities string
 	endpointPEVersion      string
@@ -58,18 +68,45 @@ type notificationSession struct {
 	endpointClientTypeSet  bool
 	endpointState          string
 	endpointStateSet       bool
+	serviceSubscriptions   map[string]int
+}
+
+func (n *notificationSession) updateServiceSubscription(email string, bits int, add bool) {
+	n.statusMu.Lock()
+	defer n.statusMu.Unlock()
+	if n.serviceSubscriptions == nil {
+		n.serviceSubscriptions = make(map[string]int)
+	}
+	email = NormalizeEmail(email)
+	if add {
+		n.serviceSubscriptions[email] |= bits
+	} else {
+		n.serviceSubscriptions[email] &^= bits
+	}
+	if n.serviceSubscriptions[email] == 0 {
+		delete(n.serviceSubscriptions, email)
+	}
+}
+
+func (n *notificationSession) serviceSubscribed(email string) bool {
+	n.statusMu.RLock()
+	defer n.statusMu.RUnlock()
+	return n.serviceSubscriptions[NormalizeEmail(email)]&mlForward != 0
 }
 
 func (n *notificationSession) setStatus(status string) {
 	n.setPresence(status, "0", "")
 }
 
-func (n *notificationSession) setPresence(status, capabilities, msnobj string) {
+func (n *notificationSession) setPresence(status, capabilities, msnobj string, objectSet ...bool) {
 	n.statusMu.Lock()
 	n.status = status
 	n.capabilities = capabilities
 	n.endpointCapabilities = capabilities
 	n.msnobj = msnobj
+	if len(objectSet) != 0 {
+		n.msnobjSet = objectSet[0]
+	}
 	n.statusMu.Unlock()
 }
 
@@ -83,6 +120,12 @@ func (n *notificationSession) presenceDetails() (status, capabilities, msnobj st
 	n.statusMu.RLock()
 	defer n.statusMu.RUnlock()
 	return n.status, n.capabilities, n.msnobj
+}
+
+func (n *notificationSession) presenceObjectSet() bool {
+	n.statusMu.RLock()
+	defer n.statusMu.RUnlock()
+	return n.msnobjSet
 }
 
 func (s *Server) serveNotification(c *wireConn) {
@@ -113,6 +156,9 @@ func (n *notificationSession) send(command string, args ...string) {
 }
 
 func (n *notificationSession) sendPayload(command string, args []string, payload []byte) error {
+	if command == "MSG" || command == "SDG" || command == "UUM" {
+		n.server.countMessageSent()
+	}
 	if err := n.conn.sendPayload(command, args, payload); err != nil {
 		n.conn.close()
 		return err
@@ -122,6 +168,12 @@ func (n *notificationSession) sendPayload(command string, args []string, payload
 
 func (n *notificationSession) handleMessage(command string, args []string, payload []byte) bool {
 	if command == "PNG" {
+		if n.dialect == 24 {
+			if len(args) != 2 || args[1] != "CON" {
+				return false
+			}
+			return n.sendPayload("PNG", []string{args[0], "CON"}, msnp24Payload(nil, "")) == nil
+		}
 		if n.dialect >= 9 {
 			n.send("QNG", "60")
 		} else {
@@ -135,6 +187,13 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 	trid := args[0]
 
 	switch command {
+	case "CNT":
+		return n.handleCNT(trid, args[1:], payload)
+	case "ATH":
+		return n.handleATH(trid, args[1:], payload)
+	case "BND":
+		return n.handleBND(trid, args[1:], payload)
+
 	case "VER":
 		n.dialect = negotiateDialect(args[1:])
 		if n.dialect == 0 {
@@ -150,7 +209,8 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		n.send("INF", trid, "MD5")
 
 	case "CVR", "CVQ":
-		latest, minimum, downloadURL, infoURL := clientVersionInfo(n.dialect)
+		n.xfrCount = xfrCountFromCVRArgs(args[1:])
+		latest, minimum, downloadURL, infoURL := clientVersionInfoForCVR(n.dialect, args)
 		n.send(command, trid, latest, latest, minimum, downloadURL, infoURL)
 
 	case "USR":
@@ -410,7 +470,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			_, _, msnobj = n.presenceDetails()
 		}
 		first := n.currentStatus() == ""
-		n.setPresence(status, capabilities, msnobj)
+		n.setPresence(status, capabilities, msnobj, hasMSNObj)
 		response := []string{trid, status}
 		if n.dialect >= 8 {
 			response = append(response, capabilities)
@@ -422,7 +482,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if first {
 			n.server.hub.sendInitialPresence(n, trid)
 			n.sendInitialOIMMetadata()
-			if n.dialect >= 6 {
+			if n.dialect >= 6 && n.dialect < 11 {
 				n.sendChallenge()
 			}
 		}
@@ -485,12 +545,24 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		return n.handleUUM(trid, args[1], args[2], args[3], payload)
 
 	case "PUT":
+		if n.dialect == 24 {
+			return n.handleMSNP24PUT(trid, args[1:], payload)
+		}
 		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
 		n.handlePUT(trid, payload)
 
+	case "GET":
+		if n.dialect != 24 {
+			return false
+		}
+		return n.handleMSNP24GET(trid, args[1:], payload)
+
 	case "SDG":
+		if n.dialect == 24 {
+			return n.handleMSNP24SDG(trid, args[1:], payload)
+		}
 		if n.user == nil || n.dialect < 18 || len(payload) == 0 {
 			return false
 		}
@@ -500,13 +572,61 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 		if n.user == nil || len(payload) == 0 {
 			return false
 		}
+		if n.dialect == 24 {
+			if len(args) != 2 || args[1] != `MSGR\THREAD` {
+				return false
+			}
+			headers, body := msnp24SplitPayload(payload)
+			if !n.validMSNP24Registration(headers) {
+				return false
+			}
+			root, err := parseXMLTree(body)
+			if err != nil || root == nil {
+				return false
+			}
+			return n.handleMSNP24ThreadDEL(trid, root)
+		}
 		n.handleDEL(trid, payload)
+
+	case "FSL":
+		if n.user == nil || n.dialect < 21 || len(args) < 3 {
+			return false
+		}
+		n.send("FSL", trid)
 
 	case "RFS":
 		return false
 
 	case "XFR":
-		if n.user == nil || len(args) < 2 || strings.ToUpper(args[1]) != "SB" {
+		if n.user == nil || len(args) < 2 {
+			return false
+		}
+		serverType := strings.ToUpper(args[1])
+		if serverType == "NS" {
+			address := n.server.publicServiceAddrWithOverride("notification", n.server.cfg.NotificationAddr, n.server.cfg.NotificationPublicAddr)
+			transferType := "U"
+			if _, gateway := n.conn.conn.(*gatewayConn); gateway {
+				address = n.server.publicServiceAddr("httpauth", n.server.cfg.HTTPAuthAddr)
+				transferType = "G"
+			}
+			xfrArgs := []string{trid, "NS", address}
+			if n.dialect >= 21 {
+				count := n.xfrCount
+				if count == 0 {
+					count = 1
+				}
+				xfrArgs = append(xfrArgs, transferType, "D", xfrCountCookie(count+1))
+			} else if n.dialect >= 13 {
+				xfrArgs = append(xfrArgs, transferType, "D")
+			} else if n.dialect >= 7 {
+				xfrArgs = append(xfrArgs, "0", n.server.publicServiceAddrWithOverride("dispatch", n.server.cfg.DispatchAddr, n.server.cfg.DispatchPublicAddr))
+			} else if n.dialect >= 3 {
+				xfrArgs = append(xfrArgs, "0")
+			}
+			n.send("XFR", xfrArgs...)
+			return false
+		}
+		if serverType != "SB" {
 			return false
 		}
 		status := n.currentStatus()
@@ -519,7 +639,7 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 			n.send("500", trid)
 			return true
 		}
-		xfrArgs := []string{trid, "SB", n.server.publicServiceAddr("switchboard", n.server.cfg.SwitchboardAddr), "CKI", token}
+		xfrArgs := []string{trid, "SB", n.server.publicServiceAddrWithOverride("switchboard", n.server.cfg.SwitchboardAddr, n.server.cfg.SwitchboardPublicAddr), "CKI", token}
 		if n.dialect >= 13 {
 			xfrArgs = append(xfrArgs, "U", "messenger.msn.com")
 		}
@@ -534,13 +654,38 @@ func (n *notificationSession) handleMessage(command string, args []string, paylo
 	return true
 }
 
+// sendMPOPTransfer reconstructs the server-initiated MSNP16+ endpoint
+// transfer: "XFR 0 NS <addr> M D <hop-cookie>". The wire format itself is
+// documented (msnp-sharp parses exactly this shape); when the official
+// server chose to send it is not, so msnpd uses it to make room for a new
+// endpoint when the MPOP endpoint limit is reached instead of dropping the
+// new sign-in. The transfer targets this same server — multi-node farms
+// are out of scope — and the hop-count cookie increments on each hop so a
+// client caught in a transfer loop eventually stops retrying.
+func (n *notificationSession) sendMPOPTransfer() {
+	if n.dialect < 16 {
+		return
+	}
+	address := n.server.publicServiceAddrWithOverride("notification", n.server.cfg.NotificationAddr, n.server.cfg.NotificationPublicAddr)
+	if _, gateway := n.conn.conn.(*gatewayConn); gateway {
+		address = n.server.publicServiceAddr("httpauth", n.server.cfg.HTTPAuthAddr)
+	}
+	count := n.xfrCount
+	if count == 0 {
+		count = 1
+	}
+	args := []string{"0", "NS", address, "M", "D", xfrCountCookie(count + 1)}
+	n.send("XFR", args...)
+	n.conn.close()
+}
+
 func (n *notificationSession) handleUSR(trid string, args []string) bool {
 	if len(args) < 2 {
 		n.send("911", trid)
 		return false
 	}
 	authType := strings.ToUpper(args[0])
-	validAuthType := (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18) || (authType == "WEB" && n.dialect >= 16)
+	validAuthType := (authType == "CTP" && n.dialect == 2) || (authType == "MD5" && n.dialect < 8) || (authType == "TWN" && n.dialect >= 8 && n.dialect < 15) || (authType == "SSO" && n.dialect >= 15) || (authType == "SHA" && n.dialect >= 18) || (authType == "WEB" && n.dialect >= 16)
 	if !validAuthType {
 		n.send("911", trid)
 		return false
@@ -565,6 +710,18 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 		return n.completeLogin(trid, user)
 	}
 	stage := strings.ToUpper(args[1])
+	if authType == "CTP" {
+		if stage != "I" || len(args) < 4 {
+			n.send("911", trid)
+			return false
+		}
+		user, err := n.server.store.AuthenticatePassword(NormalizeEmail(args[2]), args[3])
+		if err != nil {
+			n.send("911", trid)
+			return false
+		}
+		return n.completeLogin(trid, user)
+	}
 	if authType == "SHA" && stage != "A" {
 		n.send("911", trid)
 		return false
@@ -599,7 +756,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			if n.dialect >= 13 {
 				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
 			}
-			n.send("USR", trid, "TWN", "S", "ct=1,rver=1,wp=FS_40SEC_0_COMPACT,lc=1,id=1")
+			n.send("USR", trid, "TWN", "S", tweenerChallenge())
 			return true
 		}
 		if authType == "SSO" {
@@ -611,7 +768,11 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			if n.dialect >= 13 {
 				n.sendPayload("GCF", []string{"0"}, []byte(msnp13Policies))
 			}
-			n.send("USR", trid, "SSO", "S", "MBI_KEY_OLD", challenge)
+			policy := "MBI_KEY_OLD"
+			if n.dialect >= 21 {
+				policy = "MBI_KEY"
+			}
+			n.send("USR", trid, "SSO", "S", policy, challenge)
 			return true
 		}
 		salt, err := n.server.store.LegacySaltProbe(email)
@@ -642,7 +803,7 @@ func (n *notificationSession) handleUSR(trid string, args []string) bool {
 			user, binarySecret, err = n.server.store.AuthenticateTokenWithSecret(n.pendingEmail, ticket, tokenDomainMessengerClear)
 			challenge := n.rpsChallenge
 			n.rpsChallenge = ""
-			if err == nil && (len(args) < 4 || challenge == "" || binarySecret == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
+			if err == nil && binarySecret != "" && (len(args) < 4 || challenge == "" || !validateRPSResponse(challenge, binarySecret, args[3])) {
 				err = errors.New("invalid RPS response")
 			}
 			if err == nil && n.dialect >= 16 {
@@ -679,19 +840,27 @@ func passportTicket(text string) string {
 			break
 		}
 	}
+	if index := strings.Index(ticket, rst2CompactTokenSuffix); index > 0 {
+		return ticket[:index]
+	}
 	if len(ticket) > authTokenLength {
 		return ticket[:authTokenLength]
 	}
 	return ticket
 }
 
-func (n *notificationSession) completeLogin(trid string, user *User) bool {
-	if !markGatewayAuthenticated(n.conn) {
+func (n *notificationSession) registerAuthenticatedUser(user *User) bool {
+	if user == nil || !markGatewayAuthenticated(n.conn) {
 		return false
 	}
 	n.user = user
 	n.pendingEmail = ""
 	if n.dialect >= 16 && n.machineGUID != "" && n.server.mpopEnabledForUser(user.Email) {
+		if n.server.cfg.MPOPOverflowTransfer {
+			for _, victim := range n.server.hub.evictMPOPOverflowVictim(n, n.server.cfg.MPOPEndpointLimit) {
+				victim.sendMPOPTransfer()
+			}
+		}
 		superseded, allowed := n.server.hub.registerMPOPNotificationLimited(n, n.server.cfg.MPOPEndpointLimit)
 		if !allowed {
 			n.send("OUT", "TME")
@@ -706,6 +875,13 @@ func (n *notificationSession) completeLogin(trid string, user *User) bool {
 		n.server.hydrateStorageProfilePresence(user.Email)
 	}
 	n.registered = true
+	return true
+}
+
+func (n *notificationSession) completeLogin(trid string, user *User) bool {
+	if !n.registerAuthenticatedUser(user) {
+		return false
+	}
 	response := []string{trid, "OK", user.Email}
 	if n.dialect < 10 {
 		response = append(response, user.DisplayName)
@@ -741,7 +917,37 @@ func (s *Server) hydrateStorageProfilePresence(email string) {
 	s.hub.setUserUUX(email, replaceDataPayloadPSM(nil, profile.PersonalStatus))
 }
 
-const mspAuthTicketSuffix = "Y6+H31sTUOFkqjNTDYqAAFLr5Ote7BMrMnUIzpg860jh084QMgs5djRQLLQP0TVOFkKdWDwAJdEWcfsI9YL8otN9kSfhTaPHR1njHmG0H98O2NE/Ck6zrog3UJFmYlCnHidZk1g3AzUNVXmjZoyMSyVvoHLjQSzoGRpgHg3hHdi7zrFhcYKWD8XeNYdoz9wfA2YAAAgZIgF9kFvsy2AC0Fl/ezc/fSo6YgB9TwmXyoK0wm0F9nz5EfhHQLu2xxgsvMOiXUSFSpN1cZaNzEk/KGVa3Z33Mcu0qJqvXoLyv2VjQyI0VLH6YlW5E+GMwWcQurXB9hT/DnddM5Ggzk3nX8uMSV4kV+AgF1EWpiCdLViRI6DmwwYDtUJU6W6wQXsfyTm6CNMv0eE0wFXmZvoKaL24fggkp99dX+m1vgMQJ39JblVH9cmnnkBQcKkV8lnQJ003fd6iIFzGpgPBW5Z3T1Bp7uzSGMWnHmrEw8eOpKC5ny4x8uoViXDmA2UId23xYSoJ/GQrMjqB+NslqnuVsOBE1oWpNrmfSKhGU1X0kR4Eves56t5i5n3XU+7ne0MkcUzlrMi89n2j8aouf0zeuD7o+ngqvfRCsOqjaU71XWtuD4ogu2X7/Ajtwkxg/UJDFGAnCxFTTd4dqrrEpKyMK8eWBMaartFxwwrH39HMpx1T9JgknJ1hFWELzG8b302sKy64nCseOTGaZrdH63pjGkT7vzyIxVH/b+yJwDRmy/PlLz7fmUj6zpTBNmCtl1EGFOEFdtI2R04EprIkLXbtpoIPA7m0TPZURpnWufCSsDtD91ChxR8j/FnQ/gOOyKg/EJrTcHvM1e50PMRmoRZGlltBRRwBV+ArPO64On6zygr5zud5o/aADF1laBjkuYkjvUVsXwgnaIKbTLN2+sr/WjogxT1Yins79jPa1+3dDenxZtE/rHA/6qsdJmo5BJZqNYQUFrnpkU428LryMnBaNp2BW51JRsWXPAA7yCi0wDlHzEDxpqaOnhI4Ol87ra+VAg==&p="
+const mspAuthTicketSuffix = rst2CompactTokenSuffix + "&p="
+
+func passportMemberIDs(email string) (int32, int32) {
+	compact := strings.ReplaceAll(userUUID(email), "-", "")
+	raw, err := hex.DecodeString(compact)
+	if err != nil || len(raw) != 16 {
+		return 1, 1
+	}
+	high := int32(binary.BigEndian.Uint32(raw[0:4]))
+	low := int32(binary.BigEndian.Uint32(raw[12:16]))
+	if high == 0 {
+		high = 1
+	}
+	if low == 0 {
+		low = 1
+	}
+	return high, low
+}
+
+func clientEndpointProfileFields(conn net.Conn) (string, string) {
+	if conn == nil {
+		return "", ""
+	}
+	address, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return "", ""
+	}
+	port := uint16(address.Port)
+	swapped := port<<8 | port>>8
+	return address.IP.String(), strconv.Itoa(int(swapped))
+}
 
 func (n *notificationSession) sendProfile() {
 	abchMigrated := "0"
@@ -754,15 +960,45 @@ func (n *notificationSession) sendProfile() {
 	if n.authToken != "" {
 		mspAuth = n.authToken + mspAuthTicketSuffix
 	}
+	memberHigh, memberLow := passportMemberIDs(n.user.Email)
+	clientIP, clientPort := clientEndpointProfileFields(n.conn.conn)
 	payload := []byte(fmt.Sprintf(
-		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: 0\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 0\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: \r\nClientPort: \r\nABCHMigrated: %s\r\nMPOPEnabled: %d\r\n%s\r\n",
-		time.Now().Unix(), n.user.ID, mspAuth, abchMigrated, mpopEnabled(n.dialect, n.server.mpopEnabledForUser(n.user.Email)), nickname,
+		"MIME-Version: 1.0\r\nContent-Type: text/x-msmsgsprofile; charset=UTF-8\r\nLoginTime: %d\r\nEmailEnabled: 0\r\nMemberIdHigh: %d\r\nMemberIdLow: %d\r\nlang_preference: 1033\r\npreferredEmail:\r\ncountry:\r\nPostalCode:\r\nGender:\r\nKid: 0\r\nAge:\r\nBDayPre:\r\nBirthday:\r\nWallet:\r\nFlags: 536872513\r\nsid: 507\r\nMSPAuth: %s\r\nClientIP: %s\r\nClientPort: %s\r\nABCHMigrated: %s\r\nMPOPEnabled: %d\r\n%s\r\n",
+		time.Now().Unix(), memberHigh, memberLow, mspAuth, clientIP, clientPort, abchMigrated, mpopEnabled(n.dialect, n.server.mpopEnabledForUser(n.user.Email)), nickname,
 	))
 	n.sendPayload("MSG", []string{"Hotmail", "Hotmail"}, payload)
 }
 
+func tweenerChallenge() string {
+	return fmt.Sprintf("ct=%d,rver=5.5.4177.0,wp=FS_40SEC_0_COMPACT,lc=1033,id=507,ru=http://messenger.msn.com,tw=0,kpp=1,kv=4,ver=2.1.6000.1,rn=1lgjBfIL,tpf=b0735e3a873dfb5e75054465196398e0", time.Now().Unix())
+}
+
+func clientVersionInfoForCVR(dialect int, args []string) (latest, minimum, downloadURL, infoURL string) {
+	for _, index := range []int{5, 7} {
+		if len(args) > index && strings.EqualFold(args[index], "MSGSTRST") {
+			latest, _, _, infoURL := clientVersionInfo(dialect)
+			path := "3.6"
+			platform := "Win98me"
+			if dialect < 5 {
+				path = "2.1"
+				platform = "Win98"
+			} else if dialect < 6 {
+				path = "3.0"
+			}
+			return latest, "1.0.0000", "http://download.microsoft.com/download/msnmessenger/patch/" + path + "/" + platform + "/EN-US/msgstrst.dll", infoURL
+		}
+	}
+	latest, minimum, downloadURL, infoURL = clientVersionInfo(dialect)
+	if dialect < 22 && len(args) > 6 && args[6] != "" {
+		return args[6], args[6], downloadURL, infoURL
+	}
+	return latest, minimum, downloadURL, infoURL
+}
+
 func clientVersionInfo(dialect int) (latest, minimum, downloadURL, infoURL string) {
 	switch {
+	case dialect >= 22:
+		return "1.0.0000", "1.0.0000", "http://msgr.dlservice.microsoft.com", "http://download.live.com/?sku=messenger"
 	case dialect >= 19:
 		return "15.4.3538.0513", "15.4.3538.0513", "http://msgruser.dlservice.microsoft.com/download/0/9/7/0974F7CD-D082-46FE-922D-806670345793/en/wlsetup-cvr.exe", "http://download.live.com/?sku=messenger"
 	case dialect >= 18:

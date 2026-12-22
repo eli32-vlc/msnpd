@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"sort"
@@ -35,6 +36,11 @@ var (
 	ErrNamespacePermissionDenied = errors.New("sharing namespace permission denied")
 	ErrNamespaceMemberMissing    = errors.New("sharing namespace member not found")
 	ErrNamespaceLastAdmin        = errors.New("sharing namespace requires an administrator")
+	ErrMSNP24ThreadNotFound      = errors.New("MSNP24 thread not found")
+	ErrMSNP24ThreadPermission    = errors.New("MSNP24 thread permission denied")
+	ErrMSNP24ThreadMemberMissing = errors.New("MSNP24 thread member not found")
+	ErrMSNP24ThreadLastAdmin     = errors.New("MSNP24 thread requires an administrator")
+	ErrMSNP24ThreadInvalid       = errors.New("invalid MSNP24 thread operation")
 )
 
 type User struct {
@@ -96,6 +102,45 @@ type OfflineMessage struct {
 	Read           bool
 }
 
+type CloudMessage struct {
+	ID              int64
+	OwnerEmail      string
+	ConversationID  string
+	SenderEmail     string
+	MessageType     string
+	Body            string
+	SentAtMS        int64
+	ClientMessageID string
+	SenderEndpoint  string
+}
+
+type MSNP24ThreadMember struct {
+	Email        string
+	Role         string
+	Capabilities int
+	CreatedAtMS  int64
+	UpdatedAtMS  int64
+}
+
+type MSNP24Thread struct {
+	ID           string
+	CreatorEmail string
+	Topic        string
+	CreatedAtMS  int64
+	VersionMS    int64
+	Members      []MSNP24ThreadMember
+}
+
+type MSNP24ThreadChange struct {
+	Thread       *MSNP24Thread
+	Added        []MSNP24ThreadMember
+	RoleUpdated  []MSNP24ThreadMember
+	Removed      []string
+	TopicUpdated bool
+	Recipients   []string
+	Deleted      bool
+}
+
 type DynamicItem struct {
 	Type             string
 	PassportName     string
@@ -142,6 +187,11 @@ type UserTile struct {
 	DynamicMimeType string
 	DynamicData     []byte
 	UpdatedAt       time.Time
+}
+
+type UserTileSummary struct {
+	StaticSize int
+	UpdatedAt  time.Time
 }
 
 const (
@@ -197,6 +247,14 @@ const (
 	tokenDomainDirectory      = "directory.services.live.com"
 	tokenDomainRPST           = "rpstauth.live.com"
 	tokenDomainPassportTB     = "http://passport.net/tb"
+	tokenDomainReplacement    = "replacementclient.msnpd.local"
+	tokenDomainYmsgCookie     = "ymsg-cookie.msnpd.local"
+	tokenDomainYmsgWebcam     = "ymsg-webcam.msnpd.local"
+	tokenDomainOAuthRefresh   = "oauth-refresh.live.com"
+	tokenDomainLiveSSL        = "service::ssl.live.com::MBI_SSL"
+	tokenDomainChatService    = "service::chatservice.live.com::MBI_SSL"
+	tokenDomainSkype          = "service::skype.com::MBI_SSL"
+	tokenDomainSkypeWeb       = "api.skype.com"
 )
 
 type Store struct {
@@ -438,6 +496,63 @@ func (s *Store) migrate() error {
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (user_id, guid)
 		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_threads (
+			id TEXT PRIMARY KEY,
+			creator_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			topic TEXT NOT NULL DEFAULT '',
+			created_at_ms INTEGER NOT NULL,
+			version_ms INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_thread_members (
+			thread_id TEXT NOT NULL REFERENCES msnp24_threads(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			role TEXT NOT NULL,
+			capabilities INTEGER NOT NULL DEFAULT 1,
+			created_at_ms INTEGER NOT NULL,
+			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (thread_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_thread_departures (
+			thread_id TEXT NOT NULL REFERENCES msnp24_threads(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			left_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (thread_id, user_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS msnp24_conversation_properties (
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			conversation_id TEXT NOT NULL,
+			consumption_horizon TEXT NOT NULL,
+			updated_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (user_id, conversation_id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_objects (
+			id TEXT PRIMARY KEY,
+			owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			created_at_ms INTEGER NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_permissions (
+			object_id TEXT NOT NULL REFERENCES skype_media_objects(id) ON DELETE CASCADE,
+			live_id TEXT NOT NULL,
+			permission TEXT NOT NULL,
+			PRIMARY KEY (object_id, live_id, permission)
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_media_contents (
+			object_id TEXT NOT NULL REFERENCES skype_media_objects(id) ON DELETE CASCADE,
+			content_key TEXT NOT NULL,
+			data BLOB NOT NULL,
+			PRIMARY KEY (object_id, content_key)
+		)`,
+		`CREATE TABLE IF NOT EXISTS skype_login_verifiers (
+			username TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			verifier TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS yahoo_login_verifiers (
+			username TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			md5_unsalted TEXT NOT NULL,
+			md5crypt TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS offline_messages (
 			id TEXT PRIMARY KEY,
 			sender_email TEXT NOT NULL COLLATE NOCASE,
@@ -450,6 +565,19 @@ func (s *Store) migrate() error {
 			read_state INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE INDEX IF NOT EXISTS offline_messages_recipient ON offline_messages(recipient_email, sent_at)`,
+		`CREATE TABLE IF NOT EXISTS cloud_messages (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			owner_email TEXT NOT NULL COLLATE NOCASE,
+			conversation_id TEXT NOT NULL,
+			sender_email TEXT NOT NULL COLLATE NOCASE,
+			message_type TEXT NOT NULL,
+			body TEXT NOT NULL,
+			sent_at_ms INTEGER NOT NULL,
+			client_message_id TEXT NOT NULL DEFAULT '',
+			sender_endpoint TEXT NOT NULL DEFAULT ''
+		)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_owner_time ON cloud_messages(owner_email, sent_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS cloud_messages_owner_conversation ON cloud_messages(owner_email, conversation_id, sent_at_ms)`,
 		`CREATE TABLE IF NOT EXISTS circles (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL,
@@ -825,6 +953,112 @@ func randomSalt() (string, error) {
 	return hex.EncodeToString(buf)[:15], nil
 }
 
+func skypeLoginVerifier(username, password string) string {
+	sum := md5.Sum([]byte(username + "\nskyper\n" + password))
+	return base64.StdEncoding.EncodeToString(sum[:])
+}
+
+func skypeLoginUsernames(email string) []string {
+	localPart, _, _ := strings.Cut(NormalizeEmail(email), "@")
+	if localPart == "" {
+		return nil
+	}
+	return []string{localPart, "live:" + localPart}
+}
+
+func writeSkypeLoginVerifiers(tx *sql.Tx, userID int64, email, password string) error {
+	if _, err := tx.Exec(`DELETE FROM skype_login_verifiers WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	for _, username := range skypeLoginUsernames(email) {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO skype_login_verifiers (username, user_id, verifier) VALUES (?, ?, ?)`, username, userID, skypeLoginVerifier(username, password)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// yahooLoginSalt is the fixed MD5-crypt salt baked into the official Yahoo
+// Messenger client for the YMSG v1 challenge-response algorithm.
+const yahooLoginSalt = "_2S43d5f"
+
+func yahooUsernameForEmail(email string) string {
+	localPart, _, _ := strings.Cut(NormalizeEmail(email), "@")
+	return localPart
+}
+
+func writeYahooLoginVerifier(tx *sql.Tx, userID int64, email, password string) error {
+	username := yahooUsernameForEmail(email)
+	if username == "" {
+		return nil
+	}
+	if _, err := tx.Exec(`DELETE FROM yahoo_login_verifiers WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	sum := md5.Sum([]byte(password))
+	_, err := tx.Exec(
+		`INSERT OR REPLACE INTO yahoo_login_verifiers (username, user_id, md5_unsalted, md5crypt) VALUES (?, ?, ?, ?)`,
+		username, userID, hex.EncodeToString(sum[:]), unixMD5Crypt(password, yahooLoginSalt),
+	)
+	return err
+}
+
+func (s *Store) backfillYahooLoginVerifier(userID int64, email, password string) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM yahoo_login_verifiers WHERE user_id = ?`, userID).Scan(&count); err != nil || count > 0 {
+		return
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if err := writeYahooLoginVerifier(tx, userID, email, password); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
+// yahooLoginMaterial returns the user and the secret material needed to
+// verify a YMSG v1 challenge response for the given Yahoo ID.
+func (s *Store) yahooLoginMaterial(username string) (*User, []byte, string, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" || len(username) > 256 {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	var userID int64
+	var md5Hex, md5crypt string
+	if err := s.db.QueryRow(`SELECT user_id, md5_unsalted, md5crypt FROM yahoo_login_verifiers WHERE username = ?`, username).Scan(&userID, &md5Hex, &md5crypt); err != nil {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	decoded, err := hex.DecodeString(md5Hex)
+	if err != nil || len(decoded) != md5.Size {
+		return nil, nil, "", errors.New("unknown Yahoo ID")
+	}
+	u, err := scanUser(s.db.QueryRow(`SELECT id, email, display_name, salt, md5_hash, revision, gtc, blp FROM users WHERE id = ?`, userID))
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return u, decoded, md5crypt, nil
+}
+
+func (s *Store) authenticateSkypeLogin(username, passwordHash string) (*User, error) {
+	username = strings.ToLower(strings.TrimSpace(username))
+	if username == "" || len(username) > 256 || len(passwordHash) == 0 || len(passwordHash) > 64 {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	var userID int64
+	var verifier string
+	err := s.db.QueryRow(`SELECT user_id, verifier FROM skype_login_verifiers WHERE username = ?`, username).Scan(&userID, &verifier)
+	if err != nil {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	if subtle.ConstantTimeCompare([]byte(verifier), []byte(passwordHash)) != 1 {
+		return nil, errors.New("invalid Skype credentials")
+	}
+	return scanUser(s.db.QueryRow(`SELECT id, email, display_name, salt, md5_hash, revision, gtc, blp FROM users WHERE id = ?`, userID))
+}
+
 func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	email = NormalizeEmail(email)
 	if !ValidEmail(email) {
@@ -860,6 +1094,12 @@ func (s *Store) CreateUser(email, displayName, password string) (*User, error) {
 	if _, err := tx.Exec(`INSERT INTO user_groups (user_id, group_id, guid, name, sort_order, updated_at) VALUES (?, 0, ?, 'Other Contacts', 0, ?)`, id, randomUUID(), s.nextSyncTime()); err != nil {
 		return nil, err
 	}
+	if err := writeSkypeLoginVerifiers(tx, id, email, password); err != nil {
+		return nil, err
+	}
+	if err := writeYahooLoginVerifier(tx, id, email, password); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -882,6 +1122,12 @@ func (s *Store) UpdatePassword(email, password string) error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, salt, LegacyMD5(salt, password), user.ID); err != nil {
+		return err
+	}
+	if err := writeSkypeLoginVerifiers(tx, user.ID, user.Email, password); err != nil {
+		return err
+	}
+	if err := writeYahooLoginVerifier(tx, user.ID, user.Email, password); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, user.ID); err != nil {
@@ -917,6 +1163,12 @@ func (s *Store) UpdatePasswordWithCurrent(email, currentPassword, newPassword st
 	if _, err := tx.Exec(`UPDATE users SET salt = ?, md5_hash = ? WHERE id = ?`, newSalt, LegacyMD5(newSalt, newPassword), userID); err != nil {
 		return err
 	}
+	if err := writeSkypeLoginVerifiers(tx, userID, email, newPassword); err != nil {
+		return err
+	}
+	if err := writeYahooLoginVerifier(tx, userID, email, newPassword); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM auth_tokens WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
@@ -943,6 +1195,30 @@ func (s *Store) GetUser(email string) (*User, error) {
 	return u, err
 }
 
+func (s *Store) EmailsByLocalPart(localPart string, limit int) ([]string, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(
+		`SELECT email FROM users WHERE lower(substr(email, 1, instr(email, '@') - 1)) = lower(?) ORDER BY email LIMIT ?`,
+		localPart,
+		limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var emails []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, err
+		}
+		emails = append(emails, email)
+	}
+	return emails, rows.Err()
+}
+
 func (s *Store) Authenticate(email, md5Hash string) (*User, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
@@ -960,10 +1236,23 @@ func (s *Store) AuthenticatePassword(email, password string) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.Authenticate(email, LegacyMD5(u.Salt, password))
+	authenticated, err := s.Authenticate(email, LegacyMD5(u.Salt, password))
+	if err != nil {
+		return nil, err
+	}
+	s.backfillYahooLoginVerifier(u.ID, u.Email, password)
+	return authenticated, nil
 }
 
 func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {
+	return s.createAuthTokenWithSecretLength(email, lifetime, domain, binarySecret, authTokenLength)
+}
+
+func (s *Store) CreateCompactAuthTokenWithSecret(email string, lifetime time.Duration, domain, binarySecret string) (string, error) {
+	return s.createAuthTokenWithSecretLength(email, lifetime, domain, binarySecret, compactAuthTokenLength)
+}
+
+func (s *Store) createAuthTokenWithSecretLength(email string, lifetime time.Duration, domain, binarySecret string, tokenLength int) (string, error) {
 	u, err := s.GetUser(email)
 	if err != nil {
 		return "", err
@@ -971,6 +1260,9 @@ func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, 
 	token, err := randomToken()
 	if err != nil {
 		return "", err
+	}
+	if tokenLength < len(token) {
+		token = token[:tokenLength]
 	}
 	_, err = s.db.Exec(
 		`INSERT INTO auth_tokens (token, user_id, expires_at, binary_secret, domain) VALUES (?, ?, ?, NULLIF(?, ''), ?)`,
@@ -980,6 +1272,9 @@ func (s *Store) CreateAuthTokenWithSecret(email string, lifetime time.Duration, 
 }
 
 func authTokenDomainAllowed(actual string, accepted ...string) bool {
+	if strings.EqualFold(actual, tokenDomainReplacement) {
+		return true
+	}
 	for _, domain := range accepted {
 		if strings.EqualFold(actual, domain) {
 			return true
@@ -1162,6 +1457,16 @@ func (s *Store) ContactProperties(ownerEmail, contactEmail string) (map[string]s
 	return properties, rows.Err()
 }
 
+func (s *Store) EnsurePassportDynamicItem(email string) error {
+	email = NormalizeEmail(email)
+	u, err := s.GetUser(email)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT OR IGNORE INTO dynamic_items (user_id, item_type, passport_name, changes, notifications_xml, updated_at) VALUES (?, 'Passport', ?, 'Notifications', '', ?)`, u.ID, email, s.nextSyncTime())
+	return err
+}
+
 func (s *Store) SaveDynamicItem(email, itemType, passportName, changes, notificationsXML string) error {
 	email = NormalizeEmail(email)
 	passportName = NormalizeEmail(passportName)
@@ -1186,6 +1491,9 @@ func (s *Store) DynamicItemExists(email, itemType, passportName string) (bool, e
 }
 
 func (s *Store) DynamicItems(email string, since int64, delta bool) ([]DynamicItem, int64, error) {
+	if err := s.EnsurePassportDynamicItem(email); err != nil {
+		return nil, 0, err
+	}
 	u, err := s.GetUser(email)
 	if err != nil {
 		return nil, 0, err
@@ -1518,6 +1826,24 @@ func (s *Store) CircleMaxMembershipSyncTime(circleID string) (int64, error) {
 	var maxSync int64
 	err := s.db.QueryRow(`SELECT COALESCE(MAX(updated_at), 0) FROM circle_memberships WHERE circle_id = ?`, normalizeCircleID(circleID)).Scan(&maxSync)
 	return maxSync, err
+}
+
+func (s *Store) UserTileSummary(email string) (*UserTileSummary, error) {
+	row := s.db.QueryRow(
+		`SELECT length(t.static_data), t.updated_at FROM user_tiles t JOIN users u ON u.id = t.user_id WHERE u.email = ?`,
+		NormalizeEmail(email),
+	)
+	var summary UserTileSummary
+	var updatedAt int64
+	err := row.Scan(&summary.StaticSize, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	summary.UpdatedAt = time.UnixMilli(updatedAt).UTC()
+	return &summary, nil
 }
 
 func (s *Store) UserTile(email string) (*UserTile, error) {
@@ -1898,6 +2224,151 @@ func (s *Store) DeleteContactResource(ownerEmail, targetEmail string) (*ContactM
 		return nil, err
 	}
 	return mutation, nil
+}
+
+type DeletedAddressBookContact struct {
+	Email           string
+	ForwardRemoved  bool
+	AllowRemoved    bool
+	BlockRemoved    bool
+	ReverseRevision int
+}
+
+type AddressBookDeletion struct {
+	Revision int
+	Contacts []DeletedAddressBookContact
+}
+
+func (s *Store) DeleteAddressBook(ownerEmail string) (*AddressBookDeletion, error) {
+	owner, err := s.GetUser(ownerEmail)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT contact_email, forward, allow, block FROM contacts WHERE user_id = ? AND (deleted = 0 OR forward != 0 OR allow != 0 OR block != 0) ORDER BY contact_email`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	deletion := &AddressBookDeletion{}
+	for rows.Next() {
+		var email string
+		var forward, allow, block int
+		if err := rows.Scan(&email, &forward, &allow, &block); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		deletion.Contacts = append(deletion.Contacts, DeletedAddressBookContact{
+			Email:          NormalizeEmail(email),
+			ForwardRemoved: forward != 0,
+			AllowRemoved:   allow != 0,
+			BlockRemoved:   block != 0,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	groupRows, err := tx.Query(`SELECT guid, name, sort_order FROM user_groups WHERE user_id = ? AND group_id != 0 AND deleted = 0`, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	type deletedGroup struct {
+		guid  string
+		name  string
+		order int
+	}
+	var groups []deletedGroup
+	for groupRows.Next() {
+		var group deletedGroup
+		if err := groupRows.Scan(&group.guid, &group.name, &group.order); err != nil {
+			groupRows.Close()
+			return nil, err
+		}
+		groups = append(groups, group)
+	}
+	if err := groupRows.Err(); err != nil {
+		groupRows.Close()
+		return nil, err
+	}
+	groupRows.Close()
+
+	now := s.nextSyncTime()
+	if _, err := tx.Exec(
+		`UPDATE contacts SET deleted = 1, forward = 0, allow = 0, block = 0, updated_at = ?,
+		 forward_changed_at = CASE WHEN forward != 0 THEN ? ELSE forward_changed_at END,
+		 allow_changed_at = CASE WHEN allow != 0 THEN ? ELSE allow_changed_at END,
+		 block_changed_at = CASE WHEN block != 0 THEN ? ELSE block_changed_at END
+		 WHERE user_id = ? AND (deleted = 0 OR forward != 0 OR allow != 0 OR block != 0)`,
+		now, now, now, now, owner.ID,
+	); err != nil {
+		return nil, err
+	}
+	for _, table := range []string{"contact_group_memberships", "contact_profile_fragments", "contact_properties", "dynamic_items"} {
+		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE user_id = ?`, owner.ID); err != nil {
+			return nil, err
+		}
+	}
+	for _, contact := range deletion.Contacts {
+		if !contact.ForwardRemoved {
+			continue
+		}
+		var targetID int64
+		err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, contact.Email).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE pending_memberships SET deleted = 1, updated_at = ? WHERE user_id = ? AND contact_email = ? AND deleted = 0`, now, targetID, owner.Email); err != nil {
+			return nil, err
+		}
+	}
+	for _, group := range groups {
+		if _, err := tx.Exec(`INSERT INTO user_group_tombstones (user_id, guid, name, sort_order, updated_at) VALUES (?, ?, ?, ?, ?)`, owner.ID, group.guid, group.name, group.order, now); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM user_groups WHERE user_id = ? AND group_id != 0`, owner.ID); err != nil {
+		return nil, err
+	}
+	revision, err := s.bumpRevision(tx, owner.ID)
+	if err != nil {
+		return nil, err
+	}
+	deletion.Revision = revision
+	for i, contact := range deletion.Contacts {
+		if !contact.ForwardRemoved {
+			continue
+		}
+		var targetID int64
+		err := tx.QueryRow(`SELECT id FROM users WHERE email = ?`, contact.Email).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			deletion.Contacts[i].ReverseRevision = revision
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if targetID == owner.ID {
+			deletion.Contacts[i].ReverseRevision = revision
+			continue
+		}
+		deletion.Contacts[i].ReverseRevision, err = s.bumpRevision(tx, targetID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return deletion, nil
 }
 
 func (s *Store) bumpContactRevisions(tx *sql.Tx, owner, target *User, list string, reverseChanged bool) (*ContactMutation, error) {
@@ -2739,6 +3210,17 @@ func (s *Store) LegacySaltProbe(email string) (string, error) {
 	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(NormalizeEmail(email)))
 	return hex.EncodeToString(mac.Sum(nil))[:15], nil
+}
+
+func (s *Store) ServerSettingValue(key string) (string, error) {
+	var value string
+	err := s.db.QueryRow(`SELECT value FROM server_settings WHERE key = ?`, key).Scan(&value)
+	return value, err
+}
+
+func (s *Store) SetServerSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO server_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	return err
 }
 
 func (s *Store) serverSetting(key string, randomBytes int) (string, error) {
@@ -3722,4 +4204,231 @@ func (s *Store) SetPrivacy(email, setting, value string) (int, error) {
 		return 0, err
 	}
 	return revision, nil
+}
+
+func scanCloudMessage(row interface{ Scan(...any) error }) (*CloudMessage, error) {
+	var message CloudMessage
+	err := row.Scan(&message.ID, &message.OwnerEmail, &message.ConversationID, &message.SenderEmail, &message.MessageType, &message.Body, &message.SentAtMS, &message.ClientMessageID, &message.SenderEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	return &message, nil
+}
+
+const maxCloudMessageBodyBytes = 64 * 1024
+const maxCloudConversationOwners = 100
+const maxCloudMessagesPerConversation = 500
+const maxCloudMessagesPerOwner = 10000
+
+func directCloudConversationID(firstEmail, secondEmail string) string {
+	firstEmail = NormalizeEmail(firstEmail)
+	secondEmail = NormalizeEmail(secondEmail)
+	if secondEmail < firstEmail {
+		firstEmail, secondEmail = secondEmail, firstEmail
+	}
+	return "direct:" + firstEmail + "|" + secondEmail
+}
+
+func threadCloudConversationID(threadID string) string {
+	return "thread:" + strings.ToLower(strings.TrimSpace(threadID))
+}
+
+func validCloudMessageType(messageType string) bool {
+	if messageType == "Text" || messageType == "RichText" {
+		return true
+	}
+	if strings.HasPrefix(messageType, "ThreadActivity/") {
+		return len(messageType) > len("ThreadActivity/") && len(messageType) <= 128
+	}
+	if strings.HasPrefix(messageType, "Text/") || strings.HasPrefix(messageType, "RichText/") {
+		return len(messageType) <= 128
+	}
+	return false
+}
+
+func validCloudMessageInput(senderEmail, messageType, body, clientMessageID string) bool {
+	_, senderIsThread := normalizeMSNP24ThreadID(senderEmail)
+	return (ValidEmail(NormalizeEmail(senderEmail)) || senderIsThread) && len(body) <= maxCloudMessageBodyBytes && len(clientMessageID) <= 64 && validCloudMessageType(messageType)
+}
+
+func (s *Store) saveCloudMessageCopies(senderEmail, conversationID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string, sentAtMS int64) (*CloudMessage, error) {
+	if threadSender, ok := normalizeMSNP24ThreadID(senderEmail); ok {
+		senderEmail = threadSender
+	} else {
+		senderEmail = NormalizeEmail(senderEmail)
+	}
+	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
+	if !validCloudMessageInput(senderEmail, messageType, body, clientMessageID) || conversationID == "" || len(conversationID) > 256 || len(ownerEmails) == 0 || len(ownerEmails) > maxCloudConversationOwners {
+		return nil, errors.New("invalid cloud message")
+	}
+	seen := make(map[string]bool)
+	owners := make([]string, 0, len(ownerEmails))
+	for _, ownerEmail := range ownerEmails {
+		ownerEmail = NormalizeEmail(ownerEmail)
+		if !ValidEmail(ownerEmail) || seen[ownerEmail] {
+			return nil, errors.New("invalid cloud message owner")
+		}
+		seen[ownerEmail] = true
+		owners = append(owners, ownerEmail)
+	}
+	if sentAtMS <= 0 {
+		sentAtMS = time.Now().UnixMilli()
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var latestConversationMS int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(sent_at_ms), 0) FROM cloud_messages WHERE conversation_id = ?`, conversationID).Scan(&latestConversationMS); err != nil {
+		return nil, err
+	}
+	if sentAtMS <= latestConversationMS {
+		sentAtMS = latestConversationMS + 1
+	}
+	var result *CloudMessage
+	for _, ownerEmail := range owners {
+		inserted, err := tx.Exec(
+			`INSERT INTO cloud_messages (owner_email, conversation_id, sender_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			ownerEmail, conversationID, senderEmail, messageType, body, sentAtMS, clientMessageID, senderEndpoint,
+		)
+		if err != nil {
+			return nil, err
+		}
+		id, err := inserted.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		message := &CloudMessage{ID: id, OwnerEmail: ownerEmail, ConversationID: conversationID, SenderEmail: senderEmail, MessageType: messageType, Body: body, SentAtMS: sentAtMS, ClientMessageID: clientMessageID, SenderEndpoint: senderEndpoint}
+		if _, err := tx.Exec(`DELETE FROM cloud_messages WHERE owner_email = ? AND conversation_id = ? AND id NOT IN (SELECT id FROM cloud_messages WHERE owner_email = ? AND conversation_id = ? ORDER BY sent_at_ms DESC, id DESC LIMIT ?)`, ownerEmail, conversationID, ownerEmail, conversationID, maxCloudMessagesPerConversation); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`DELETE FROM cloud_messages WHERE owner_email = ? AND id NOT IN (SELECT id FROM cloud_messages WHERE owner_email = ? ORDER BY sent_at_ms DESC, id DESC LIMIT ?)`, ownerEmail, ownerEmail, maxCloudMessagesPerOwner); err != nil {
+			return nil, err
+		}
+		if result == nil || ownerEmail == senderEmail {
+			result = message
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (s *Store) SaveCloudMessage(senderEmail, recipientEmail, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
+	senderEmail = NormalizeEmail(senderEmail)
+	recipientEmail = NormalizeEmail(recipientEmail)
+	if !ValidEmail(recipientEmail) {
+		return nil, errors.New("invalid cloud message")
+	}
+	owners := []string{senderEmail}
+	if recipientEmail != senderEmail {
+		owners = append(owners, recipientEmail)
+	}
+	return s.saveCloudMessageCopies(senderEmail, directCloudConversationID(senderEmail, recipientEmail), owners, messageType, body, clientMessageID, senderEndpoint, 0)
+}
+
+func (s *Store) SaveCloudThreadMessage(senderEmail, threadID string, ownerEmails []string, messageType, body, clientMessageID, senderEndpoint string) (*CloudMessage, error) {
+	return s.saveCloudMessageCopies(senderEmail, threadCloudConversationID(threadID), ownerEmails, messageType, body, clientMessageID, senderEndpoint, 0)
+}
+
+func (s *Store) SaveCloudThreadActivity(threadID string, ownerEmails []string, messageType, body string, eventTimeMS int64) (*CloudMessage, error) {
+	return s.saveCloudMessageCopies(threadID, threadCloudConversationID(threadID), ownerEmails, messageType, body, "", "", eventTimeMS)
+}
+
+func validateCloudMessagePage(pageSize, offset int) bool {
+	return pageSize >= 1 && pageSize <= 100 && offset >= 0
+}
+
+func (s *Store) cloudMessages(userEmail, conversationID string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	userEmail = NormalizeEmail(userEmail)
+	conversationID = strings.ToLower(strings.TrimSpace(conversationID))
+	if !validateCloudMessagePage(pageSize, offset) || conversationID == "" {
+		return nil, false, errors.New("invalid cloud message page")
+	}
+	rows, err := s.db.Query(
+		`SELECT id, owner_email, conversation_id, sender_email, message_type, body, sent_at_ms, client_message_id, sender_endpoint
+		 FROM cloud_messages
+		 WHERE owner_email = ? AND conversation_id = ? AND sent_at_ms >= ?
+		 ORDER BY sent_at_ms DESC, id DESC LIMIT ? OFFSET ?`,
+		userEmail, conversationID, startMS, pageSize+1, offset,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var messages []CloudMessage
+	for rows.Next() {
+		message, err := scanCloudMessage(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		messages = append(messages, *message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(messages) > pageSize
+	if hasMore {
+		messages = messages[:pageSize]
+	}
+	return messages, hasMore, nil
+}
+
+func (s *Store) CloudMessagesByConversation(userEmail, otherEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	otherEmail = NormalizeEmail(otherEmail)
+	if !ValidEmail(otherEmail) {
+		return nil, false, errors.New("invalid cloud conversation")
+	}
+	return s.cloudMessages(userEmail, directCloudConversationID(userEmail, otherEmail), startMS, offset, pageSize)
+}
+
+func (s *Store) CloudThreadMessages(userEmail, threadID string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	return s.cloudMessages(userEmail, threadCloudConversationID(threadID), startMS, offset, pageSize)
+}
+
+func (s *Store) RecentCloudConversations(userEmail string, startMS int64, offset, pageSize int) ([]CloudMessage, bool, error) {
+	userEmail = NormalizeEmail(userEmail)
+	if !validateCloudMessagePage(pageSize, offset) {
+		return nil, false, errors.New("invalid cloud conversation page")
+	}
+	rows, err := s.db.Query(
+		`WITH conversations AS (
+			SELECT conversation_id, MAX(sent_at_ms) AS latest
+			FROM cloud_messages
+			WHERE owner_email = ? AND sent_at_ms >= ?
+			GROUP BY conversation_id
+		)
+		SELECT m.id, m.owner_email, m.conversation_id, m.sender_email, m.message_type, m.body, m.sent_at_ms, m.client_message_id, m.sender_endpoint
+		FROM cloud_messages m JOIN conversations c ON m.conversation_id = c.conversation_id AND m.sent_at_ms = c.latest
+		WHERE m.owner_email = ?
+		ORDER BY m.sent_at_ms DESC, m.id DESC LIMIT ? OFFSET ?`,
+		userEmail, startMS, userEmail, pageSize+1, offset,
+	)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool)
+	var messages []CloudMessage
+	for rows.Next() {
+		message, err := scanCloudMessage(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		if seen[message.ConversationID] {
+			continue
+		}
+		seen[message.ConversationID] = true
+		messages = append(messages, *message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(messages) > pageSize
+	if hasMore {
+		messages = messages[:pageSize]
+	}
+	return messages, hasMore, nil
 }

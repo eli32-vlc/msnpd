@@ -33,7 +33,7 @@ func (s *Server) serveDispatch(c *wireConn) {
 			c.send("INF", trid, "MD5")
 		case "CVR", "CVQ":
 			xfrCount = xfrCountFromCVRArgs(msg.Args[1:])
-			latest, minimum, downloadURL, infoURL := clientVersionInfo(dialect)
+			latest, minimum, downloadURL, infoURL := clientVersionInfoForCVR(dialect, msg.Args)
 			c.send(msg.Command, trid, latest, latest, minimum, downloadURL, infoURL)
 		case "USR":
 			if len(msg.Args) < 4 {
@@ -41,7 +41,7 @@ func (s *Server) serveDispatch(c *wireConn) {
 				return
 			}
 			authType := strings.ToUpper(msg.Args[1])
-			validAuthType := (authType == "MD5" && dialect < 8) || (authType == "TWN" && dialect >= 8 && dialect < 15) || (authType == "SSO" && dialect >= 15)
+			validAuthType := (authType == "CTP" && dialect == 2) || (authType == "MD5" && dialect < 8) || (authType == "TWN" && dialect >= 8 && dialect < 15) || (authType == "SSO" && dialect >= 15)
 			if !validAuthType || !strings.EqualFold(msg.Args[2], "I") {
 				c.send("911", trid)
 				return
@@ -51,13 +51,30 @@ func (s *Server) serveDispatch(c *wireConn) {
 				c.send("911", trid)
 				return
 			}
-			address := s.publicServiceAddr("notification", s.cfg.NotificationAddr)
+			address := s.publicServiceAddrWithOverride("notification", s.cfg.NotificationAddr, s.cfg.NotificationPublicAddr)
 			if dialect >= 21 {
 				c.send("XFR", trid, "NS", address, "U", "D", xfrCountCookie(xfrCount+1))
 			} else if dialect >= 13 {
 				c.send("XFR", trid, "NS", address, "U", "D")
 			} else if dialect >= 7 {
-				c.send("XFR", trid, "NS", address, "0", s.publicServiceAddr("dispatch", s.cfg.DispatchAddr))
+				c.send("XFR", trid, "NS", address, "0", s.publicServiceAddrWithOverride("dispatch", s.cfg.DispatchAddr, s.cfg.DispatchPublicAddr))
+			} else if dialect >= 3 {
+				c.send("XFR", trid, "NS", address, "0")
+			} else {
+				c.send("XFR", trid, "NS", address)
+			}
+			return
+		case "XFR":
+			if len(msg.Args) < 2 || !strings.EqualFold(msg.Args[1], "NS") {
+				return
+			}
+			address := s.publicServiceAddrWithOverride("notification", s.cfg.NotificationAddr, s.cfg.NotificationPublicAddr)
+			if dialect >= 21 {
+				c.send("XFR", trid, "NS", address, "U", "D", xfrCountCookie(xfrCount+1))
+			} else if dialect >= 13 {
+				c.send("XFR", trid, "NS", address, "U", "D")
+			} else if dialect >= 7 {
+				c.send("XFR", trid, "NS", address, "0", s.publicServiceAddrWithOverride("dispatch", s.cfg.DispatchAddr, s.cfg.DispatchPublicAddr))
 			} else if dialect >= 3 {
 				c.send("XFR", trid, "NS", address, "0")
 			} else {

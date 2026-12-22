@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eli32-vlc/msnpd/internal/msnp"
 )
 
 const msnp21ZeroEndpoint = "{00000000-0000-0000-0000-000000000000}"
@@ -145,7 +147,7 @@ func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
 	sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].guid < endpoints[j].guid })
 	var out strings.Builder
 	for _, endpoint := range endpoints {
-		out.WriteString(`<sep n="IM" epid="` + xmlEscape(endpoint.guid) + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
+		out.WriteString(`<sep n="IM" epid="` + msnp21ZeroEndpoint + `"><Capabilities>` + xmlEscape(endpoint.capabilities) + `</Capabilities></sep>`)
 		if endpoint.snapshot.peCapabilities != "" || endpoint.snapshot.peVersionSet || endpoint.snapshot.peTypeSet {
 			peData := ""
 			if endpoint.snapshot.peVersionSet {
@@ -188,6 +190,9 @@ func (h *hub) msnp21EndpointXML(email string, includePrivate bool) string {
 func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bool, viewer *notificationSession) string {
 	selfViewer := viewer != nil && viewer.user != nil && NormalizeEmail(viewer.user.Email) == NormalizeEmail(changedUser.Email)
 	if !online || (!visibleStatus(status) && !selfViewer) {
+		if viewer != nil && viewer.dialect == 24 {
+			return `<user><s n="IM"><Status></Status></s></user>`
+		}
 		return `<user><s n="IM"><Status>FLN</Status></s></user>`
 	}
 	uux := h.userUUXPayload(changedUser.Email)
@@ -200,9 +205,8 @@ func (h *hub) msnp21UserPresenceBody(changedUser *User, status string, online bo
 	userTile := ""
 	_, observed, _ := h.presenceSession(changedUser.Email)
 	if observed != nil {
-		_, _, msnobj := observed.presenceDetails()
-		if msnobj != "" {
-			userTile = `<UserTileLocation>` + xmlEscape(msnobj) + `</UserTileLocation>`
+		if msnobj := h.presenceObjectReference(observed); msnobj != "" {
+			userTile = `<UserTileLocation>` + xmlEscape(msnp.EncodeMSNObject(msnobj)) + `</UserTileLocation>`
 		}
 	}
 	peService := `<s n="PE">` + userTile + `<FriendlyName>` + xmlEscape(changedUser.DisplayName) + `</FriendlyName><RUM>` + xmlEscape(userDataPayloadField(uux, "RUM")) + `</RUM><PSM>` + xmlEscape(userDataPayloadField(uux, "PSM")) + `</PSM><DDP>` + xmlEscape(userDataPayloadField(uux, "DDP")) + `</DDP><ColorScheme>` + xmlEscape(userDataPayloadField(uux, "ColorScheme")) + `</ColorScheme><Scene>` + xmlEscape(userDataPayloadField(uux, "Scene")) + `</Scene><SignatureSound>` + xmlEscape(userDataPayloadField(uux, "SignatureSound")) + `</SignatureSound></s>`
@@ -214,7 +218,15 @@ func (h *hub) sendMSNP21UserPresence(viewer *notificationSession, changedUser *U
 		return
 	}
 	body := h.msnp21UserPresenceBody(changedUser, status, online, viewer)
-	viewer.sendPayload("NFY", []string{"PUT"}, msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body))
+	payload := msnp21NFYPayload("1:"+NormalizeEmail(viewer.user.Email), "1:"+NormalizeEmail(changedUser.Email), notifType, "application/user+xml", body)
+	if viewer.dialect == 24 {
+		wrapped, ok := msnp24WrappedMSNP21Payload(payload, viewer.msnp24Context)
+		if ok {
+			viewer.sendPayload("NFY", []string{"0", `MSGR\PUT`}, wrapped)
+		}
+		return
+	}
+	viewer.sendPayload("NFY", []string{"PUT"}, payload)
 }
 
 func parseMSNP21UserEndpointAddress(value string) (email, endpoint string, ok bool) {
@@ -274,6 +286,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 		return
 	}
 	selfMessage := NormalizeEmail(recipient.Email) == NormalizeEmail(n.user.Email)
+	var cloudMessage *CloudMessage
 	if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") && !selfMessage {
 		n.send("201", trid)
 		return
@@ -284,11 +297,27 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 			n.send("201", trid)
 			return
 		}
+		messageType := inner["message-type"]
+		if validCloudMessageType(messageType) && !strings.HasPrefix(messageType, "ThreadActivity/") {
+			var err error
+			cloudMessage, err = n.server.store.SaveCloudMessage(n.user.Email, recipient.Email, messageType, string(body), inner["client-message-id"], n.machineGUID)
+			if err != nil {
+				n.send("500", trid)
+				return
+			}
+		}
 	}
 	delivered := false
 	recipientSessions := n.server.hub.notificationSessions(recipient.Email)
 	for _, viewer := range recipientSessions {
 		if viewer.dialect < 21 || (selfMessage && viewer == n) || (targetEndpoint != "" && viewer.machineGUID != targetEndpoint) {
+			continue
+		}
+		if viewer.dialect == 24 {
+			wrapped, ok := msnp24WrappedMSNP21Payload(msnp24AugmentMSNP21Payload(payload, cloudMessage, n.user.DisplayName), viewer.msnp24Context)
+			if ok && viewer.sendPayload("SDG", []string{"0", "MSGR"}, wrapped) == nil {
+				delivered = true
+			}
 			continue
 		}
 		if err := viewer.sendPayload("SDG", []string{"0"}, payload); err == nil {
@@ -326,6 +355,7 @@ func (n *notificationSession) handleUserSDG(trid string, payload []byte) {
 }
 
 func (n *notificationSession) handleSDG(trid string, payload []byte) {
+	n.server.countMessageReceived()
 	routing, _, _, _, ok := splitCircleMIME(payload)
 	if ok && strings.HasPrefix(strings.ToLower(routing["to"]), "9:") {
 		n.handleCircleSDG(trid, payload)
@@ -417,7 +447,7 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		case "PE":
 			if node := xmlChild(service, "UserTileLocation"); node != nil {
 				msnobjSet = true
-				msnobj = xmlRawText(node)
+				msnobj = msnp.DecodeMSNObject(xmlRawText(node))
 			}
 			if node := xmlChild(service, "FriendlyName"); node != nil {
 				friendlyNameSet = true
@@ -596,9 +626,13 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 	}
 
 	if newStatus != "" {
-		n.setPresence(newStatus, capabilities, msnobj)
+		if msnobjSet {
+			n.setPresence(newStatus, capabilities, msnobj, true)
+		} else {
+			n.setPresence(newStatus, capabilities, msnobj)
+		}
 	} else if msnobjSet {
-		n.setPresence(status, capabilities, msnobj)
+		n.setPresence(status, capabilities, msnobj, true)
 	}
 	if userDataUpdated {
 		if psmSet {
@@ -610,10 +644,13 @@ func (n *notificationSession) handleUserPUT(trid string, payload []byte) {
 		n.server.hub.setUserUUX(n.user.Email, mergedUserData)
 	}
 
-	n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
+	if n.dialect == 24 {
+		n.sendPayload("PUT", []string{trid, `MSGR\PRESENCE`}, msnp24Payload(nil, ""))
+	} else {
+		n.sendPayload("PUT", []string{trid, "OK"}, []byte{})
+	}
 	if first {
 		n.sendMultipartyBootstrap()
-		n.server.hub.sendInitialPresence(n, trid)
 		n.sendInitialOIMMetadata()
 	}
 	n.server.hub.broadcastPresence(n.user.Email)

@@ -20,6 +20,23 @@ var switchboardSweepInterval = 30 * time.Second
 type hub struct {
 	store *Store
 
+	// presenceExtender folds federated frontend presence (the Yahoo pager)
+	// into MSNP presence computation. It returns an MSNP status for an
+	// account with no MSNP sessions but live sessions on another frontend.
+	presenceExtender func(email string) (string, bool)
+
+	// presenceBroadcastHook runs at the end of every broadcastPresence so
+	// federated frontends can mirror the change to their own watchers.
+	presenceBroadcastHook func(email string)
+
+	// privacyChangeHook runs when a privacy mutation flips a viewer's
+	// access, so federated frontends can push the one-time presence
+	// transition that routine broadcasts deliberately skip.
+	privacyChangeHook func(observedEmail, viewerEmail string, allowed bool)
+
+	tileObjectMu sync.RWMutex
+	tileObjects  map[string]userTileObjectCacheEntry
+
 	mu                    sync.RWMutex
 	notifications         map[string]map[*notificationSession]struct{}
 	userUUX               map[string][]byte
@@ -36,10 +53,12 @@ type chatToken struct {
 	chat      *chat
 	email     string
 	createdAt time.Time
+	recipient *notificationSession
 }
 
 type chat struct {
 	id           uint64
+	wireID       string
 	multipartyID atomic.Pointer[string]
 
 	bridgeMu         sync.Mutex
@@ -76,6 +95,7 @@ func newHub(store *Store) *hub {
 		tokens:         make(map[string]chatToken),
 		circleSessions: make(map[string]map[*notificationSession]struct{}),
 		multiparties:   make(map[string]*multiparty),
+		tileObjects:    make(map[string]userTileObjectCacheEntry),
 	}
 	h.nextChatID.Store(100000000)
 	return h
@@ -128,6 +148,29 @@ func (h *hub) removeNotification(ns *notificationSession) {
 		if len(sessions) == 0 {
 			delete(h.circleSessions, circleID)
 		}
+	}
+	revokedInvites := make(map[*chat][]string)
+	for token, entry := range h.tokens {
+		if entry.recipient == ns {
+			delete(h.tokens, token)
+			revokedInvites[entry.chat] = append(revokedInvites[entry.chat], entry.email)
+		}
+	}
+	for c, emails := range revokedInvites {
+		c.mu.Lock()
+		for _, email := range emails {
+			stillInvited := false
+			for _, entry := range h.tokens {
+				if entry.chat == c && strings.EqualFold(entry.email, email) {
+					stillInvited = true
+					break
+				}
+			}
+			if !stillInvited {
+				delete(c.invitedRealUsers, NormalizeEmail(email))
+			}
+		}
+		c.mu.Unlock()
 	}
 	h.mu.Unlock()
 	if !hasMSNP21Endpoint {
@@ -206,6 +249,59 @@ func (h *hub) replaceNotification(ns *notificationSession) []*notificationSessio
 	delete(h.userUUXPending, email)
 	h.mu.Unlock()
 	return oldSessions
+}
+
+// evictMPOPOverflowVictim mirrors the endpoint-counting logic of
+// registerMPOPNotificationLimited: when the incoming session would overflow
+// the endpoint limit, it synchronously evicts one existing endpoint's
+// sessions from the hub so registration can proceed, and returns them so
+// the caller can transfer them away with XFR. Returns nil when there is no
+// overflow (nothing to evict).
+func (h *hub) evictMPOPOverflowVictim(ns *notificationSession, limit int) []*notificationSession {
+	if limit <= 0 {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	email := NormalizeEmail(ns.user.Email)
+	endpoints := make(map[string]bool)
+	replacesExisting := false
+	for session := range h.notifications[email] {
+		if session == ns {
+			continue
+		}
+		if session.machineGUID == ns.machineGUID {
+			replacesExisting = true
+			continue
+		}
+		if session.dialect >= 16 && session.machineGUID != "" {
+			endpoints[session.machineGUID] = true
+		}
+	}
+	if replacesExisting || len(endpoints) < limit {
+		return nil
+	}
+	// Evict the oldest endpoint (lowest notificationOrder), not a random one:
+	// the newest device is the one the user is most likely holding.
+	victimGUID := ""
+	victimOrder := uint64(0)
+	for session := range h.notifications[email] {
+		if session == ns || session.machineGUID == ns.machineGUID {
+			continue
+		}
+		if victimGUID == "" || session.notificationOrder < victimOrder {
+			victimGUID = session.machineGUID
+			victimOrder = session.notificationOrder
+		}
+	}
+	victims := make([]*notificationSession, 0)
+	for session := range h.notifications[email] {
+		if session != ns && session.machineGUID == victimGUID {
+			victims = append(victims, session)
+			delete(h.notifications[email], session)
+		}
+	}
+	return victims
 }
 
 func (h *hub) registerMPOPNotificationLimited(ns *notificationSession, limit int) ([]*notificationSession, bool) {
@@ -332,6 +428,11 @@ func (h *hub) selectPresenceSession(email string, includeHidden bool) (string, *
 		}
 	}
 	if selected == nil {
+		if h.presenceExtender != nil {
+			if status, online := h.presenceExtender(email); online {
+				return status, nil, true
+			}
+		}
 		return "FLN", nil, false
 	}
 	return selected.currentStatus(), selected, true
@@ -389,7 +490,7 @@ func ubxArgs(email string, dialect int) []string {
 	return args
 }
 
-func appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
+func (h *hub) appendPresenceDetails(args []string, viewerDialect int, observed *notificationSession) []string {
 	if viewerDialect < 8 {
 		return args
 	}
@@ -405,6 +506,8 @@ func appendPresenceDetails(args []string, viewerDialect int, observed *notificat
 		}
 		if observedMSNObj != "" {
 			msnobj = observedMSNObj
+		} else if generated := h.presenceObjectReference(observed); generated != "" {
+			msnobj = generated
 		}
 	}
 	args = append(args, capabilitiesForDialect(capabilities, viewerDialect))
@@ -600,7 +703,7 @@ func (h *hub) sendCircleOnlinePresence(circleID, changedEmail string, viewer *no
 		return
 	}
 	args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
-	viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+	viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 	if viewer.dialect >= 11 && observed != nil {
 		if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 			viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
@@ -644,7 +747,7 @@ func (h *hub) broadcastCirclePresence(circleID, changedEmail string) {
 		}
 		if online && visibleStatus(status) {
 			args := []string{status, circlePresenceAddress(circleID, changedUser.Email), changedUser.DisplayName}
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 			if viewer.dialect >= 11 && observed != nil {
 				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 					viewer.sendPayload("UBX", []string{circlePresenceAddress(circleID, changedUser.Email)}, payload)
@@ -698,12 +801,14 @@ func (h *hub) broadcastPresence(changedEmail string) {
 			continue
 		}
 		if viewer.dialect >= 21 {
-			h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			if viewer.serviceSubscribed(changedEmail) {
+				h.sendMSNP21UserPresence(viewer, changedUser, status, online, "Partial")
+			}
 			continue
 		}
 		if allowed && visibleStatus(status) {
 			args := append([]string{status}, presenceUserArgs(changedUser.Email, changedUser.DisplayName, viewer.dialect)...)
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 			if viewer.dialect >= 11 && (uuxPending || viewer.dialect >= 16) {
 				if payload := h.composedUUXPayload(observed, viewer); len(payload) > 0 {
 					viewer.sendPayload("UBX", ubxArgs(changedUser.Email, viewer.dialect), payload)
@@ -716,6 +821,9 @@ func (h *hub) broadcastPresence(changedEmail string) {
 	for _, userCircle := range h.circleIDsForJoinedUser(changedEmail) {
 		h.broadcastCirclePresence(userCircle, changedEmail)
 		h.broadcastCircleRoster(userCircle)
+	}
+	if h.presenceBroadcastHook != nil {
+		h.presenceBroadcastHook(changedEmail)
 	}
 }
 
@@ -808,6 +916,11 @@ func (h *hub) switchboardCapabilitiesForEndpoint(email, machineGUID string, view
 }
 
 func (h *hub) composedUUXPayload(observed, viewer *notificationSession) []byte {
+	if observed == nil {
+		// Federated presence carries no endpoint state: the account is
+		// online on the Yahoo frontend only, so there is no UUX to compose.
+		return nil
+	}
 	base := h.userUUXPayload(observed.user.Email)
 	if viewer.dialect < 16 {
 		return base
@@ -963,10 +1076,13 @@ func (h *hub) notifyPrivacyPresence(observedEmail, viewerEmail string, allowed b
 			h.sendMSNP21UserPresence(viewer, observedUser, status, online && allowed, "Partial")
 		} else if allowed {
 			args := append([]string{status}, presenceUserArgs(observedUser.Email, observedUser.DisplayName, viewer.dialect)...)
-			viewer.send("NLN", appendPresenceDetails(args, viewer.dialect, observed)...)
+			viewer.send("NLN", h.appendPresenceDetails(args, viewer.dialect, observed)...)
 		} else {
 			sendFLN(viewer, observedUser.Email)
 		}
+	}
+	if h.privacyChangeHook != nil {
+		h.privacyChangeHook(observedEmail, viewerEmail, allowed)
 	}
 }
 
@@ -976,6 +1092,9 @@ func (h *hub) sendInitialPresence(ns *notificationSession, trid string) {
 		return
 	}
 	for _, contact := range contacts {
+		if ns.dialect >= 21 && !ns.serviceSubscribed(contact.Email) {
+			continue
+		}
 		h.sendContactPresence(ns, trid, contact.Email)
 	}
 }
@@ -999,10 +1118,10 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 	}
 	if ns.dialect >= 18 {
 		args := append([]string{status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
-		ns.send("NLN", appendPresenceDetails(args, ns.dialect, observed)...)
+		ns.send("NLN", h.appendPresenceDetails(args, ns.dialect, observed)...)
 	} else {
 		args := append([]string{trid, status}, presenceUserArgs(contactUser.Email, contactUser.DisplayName, ns.dialect)...)
-		ns.send("ILN", appendPresenceDetails(args, ns.dialect, observed)...)
+		ns.send("ILN", h.appendPresenceDetails(args, ns.dialect, observed)...)
 	}
 	if ns.dialect >= 11 && observed != nil {
 		if payload := h.composedUUXPayload(observed, ns); len(payload) > 0 {
@@ -1014,21 +1133,39 @@ func (h *hub) sendContactPresence(ns *notificationSession, trid, email string) {
 const authTokenBytes = 18
 
 func randomToken() (string, error) {
-	buf := make([]byte, authTokenBytes)
+	return randomTokenBytes(authTokenBytes)
+}
+
+func randomSwitchboardToken() (string, error) {
+	return randomTokenBytes(10)
+}
+
+func randomTokenBytes(size int) (string, error) {
+	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
 }
 
+func newChat(id uint64) *chat {
+	wireID, err := randomTokenBytes(16)
+	if err != nil {
+		wireID = fmt.Sprintf("%032x", id)
+	}
+	if len(wireID) > 31 {
+		wireID = wireID[:31]
+	}
+	return &chat{id: id, wireID: wireID, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+}
+
 func (h *hub) createChat(email string) (*chat, string, error) {
-	secret, err := randomToken()
+	token, err := randomSwitchboardToken()
 	if err != nil {
 		return nil, "", err
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
-	token := fmt.Sprintf("%d.%s", id, secret)
+	c := newChat(id)
 	h.mu.Lock()
 	h.chats[id] = c
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
@@ -1038,7 +1175,7 @@ func (h *hub) createChat(email string) (*chat, string, error) {
 
 func (h *hub) createBridgeChat() *chat {
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c := newChat(id)
 	h.mu.Lock()
 	h.chats[id] = c
 	h.mu.Unlock()
@@ -1065,7 +1202,7 @@ func (h *hub) ensureMultipartyBridgeChat(groupID string) *chat {
 		}
 	}
 	id := h.nextChatID.Add(1)
-	c := &chat{id: id, participants: make(map[*switchboardSession]struct{}), emptySince: time.Now()}
+	c := newChat(id)
 	c.setMultipartyGroupID(groupID)
 	h.chats[id] = c
 	return c
@@ -1106,11 +1243,10 @@ func (h *hub) findBridgeChat(senderEmail, recipientEmail string) *chat {
 }
 
 func (h *hub) createInvite(c *chat, email string) (string, error) {
-	secret, err := randomToken()
+	token, err := randomSwitchboardToken()
 	if err != nil {
 		return "", err
 	}
-	token := fmt.Sprintf("%d.%s", c.id, secret)
 	h.mu.Lock()
 	h.tokens[token] = chatToken{chat: c, email: NormalizeEmail(email), createdAt: time.Now()}
 	h.mu.Unlock()
@@ -1126,11 +1262,24 @@ func (h *hub) createInvite(c *chat, email string) (string, error) {
 	return token, nil
 }
 
-func (h *hub) consumeToken(token, email string, sessionID uint64) (*chat, error) {
+func (h *hub) bindInviteRecipient(token string, recipient *notificationSession) {
+	if recipient == nil || recipient.user == nil {
+		return
+	}
+	h.mu.Lock()
+	entry, ok := h.tokens[token]
+	if ok && strings.EqualFold(entry.email, NormalizeEmail(recipient.user.Email)) {
+		entry.recipient = recipient
+		h.tokens[token] = entry
+	}
+	h.mu.Unlock()
+}
+
+func (h *hub) consumeToken(token, email string, sessionID ...string) (*chat, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	entry, ok := h.tokens[token]
-	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || entry.chat.id != sessionID {
+	if !ok || !strings.EqualFold(entry.email, NormalizeEmail(email)) || (len(sessionID) != 0 && !strings.EqualFold(entry.chat.wireID, sessionID[0])) {
 		return nil, errors.New("invalid switchboard token")
 	}
 	delete(h.tokens, token)
@@ -1167,6 +1316,10 @@ func (h *hub) outstandingInviteEmails(c *chat) []string {
 }
 
 func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
+	return c.joinBridgeKind(server, user, "msnp21")
+}
+
+func (c *chat) joinBridgeKind(server *Server, user *User, kind string) *switchboardSession {
 	email := NormalizeEmail(user.Email)
 	c.mu.Lock()
 	for participant := range c.participants {
@@ -1175,7 +1328,7 @@ func (c *chat) joinBridge(server *Server, user *User) *switchboardSession {
 			return participant
 		}
 	}
-	participant := &switchboardSession{server: server, user: user, chat: c, bridge: true}
+	participant := &switchboardSession{server: server, user: user, chat: c, bridge: true, bridgeKind: kind}
 	participant.joinOrder = c.nextJoinOrder
 	c.nextJoinOrder++
 	c.participants[participant] = struct{}{}
@@ -1485,6 +1638,22 @@ func (h *hub) expireSwitchboardState(now time.Time) {
 		for token, entry := range h.tokens {
 			if entry.chat == c {
 				delete(h.tokens, token)
+			}
+		}
+		// Messages still queued for recipients who never joined would
+		// vanish with the chat. Move them to the offline mailbox so they
+		// surface at the recipient's next sign-in instead.
+		c.bridgeMu.Lock()
+		c.mu.Lock()
+		queued := append([]bridgeQueuedMessage(nil), c.bridgeMessages...)
+		c.bridgeMessages = nil
+		c.mu.Unlock()
+		c.bridgeMu.Unlock()
+		for _, message := range queued {
+			if headers, body, ok := parseLegacyMIME(message.payload); ok && legacyContentType(headers) == "text/plain" {
+				if text := strings.TrimRight(string(body), "\r\n"); text != "" {
+					_, _ = h.store.SaveOfflineMessage(message.senderEmail, message.displayName, message.recipientEmail, text, "msnp", 1)
+				}
 			}
 		}
 	}

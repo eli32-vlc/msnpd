@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"strings"
 )
@@ -19,8 +21,19 @@ func (s *Server) circleTicketKey() (*rsa.PrivateKey, error) {
 	if s.circleKey != nil {
 		return s.circleKey, nil
 	}
+	if encoded, err := s.store.ServerSettingValue("circle_ticket_rsa_key"); err == nil && encoded != "" {
+		if der, err := hex.DecodeString(encoded); err == nil {
+			if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+				s.circleKey = key
+				return key, nil
+			}
+		}
+	}
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.store.SetServerSetting("circle_ticket_rsa_key", hex.EncodeToString(x509.MarshalPKCS1PrivateKey(key))); err != nil {
 		return nil, err
 	}
 	s.circleKey = key

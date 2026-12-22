@@ -247,7 +247,9 @@ func (s *Server) deliverLegacyMessageToMSNP21(recipientEmail, senderEmail string
 	}
 	delivered := false
 	for _, viewer := range s.hub.notificationSessions(recipientEmail) {
-		if viewer.dialect < 21 {
+		// MSNP24/25 Skype sessions use a different message envelope; routing
+		// MSNP21-format frames to them produces noise the client cannot parse.
+		if viewer.dialect < 21 || viewer.dialect >= 24 {
 			continue
 		}
 		if err := viewer.sendPayload("SDG", []string{"0"}, converted); err == nil {
@@ -285,12 +287,13 @@ func (s *Server) deliverLegacyMessageToMSNP21Multiparty(groupID, recipientEmail,
 }
 
 func (s *Server) sendBridgeRNG(recipient *notificationSession, c *chat, token string, sender *User) {
+	s.hub.bindInviteRecipient(token, recipient)
 	rngArgs := []string{
-		fmt.Sprint(c.id), s.publicServiceAddr("switchboard", s.cfg.SwitchboardAddr),
+		c.wireID, s.publicServiceAddrWithOverride("switchboard", s.cfg.SwitchboardAddr, s.cfg.SwitchboardPublicAddr),
 		"CKI", token, sender.Email, sender.DisplayName,
 	}
 	if recipient.dialect >= 13 {
-		rngArgs = append(rngArgs, "U", "messenger.msn.com")
+		rngArgs = append(rngArgs, "U", "messenger.hotmail.com")
 	}
 	if recipient.dialect >= 14 {
 		rngArgs = append(rngArgs, "1")
@@ -309,13 +312,22 @@ func (n *notificationSession) bridgeMSNP21SDG(recipient *User, inner circleMIMEH
 		return bridgeSendUnavailable
 	}
 	signalNotificationType := ""
-	if strings.EqualFold(inner["message-type"], "Signal/P2P") {
+	switch {
+	case strings.EqualFold(inner["message-type"], "Signal/P2P"):
 		signalNotificationType = "3"
-	} else if strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync") {
+	case strings.EqualFold(inner["message-type"], "Signal/CloseIMWindow"):
+		signalNotificationType = "5"
+	case strings.EqualFold(inner["message-type"], "Signal/ForceAbchSync"):
 		if !strings.EqualFold(recipient.Email, n.user.Email) {
 			return bridgeSendUnavailable
 		}
 		signalNotificationType = "6"
+	case strings.EqualFold(inner["message-type"], "Signal/Turn"):
+		signalNotificationType = "10"
+	case strings.EqualFold(inner["message-type"], "Signal/AudioMeta"):
+		signalNotificationType = "11"
+	case strings.EqualFold(inner["message-type"], "Signal/AudioTunnel"):
+		signalNotificationType = "12"
 	}
 	if signalNotificationType != "" {
 		delivered := false
